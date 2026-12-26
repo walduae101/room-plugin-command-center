@@ -2051,4 +2051,156 @@ describe("Command Center v2 frontend & compliance", () => {
     yielded.lifecycle.unmount();
     delete win[UPDATE_BAR_OWNER_KEY];
   });
+
+  it("hides Critic needs-you contradiction and primary approve button on executive_review tasks, enables json preview, and collapses >3 files in drawer (v1.0.2)", async () => {
+    const { ReviewDrawer } = await import("../src/app/ReviewDrawer");
+    const snap = emptyBoardSnapshot(700);
+    snap.locale = "ar";
+    snap.projects = [
+      {
+        projectId: "proj_aryoon",
+        name: "Aryoon",
+        kind: "standard",
+        gitRemoteUrl: null,
+        sourcePath: "C:/demo/aryoon",
+        ultimateGoal: "Ship cleanly",
+        status: "active",
+        defaultPipelineTemplateId: "pipe_standard",
+        autoAdvancePipeline: true,
+        gmMode: "auto",
+        gmProviderId: null,
+        gmModel: null,
+        gmReasoningLevel: null,
+        gmPermissionMode: null,
+        gmThreadId: null,
+        autopilotEnabled: true,
+        useSwarmByDefault: true,
+        designAutopilot: true,
+        hasDesignReference: false,
+        intakeStatus: "running",
+        autonomyMode: "full_autonomous",
+        autoApproveMaxRisk: "medium",
+        maxConcurrentSwarms: 3,
+        maxAutoRevisions: 2,
+        pausedByOwner: false,
+        autoPublishSiteOnMilestone: false,
+        projectGmOpsThreadId: null,
+        autoResearchBeforeHuman: true,
+        updatedAt: 700,
+      },
+    ];
+    const task = {
+      id: "task_a32",
+      projectId: "proj_aryoon",
+      milestoneId: null,
+      title: "A3.2 · تجهيز تطبيق iPhone وحزمة App Store",
+      targetOutcome: "Build iOS",
+      description: "",
+      assignedSeatId: "seat_qa",
+      ownerKind: "agent" as const,
+      stage: "review" as const,
+      priority: 1,
+      progressPct: 30,
+      pipelineTemplateId: "pipe_standard",
+      currentStepIndex: 3,
+      activeThreadId: null,
+      environmentId: null,
+      branchName: null,
+      threadVisibility: "hidden" as const,
+      useSwarm: true,
+      swarmMaxAgents: 4,
+      riskLevel: "critical" as const,
+      approvalSource: "none" as const,
+      reviewLane: "executive_review" as const,
+      approvedBySeatId: null,
+      approvalAuditNote: "",
+      reviewLaneEnteredAt: 700,
+      autoRevisionCount: 0,
+      criticVerdict: "escalate_owner" as const,
+      criticSummary: "لا يمكن اعتماد المهمة ذاتيًا: Xcode وSwiftPM وEPERM تمنع التحقق بدون Mac.",
+      lastHeartbeatAt: null,
+      lastError: null,
+      blockedKind: "none" as const,
+      blockedReason: "",
+      humanOnlyReason: null,
+      humanOnlyJustification: "",
+      createdAt: 700,
+      updatedAt: 700,
+    };
+    const ev = [
+      {
+        id: "ev_1",
+        taskId: "task_a32",
+        subtaskId: null,
+        authorSeatId: "seat_qa",
+        kind: "report" as const,
+        summary: "Tests passed locally",
+        details: "",
+        attachments: [
+          { id: "a1", kind: "file" as const, label: "results.json", path: "C:/demo/results.json", url: null, mimeType: null, sizeBytes: 1200, caption: "" },
+          { id: "a2", kind: "file" as const, label: "checks.json", path: "C:/demo/checks.json", url: null, mimeType: null, sizeBytes: 900, caption: "" },
+          { id: "a3", kind: "file" as const, label: "hold.json", path: "C:/demo/hold.json", url: null, mimeType: null, sizeBytes: 800, caption: "" },
+          { id: "a4", kind: "report" as const, label: "summary.md", path: "C:/demo/summary.md", url: null, mimeType: null, sizeBytes: 600, caption: "" },
+        ],
+        highlights: ["Passed 43/43 local tests"],
+        caveats: ["HOLD: no Mac available"],
+        createdAt: 700,
+      },
+    ];
+    applySnapshot(snap);
+
+    const view = renderSlot(
+      {
+        component: () => (
+          <ReviewDrawer
+            task={task}
+            project={snap.projects[0]!}
+            seat={snap.seats[0]!}
+            subtasks={[]}
+            evidence={ev}
+            pipeline={snap.pipelines[0]!}
+            locale="ar"
+          />
+        ),
+      },
+      {},
+      { pluginId: "command-center" },
+    );
+
+    expect(view.container.textContent).not.toContain("Critic: يحتاج قرارك");
+    expect(view.container.textContent).toContain("تحت مراجعة GM");
+    expect(view.container.textContent).not.toContain("اعتماد المهمة (Done)");
+    expect(view.container.textContent).toContain("90%");
+    expect(view.container.textContent).toContain("تفاصيل وملفات تقنية للمطورين");
+    expect(view.container.textContent).toContain("معاينة");
+    expect(view.container.textContent).not.toContain("SwiftPM");
+    expect(view.container.textContent).not.toContain("EPERM");
+    view.lifecycle.unmount();
+  });
+
+  it("renders live pendingItems inside AwarenessBellPopover badge (v1.0.2)", async () => {
+    const { AwarenessBellPopover } = await import("../src/app/NotificationCenter");
+    const rendered = render(
+      <AwarenessBellPopover
+        locale="ar"
+        pendingItems={[
+          {
+            id: "pending_esc_1",
+            kind: "escalation",
+            projectId: "proj_aryoon",
+            projectName: "Aryoon",
+            taskId: "task_a32",
+            title: "A3.2 · تجهيز تطبيق iPhone",
+            reason: "يتطلب جهاز Mac فعلي",
+            createdAt: Date.now(),
+            read: false,
+          },
+        ]}
+        onOpenItem={vi.fn()}
+      />,
+    );
+    const bellBtn = within(rendered.container).getByRole("button", { name: /مركز الإشعارات/ });
+    expect(bellBtn.textContent).toContain("1");
+    rendered.unmount();
+  });
 });

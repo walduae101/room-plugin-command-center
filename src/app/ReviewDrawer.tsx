@@ -13,11 +13,15 @@ import {
   HUMAN_ONLY_REASON_LABELS_EN,
   OWNER_LABELS_AR,
   OWNER_LABELS_EN,
+  STAGE_LABELS_AR,
+  STAGE_LABELS_EN,
   SUBTASK_STATUS_LABELS_AR,
   SUBTASK_STATUS_LABELS_EN,
   computeTaskProgress,
+  detectHoldOrIncompleteEvidence,
   evaluateHumanOnlyClaim,
   nextSubtaskStatus,
+  resolveTextDir,
   type AgentSeat,
   type EscalationItem,
   type EvidenceItem,
@@ -160,6 +164,28 @@ export function ReviewDrawer({
   const doneSubtasksCount = subtasks.filter((s) => s.status === "done").length;
   const projectAccent = project ? projectAccentHex(project.name) : undefined;
   const reasonLabels = ar ? HUMAN_ONLY_REASON_LABELS_AR : HUMAN_ONLY_REASON_LABELS_EN;
+  const stageLabels = ar ? STAGE_LABELS_AR : STAGE_LABELS_EN;
+  const isGmReview = task.stage === "review" && task.reviewLane !== "owner";
+  const holdInfo = detectHoldOrIncompleteEvidence({
+    title: task.title,
+    criticSummary: task.criticSummary,
+    criticVerdict: task.criticVerdict,
+    evidenceSummaries: evidence.map((e) => e.summary),
+    caveats: evidence.flatMap((e) => e.caveats),
+    ar,
+  });
+  const stageChipText = isGmReview
+    ? task.reviewLane === "executive_review"
+      ? ar ? "مراجعة Executive GM" : "Executive GM"
+      : ar ? "مراجعة Project GM" : "Project GM"
+    : stageLabels[task.stage];
+  const stepDisplayName = currentStep
+    ? currentStep.gate === "owner"
+      ? isGmReview
+        ? ar ? "مراجعة GM" : "GM Review"
+        : ar ? "بوابة المالك" : "Owner Gate"
+      : currentStep.name
+    : "";
   const humanEval =
     task.ownerKind === "human" && task.stage !== "done"
       ? evaluateHumanOnlyClaim({
@@ -203,15 +229,17 @@ export function ReviewDrawer({
                   <span className="cc-proj-badge-name" dir="auto">{project.name}</span>
                 </span>
               ) : null}
-              <span className="cc-meta-chip">{task.stage}</span>
+              <span className={isGmReview ? "cc-pill cc-stage-gm-review" : "cc-meta-chip"}>
+                {stageChipText}
+              </span>
               <span className="cc-meta-chip cc-ltr-num">{prog.activePct}%</span>
               {currentStep ? (
                 <span className="cc-meta-chip cc-ltr-num">
-                  {currentStep.name} {task.currentStepIndex + 1}/{pipeline?.steps.length ?? 1}
+                  {stepDisplayName} {task.currentStepIndex + 1}/{pipeline?.steps.length ?? 1}
                 </span>
               ) : null}
             </div>
-            <h3 className="cc-item-title" dir="auto">{task.title}</h3>
+            <h3 className="cc-item-title" dir={resolveTextDir(task.title, locale)}>{task.title}</h3>
           </div>
 
           <div className="cc-row-actions cc-swarm-inspect-btn">
@@ -357,6 +385,27 @@ export function ReviewDrawer({
                     {task.environmentId ? (
                       <span className="cc-meta-chip">worktree</span>
                     ) : null}
+
+                    {task.stage !== "done" && (isGmReview || holdInfo.isHold) ? (
+                      <button
+                        type="button"
+                        className="cc-btn cc-btn-sm cc-btn-danger"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          void runAction(
+                            () =>
+                              rpc.call("approveTask", {
+                                taskId: task.id,
+                                note: approvalNote.trim() || undefined,
+                              }),
+                            ar ? "تم اعتماد المهمة استثنائياً (100%)" : "Task approved manually (100%)",
+                            ar ? "تعذّر الاعتماد" : "Approval blocked",
+                          );
+                        }}
+                      >
+                        {ar ? "اعتماد استثنائي (Done)" : "Override approve (Done)"}
+                      </button>
+                    ) : null}
                   </div>
                 </Popover.Content>
               </Popover.Portal>
@@ -404,6 +453,27 @@ export function ReviewDrawer({
               taskTitle={task.title}
               locale={locale}
             />
+          ) : isGmReview ? (
+            <div className="cc-gm-shield-banner" role="status">
+              <span className="cc-item-notes">
+                {ar
+                  ? "تحت مراجعة المدير التنفيذي — يُحسم تلقائياً دون حاجة لتدخلك."
+                  : "Under Executive GM review — resolved automatically without your intervention."}
+              </span>
+              <button
+                type="button"
+                className="cc-btn cc-btn-sm"
+                onClick={() =>
+                  void runAction(
+                    () => rpc.call("runWatchdogNow", null),
+                    ar ? "تم تشغيل فحص الحسم التلقائي" : "Auto-resolution sweep finished",
+                    ar ? "تعذّر تشغيل الفحص" : "Sweep failed",
+                  )
+                }
+              >
+                {ar ? "تشغيل فحص الحسم الآن" : "Resolve now"}
+              </button>
+            </div>
           ) : escalation &&
             (escalation.level === "project_gm" || escalation.level === "executive_gm") ? (
             <div className="cc-calm-empty">
@@ -463,43 +533,63 @@ export function ReviewDrawer({
             task={task}
             evidence={evidence}
             subtaskCounts={{ done: doneSubtasksCount, total: subtasks.length }}
+            reviewLane={task.reviewLane}
+            isHold={holdInfo.isHold}
             mode="drawer"
             locale={locale}
           />
 
-          {/* Primary Owner Gate (Zero open inputs by default) */}
+          {/* Primary Owner Gate (Hides bright Approve button on GM/HOLD tasks) */}
           {task.stage !== "done" ? (
             <div className="cc-gate-box">
-              <div className="cc-row-actions">
-                <button
-                  type="button"
-                  className="cc-btn cc-btn-primary"
-                  onClick={() =>
-                    void runAction(
-                      () =>
-                        rpc.call("approveTask", {
-                          taskId: task.id,
-                          note: approvalNote.trim() || undefined,
-                        }),
-                      ar ? "تم اعتماد المهمة (100%)" : "Task approved (100%)",
-                      ar ? "تعذّر الاعتماد" : "Approval blocked",
-                    ).then(() => {
-                      setApprovalNote("");
-                      setNoteOpen(false);
-                    })
-                  }
-                >
-                  {ar ? "اعتماد المهمة (Done)" : "Approve task (Done)"}
-                </button>
-                <button
-                  type="button"
-                  className="cc-btn cc-btn-sm"
-                  aria-expanded={noteOpen}
-                  onClick={() => setNoteOpen((v) => !v)}
-                >
-                  {ar ? "ملاحظة اعتماد / طلب تعديل..." : "Note / Request changes..."}
-                </button>
-              </div>
+              {isGmReview || holdInfo.isHold ? (
+                <div className="cc-row-between">
+                  <span className="cc-item-notes">
+                    {ar
+                      ? "هذه المهمة ليست جاهزة لاعتمادك المباشر بعد — الخيار الاستثنائي متاح في قائمة ⋯."
+                      : "Not ready for direct owner approval — manual override is inside the ⋯ menu."}
+                  </span>
+                  <button
+                    type="button"
+                    className="cc-btn cc-btn-sm"
+                    aria-expanded={noteOpen}
+                    onClick={() => setNoteOpen((v) => !v)}
+                  >
+                    {ar ? "طلب تعديل من الوكيل" : "Request changes"}
+                  </button>
+                </div>
+              ) : (
+                <div className="cc-row-actions">
+                  <button
+                    type="button"
+                    className="cc-btn cc-btn-primary"
+                    onClick={() =>
+                      void runAction(
+                        () =>
+                          rpc.call("approveTask", {
+                            taskId: task.id,
+                            note: approvalNote.trim() || undefined,
+                          }),
+                        ar ? "تم اعتماد المهمة (100%)" : "Task approved (100%)",
+                        ar ? "تعذّر الاعتماد" : "Approval blocked",
+                      ).then(() => {
+                        setApprovalNote("");
+                        setNoteOpen(false);
+                      })
+                    }
+                  >
+                    {ar ? "اعتماد المهمة (Done)" : "Approve task (Done)"}
+                  </button>
+                  <button
+                    type="button"
+                    className="cc-btn cc-btn-sm"
+                    aria-expanded={noteOpen}
+                    onClick={() => setNoteOpen((v) => !v)}
+                  >
+                    {ar ? "ملاحظة اعتماد / طلب تعديل..." : "Note / Request changes..."}
+                  </button>
+                </div>
+              )}
 
               {noteOpen ? (
                 <div className="cc-section-block">

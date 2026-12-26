@@ -6,6 +6,7 @@ import type {
 import {
   DEFAULT_MAX_CONCURRENT_SWARMS,
   classifyBlockedTaskHandling,
+  classifyExecutiveReviewResolution,
   classifyOwnerBusinessGate,
   detectHoldOrIncompleteEvidence,
   humanizeTechnicalText,
@@ -23,6 +24,7 @@ import type { CommandCenterDb } from "./db";
 import { evaluateTaskWithCritic } from "./critic";
 import {
   ensureOperationalProjectGmThread,
+  escalateToHuman,
   handleEscalationAgentIdle,
   raiseWorkerObstacle,
 } from "./escalations";
@@ -1106,6 +1108,26 @@ export async function getLiveDeskSnapshot(
   }
 
   const now = Date.now();
+  const threadStartById = new Map<string, number>();
+  if (threadIds.length > 0 && typeof room.sdk.threads.get === "function") {
+    const settled = await Promise.allSettled(
+      threadIds.map((threadId) => room.sdk.threads.get({ threadId })),
+    );
+    settled.forEach((res, idx) => {
+      if (res.status !== "fulfilled" || !res.value) return;
+      const rawCreated = (res.value as unknown as { createdAt?: unknown }).createdAt;
+      let ms: number | null = null;
+      if (typeof rawCreated === "number" && Number.isFinite(rawCreated)) {
+        ms = rawCreated;
+      } else if (typeof rawCreated === "string") {
+        const parsed = Date.parse(rawCreated);
+        if (Number.isFinite(parsed)) ms = parsed;
+      }
+      if (ms !== null && ms > 0) {
+        threadStartById.set(threadIds[idx]!, ms);
+      }
+    });
+  }
   const seatById = new Map(snap.seats.map((s) => [s.id, s]));
   const pipeById = new Map(snap.pipelines.map((p) => [p.id, p]));
   const projectById = new Map(snap.projects.map((p) => [p.projectId, p]));
@@ -1115,6 +1137,9 @@ export async function getLiveDeskSnapshot(
     const pipe = pipeById.get(t.pipelineTemplateId);
     const step = pipe?.steps[t.currentStepIndex];
     const descendantIds = t.activeThreadId ? descendantsByThread.get(t.activeThreadId) ?? [] : [];
+    const startedAt =
+      (t.activeThreadId ? threadStartById.get(t.activeThreadId) : undefined) ??
+      t.updatedAt;
     return {
       taskId: t.id,
       projectId: t.projectId,
@@ -1130,7 +1155,7 @@ export async function getLiveDeskSnapshot(
       activeThreadId: t.activeThreadId,
       descendantCount: descendantIds.length,
       descendantIds,
-      elapsedSec: Math.max(0, Math.round((now - t.createdAt) / 1000)),
+      elapsedSec: Math.max(0, Math.round((now - startedAt) / 1000)),
       lastHeartbeatAt: t.lastHeartbeatAt,
       riskLevel: t.riskLevel,
     };
@@ -1774,6 +1799,7 @@ export async function retriageFullAutonomousReviews(
   const batchByProject = new Map<string, TaskItem[]>();
 
   const snap = db.getSnapshot();
+  const isAr = snap.locale === "ar";
   const reviewTasks = snap.tasks.filter(
     (t) => t.stage === "review" && (!opts?.projectId || t.projectId === opts.projectId),
   );
@@ -1794,13 +1820,17 @@ export async function retriageFullAutonomousReviews(
       evidenceSummaries: evidence.map((e) => e.summary),
       caveats: evidence.flatMap((e) => e.caveats),
     });
+    const siblings = snap.tasks.filter((s) => s.projectId === task.projectId);
+    const resolution = classifyExecutiveReviewResolution({
+      task,
+      project,
+      evidenceSummaries: evidence.map((e) => e.summary),
+      caveats: evidence.flatMap((e) => e.caveats),
+      siblingTasks: siblings,
+      ar: isAr,
+    });
 
-    if (
-      task.criticVerdict === "pass" &&
-      !holdInfo.isHold &&
-      !gate.requiresOwner &&
-      task.riskLevel !== "critical"
-    ) {
+    if (resolution.action === "auto_approve") {
       db.updateTask(
         task.id,
         {
@@ -1810,7 +1840,7 @@ export async function retriageFullAutonomousReviews(
           reviewLane: "owner",
           approvedBySeatId: "seat_reviewer",
           approvalAuditNote:
-            task.criticSummary || "Auto-approved verified internal task via Executive Shield triage.",
+            task.criticSummary || resolution.reason || "Auto-approved verified internal task via Executive Shield triage.",
           reviewLaneEnteredAt: null,
           lastError: null,
         },
@@ -1824,6 +1854,63 @@ export async function retriageFullAutonomousReviews(
         summary: `Executive Shield auto-approved verified task: ${task.title}`,
       });
       autoApprovedIds.push(task.id);
+      continue;
+    }
+
+    if (resolution.action === "auto_defer_dependency") {
+      db.updateTask(
+        task.id,
+        {
+          stage: "blocked",
+          blockedKind: "gm_dependency_hold",
+          blockedReason: resolution.reason.slice(0, 400),
+          reviewLane: "owner",
+          reviewLaneEnteredAt: null,
+          lastError: null,
+        },
+        "owner",
+      );
+      db.logActivity({
+        projectId: task.projectId,
+        taskId: task.id,
+        actorSeatId: "seat_gm",
+        kind: "task_deferred",
+        summary: `Executive Shield deferred dependency wait: ${task.title}`,
+      });
+      routedToGmIds.push(task.id);
+      continue;
+    }
+
+    // Preserve ready non-HOLD owner gates in keptForOwnerIds (e.g. A4.2 ready to submit),
+    // while auto-escalating physical hardware/Mac blockers when there are zero open software bugs.
+    if (resolution.action === "auto_escalate_human" && holdInfo.isHold) {
+      let esc = db.findOpenEscalationByTask(task.id);
+      if (!esc) {
+        esc = db.createEscalation({
+          projectId: task.projectId,
+          taskId: task.id,
+          workerThreadId: task.activeThreadId,
+          level: "executive_gm",
+          obstacleSummary: resolution.plainSummary,
+          rawDetails: task.criticSummary || resolution.plainSummary,
+          choices: resolution.choices,
+        });
+      }
+      if (esc.level !== "human") {
+        await escalateToHuman(room, db, {
+          escalationId: esc.id,
+          plainSummary: resolution.plainSummary,
+          whyHumanNeeded: resolution.whyHumanNeeded,
+          recommendedAction: resolution.choices[0],
+          choices: resolution.choices,
+        });
+      }
+      db.updateTask(
+        task.id,
+        { reviewLane: "owner", reviewLaneEnteredAt: Date.now() },
+        "owner",
+      );
+      keptForOwnerIds.push(task.id);
       continue;
     }
 
@@ -1911,6 +1998,286 @@ export async function retriageFullAutonomousReviews(
   }
 
   return { autoApprovedIds, routedToGmIds, keptForOwnerIds };
+}
+
+export const EXECUTIVE_REVIEW_NUDGE_COOLDOWN_MS = 10 * 60 * 1000;
+const executiveReviewNudgeState = new Map<string, { lastNudgeAt: number; count: number }>();
+
+export function resetExecutiveReviewCooldownForTest(): void {
+  executiveReviewNudgeState.clear();
+}
+
+/**
+ * Continuously resolves stale `gm_review` / `executive_review` tasks without letting
+ * them freeze forever when Executive GM goes idle:
+ * - auto_approve: verified internal low/medium work (full_autonomous)
+ * - auto_defer_dependency: tasks waiting on unfinished siblings/signed packages
+ * - auto_escalate_human: genuine hardware/Mac/device/signing blockers & ready owner gates
+ * - re_prompt_gm: nudges idle Executive GM once (10m cooldown) and auto-revises fixable gaps on repeat
+ */
+export async function resolveStaleExecutiveReviews(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  projectId: string,
+  opts?: { now?: number; force?: boolean },
+): Promise<{
+  autoApprovedIds: string[];
+  autoDeferredIds: string[];
+  autoEscalatedIds: string[];
+  autoRevisedIds: string[];
+  nudgedIds: string[];
+}> {
+  const now = opts?.now ?? Date.now();
+  const project = db.getProject(projectId);
+  const empty = {
+    autoApprovedIds: [] as string[],
+    autoDeferredIds: [] as string[],
+    autoEscalatedIds: [] as string[],
+    autoRevisedIds: [] as string[],
+    nudgedIds: [] as string[],
+  };
+  if (
+    !project ||
+    project.status !== "active" ||
+    project.pausedByOwner ||
+    (project.autonomyMode !== "full_autonomous" &&
+      project.autonomyMode !== "autopilot_gated")
+  ) {
+    return empty;
+  }
+
+  const snap = db.getSnapshot();
+  const isAr = snap.locale === "ar";
+  const projectTasks = snap.tasks.filter((t) => t.projectId === projectId);
+  const staleReviews = projectTasks.filter(
+    (t) =>
+      t.stage === "review" &&
+      (t.reviewLane === "gm_review" || t.reviewLane === "executive_review"),
+  );
+  if (staleReviews.length === 0) return empty;
+
+  const autoApprovedIds: string[] = [];
+  const autoDeferredIds: string[] = [];
+  const autoEscalatedIds: string[] = [];
+  const autoRevisedIds: string[] = [];
+  const nudgedIds: string[] = [];
+  const pendingNudgeTasks: Array<{ task: TaskItem; reason: string }> = [];
+  let changed = false;
+
+  // Check Executive GM runtime status once before sending any nudges.
+  let execGmBusy = false;
+  const execGmThreadId = db.getGmThreadId();
+  if (execGmThreadId && typeof room.sdk.threads.get === "function") {
+    try {
+      const gmThread = await room.sdk.threads.get({ threadId: execGmThreadId });
+      const status = (gmThread as unknown as { status?: string } | null)?.status;
+      if (status === "active" || status === "starting") {
+        execGmBusy = true;
+      }
+    } catch {
+      execGmBusy = false;
+    }
+  }
+
+  for (const task of staleReviews) {
+    const ev = db.listEvidenceForTask(task.id);
+    const res = classifyExecutiveReviewResolution({
+      task,
+      project,
+      evidenceSummaries: ev.map((e) => e.summary),
+      caveats: ev.flatMap((e) => e.caveats),
+      siblingTasks: projectTasks,
+      ar: isAr,
+    });
+
+    if (res.action === "auto_approve") {
+      db.updateTask(
+        task.id,
+        {
+          stage: "done",
+          progressPct: 100,
+          approvalSource: "gm_executive",
+          reviewLane: "owner",
+          approvedBySeatId: "seat_gm",
+          approvalAuditNote: res.reason.slice(0, 600),
+          reviewLaneEnteredAt: null,
+          lastError: null,
+        },
+        "owner",
+      );
+      db.logActivity({
+        projectId,
+        taskId: task.id,
+        actorSeatId: "seat_gm",
+        kind: "task_gm_approved",
+        summary: `Auto-resolved verified review: ${task.title}`,
+      });
+      executiveReviewNudgeState.delete(task.id);
+      autoApprovedIds.push(task.id);
+      changed = true;
+      continue;
+    }
+
+    if (res.action === "auto_defer_dependency") {
+      db.updateTask(
+        task.id,
+        {
+          stage: "blocked",
+          blockedKind: "gm_dependency_hold",
+          blockedReason: res.reason.slice(0, 400),
+          reviewLane: "owner",
+          reviewLaneEnteredAt: null,
+          lastError: null,
+        },
+        "owner",
+      );
+      db.logActivity({
+        projectId,
+        taskId: task.id,
+        actorSeatId: "seat_gm",
+        kind: "task_deferred",
+        summary: `Auto-deferred dependency hold: ${task.title}`,
+      });
+      executiveReviewNudgeState.delete(task.id);
+      autoDeferredIds.push(task.id);
+      changed = true;
+      continue;
+    }
+
+    if (res.action === "auto_escalate_human") {
+      let esc = db.findOpenEscalationByTask(task.id);
+      if (!esc) {
+        esc = db.createEscalation({
+          projectId,
+          taskId: task.id,
+          workerThreadId: task.activeThreadId,
+          level: "executive_gm",
+          obstacleSummary: res.plainSummary,
+          rawDetails: task.criticSummary || res.plainSummary,
+          choices: res.choices,
+        });
+      }
+      if (esc.level !== "human") {
+        await escalateToHuman(room, db, {
+          escalationId: esc.id,
+          plainSummary: res.plainSummary,
+          whyHumanNeeded: res.whyHumanNeeded,
+          recommendedAction: res.choices[0],
+          choices: res.choices,
+        });
+      }
+      db.updateTask(
+        task.id,
+        { reviewLane: "owner", reviewLaneEnteredAt: now },
+        "owner",
+      );
+      executiveReviewNudgeState.delete(task.id);
+      autoEscalatedIds.push(task.id);
+      changed = true;
+      continue;
+    }
+
+    // res.action === "re_prompt_gm"
+    const prior = executiveReviewNudgeState.get(task.id);
+    if (!opts?.force) {
+      if (
+        !prior &&
+        task.reviewLaneEnteredAt !== null &&
+        now - task.reviewLaneEnteredAt < EXECUTIVE_REVIEW_NUDGE_COOLDOWN_MS
+      ) {
+        continue;
+      }
+      if (prior && now - prior.lastNudgeAt < EXECUTIVE_REVIEW_NUDGE_COOLDOWN_MS) {
+        continue;
+      }
+    }
+    if (execGmBusy && !opts?.force) {
+      continue;
+    }
+
+    const shouldSelfRevise =
+      res.canAutoRevise &&
+      task.autoRevisionCount < project.maxAutoRevisions &&
+      ((prior && prior.count >= 1) ||
+        (task.reviewLaneEnteredAt !== null &&
+          now - task.reviewLaneEnteredAt >= 20 * 60 * 1000));
+
+    if (shouldSelfRevise) {
+      db.updateTask(
+        task.id,
+        {
+          autoRevisionCount: task.autoRevisionCount + 1,
+          reviewLane: "owner",
+          reviewLaneEnteredAt: null,
+        },
+        "owner",
+      );
+      executiveReviewNudgeState.delete(task.id);
+      try {
+        await requestTaskChanges(
+          room,
+          db,
+          task.id,
+          `Autonomous Watchdog revision (${task.autoRevisionCount + 1}/${project.maxAutoRevisions}): ${res.reason}`,
+        );
+        autoRevisedIds.push(task.id);
+        changed = true;
+      } catch (err) {
+        room.log.warn(`Auto-revision failed for ${task.id}: ${String(err)}`);
+      }
+      continue;
+    }
+
+    pendingNudgeTasks.push({ task, reason: res.reason });
+    executiveReviewNudgeState.set(task.id, {
+      lastNudgeAt: now,
+      count: (prior?.count ?? 0) + 1,
+    });
+    nudgedIds.push(task.id);
+  }
+
+  if (pendingNudgeTasks.length > 0) {
+    const lines = [
+      `[EXECUTIVE GM AUTO-RESOLUTION FOLLOW-UP] Project: ${project.name} (${projectId})`,
+      `The following ${pendingNudgeTasks.length} technical/HOLD review task(s) remain unresolved:`,
+      ...pendingNudgeTasks.map(
+        ({ task, reason }) => `- ${task.id} [${task.riskLevel}] ${task.title}: ${reason}`,
+      ),
+      "Call hq_gm_review_task for each task explicitly (approve_technical / request_revision / defer_waiting / escalate_owner_decision).",
+    ];
+    try {
+      const exec = await ensureExecutiveGmThread(room, db);
+      await room.sdk.threads.send({
+        threadId: exec.threadId,
+        mode: "auto",
+        input: [{ type: "text", text: lines.join("\n"), mentions: [] }],
+      });
+    } catch (err) {
+      room.log.warn(`Could not send stale executive_review nudge for ${projectId}: ${String(err)}`);
+    }
+  }
+
+  if (changed) {
+    publishSnapshot(room, db);
+  }
+  if (autoApprovedIds.length > 0) {
+    await checkAndCloseCompletedMilestones(room, db, projectId);
+    await checkGmWaitingHoldsForProject(
+      room,
+      db,
+      projectId,
+      `Auto-resolved ${autoApprovedIds.length} verified task(s)`,
+    );
+    await kickAutoSwarmQueue(room, db, projectId);
+  }
+
+  return {
+    autoApprovedIds,
+    autoDeferredIds,
+    autoEscalatedIds,
+    autoRevisedIds,
+    nudgedIds,
+  };
 }
 
 export const WAITING_HOLD_CHECK_COOLDOWN_MS = 5 * 60 * 1000;

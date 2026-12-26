@@ -22,6 +22,7 @@ import { ProjectAvatar } from "./ProjectAvatar";
 type NotificationCenterProps = {
   locale: "ar" | "en";
   onOpenItem: (item: AwarenessNotificationItem) => void;
+  pendingItems?: readonly AwarenessNotificationItem[];
 };
 
 function kindLabel(kind: CcAwarenessKind, ar: boolean): string {
@@ -69,13 +70,26 @@ function BellIcon({ muted }: { muted: boolean }) {
 /**
  * Compact header Inbox Popover + Sound Selector for Command Center awareness.
  */
-export function AwarenessBellPopover({ locale, onOpenItem }: NotificationCenterProps) {
+export function AwarenessBellPopover({
+  locale,
+  onOpenItem,
+  pendingItems = [],
+}: NotificationCenterProps) {
   const ar = locale === "ar";
   const { items, prefs } = useAwareness();
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<"inbox" | "sounds">("inbox");
 
-  const unreadCount = items.filter((i) => !i.read).length;
+  const pendingTaskIds = new Set(
+    pendingItems.map((p) => p.taskId).filter((id): id is string => Boolean(id)),
+  );
+  const pendingIds = new Set(pendingItems.map((p) => p.id));
+  const mergedEphemeral = items.filter(
+    (i) => !pendingIds.has(i.id) && (!i.taskId || !pendingTaskIds.has(i.taskId)),
+  );
+  const displayItems = [...pendingItems, ...mergedEphemeral];
+  const unreadEphemeral = mergedEphemeral.filter((i) => !i.read).length;
+  const unreadCount = pendingItems.length + unreadEphemeral;
   const snoozeRemainingMin =
     prefs.mutedUntilMs && prefs.mutedUntilMs > Date.now()
       ? Math.max(1, Math.ceil((prefs.mutedUntilMs - Date.now()) / 60_000))
@@ -119,7 +133,7 @@ export function AwarenessBellPopover({ locale, onOpenItem }: NotificationCenterP
               aria-pressed={tab === "inbox"}
               onClick={() => setTab("inbox")}
             >
-              {ar ? `الإشعارات (${items.length})` : `Inbox (${items.length})`}
+              {ar ? `الإشعارات (${displayItems.length})` : `Inbox (${displayItems.length})`}
             </button>
             <button
               type="button"
@@ -166,7 +180,7 @@ export function AwarenessBellPopover({ locale, onOpenItem }: NotificationCenterP
                     </>
                   )}
                 </div>
-                {unreadCount > 0 ? (
+                {unreadEphemeral > 0 ? (
                   <button
                     type="button"
                     className="cc-btn cc-btn-sm"
@@ -177,7 +191,7 @@ export function AwarenessBellPopover({ locale, onOpenItem }: NotificationCenterP
                 ) : null}
               </div>
 
-              {items.length === 0 ? (
+              {displayItems.length === 0 ? (
                 <p className="cc-empty-inline">
                   {ar
                     ? "لا توجد إشعارات جديدة حالياً."
@@ -185,15 +199,17 @@ export function AwarenessBellPopover({ locale, onOpenItem }: NotificationCenterP
                 </p>
               ) : (
                 <div className="cc-notif-list">
-                  {items.map((item) => (
+                  {displayItems.map((item) => {
+                    const isPending = pendingIds.has(item.id);
+                    return (
                     <button
                       key={item.id}
                       type="button"
                       className={
-                        item.read ? "cc-notif-item cc-notif-read" : "cc-notif-item"
+                        !isPending && item.read ? "cc-notif-item cc-notif-read" : "cc-notif-item"
                       }
                       onClick={() => {
-                        markNotificationRead(item.id);
+                        if (!isPending) markNotificationRead(item.id);
                         setOpen(false);
                         onOpenItem(item);
                       }}
@@ -210,6 +226,11 @@ export function AwarenessBellPopover({ locale, onOpenItem }: NotificationCenterP
                           <span className={`cc-tone-pill ${kindToneClass(item.kind)}`}>
                             {kindLabel(item.kind, ar)}
                           </span>
+                          {isPending ? (
+                            <span className="cc-bell-pending-tag">
+                              {ar ? "معلّق الآن" : "Active"}
+                            </span>
+                          ) : null}
                           <span className="cc-meta-chip">{item.projectName}</span>
                         </div>
                         <span className="cc-prog-caption cc-ltr-num">
@@ -221,7 +242,8 @@ export function AwarenessBellPopover({ locale, onOpenItem }: NotificationCenterP
                         <span className="cc-notif-reason">{item.reason}</span>
                       ) : null}
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

@@ -281,9 +281,10 @@ export function humanizeTechnicalText(
     /\b(?:esc|task|sub|ev|dec|ms|seat)_[a-z0-9_]+\b/gi,
     /\b[0-9a-f]{7,40}\b/gi,
     /\.gm\/[^\s،,.;)]+/gi,
+    /symlinks\/capacitor-ios/gi,
     /(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|apk|aab|dll)/gi,
     /\b[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|dll)\b/gi,
-    /\b(?:MemoryDb|trapServices|getDoc|core\.autocrlf=true|no-llm-wasm|Windows junction|TAP|DTO|ENOENT|xcrun|DEX|JVM|BOM|FCM|SHA-256)\b/gi,
+    /\b(?:MemoryDb|trapServices|getDoc|core\.autocrlf=true|no-llm-wasm|Windows junction|cap:sync:ios|TypeScript\s+checkproject|Firebase\s+iOS|AASA\s+404|TAP|DTO|ENOENT|xcrun|DEX|JVM|BOM|FCM|SHA-256|SwiftPM|Capacitor|EPERM)\b/gi,
     /\b\d+\/\d+\s*(?:حالات|بند)?\s*(?:في\s+)?(?:trapServices|MemoryDb)/gi,
   ];
 
@@ -291,6 +292,11 @@ export function humanizeTechnicalText(
   for (const re of jargonPatterns) {
     if (re.test(text)) hadJargon = true;
     re.lastIndex = 0;
+  }
+
+  if (!hadJargon) {
+    const plain = original.length > 280 ? `${original.slice(0, 277).trim()}...` : original;
+    return { plain, hadJargon: false };
   }
 
   if (/XcodeBuildMCP|spawn\s+xcrun\s+ENOENT/i.test(text)) {
@@ -310,11 +316,12 @@ export function humanizeTechnicalText(
   text = text
     .replace(/\b(?:esc|task|sub|ev|dec|ms|seat)_[a-z0-9_]+\b/gi, "")
     .replace(/\.gm\/[^\s،,.;)]+/gi, "")
+    .replace(/symlinks\/capacitor-ios/gi, "")
     .replace(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|apk|aab|dll)/gi, "")
     .replace(/\b[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|dll)\b/gi, "")
     .replace(/\b[0-9a-f]{7,40}\b/gi, "")
-    .replace(/XcodeBuildMCP|spawn\s+xcrun\s+ENOENT|core\.autocrlf=true|no-llm-wasm|Windows junction/gi, "")
-    .replace(/\b(?:MemoryDb|trapServices|getDoc|TAP|ENOENT|xcrun|DEX|JVM|BOM|SHA-256)\b/gi, "")
+    .replace(/XcodeBuildMCP|spawn\s+xcrun\s+ENOENT|core\.autocrlf=true|no-llm-wasm|Windows junction|cap:sync:ios|TypeScript\s+checkproject|Firebase\s+iOS|AASA\s+404/gi, "")
+    .replace(/\b(?:MemoryDb|trapServices|getDoc|TAP|ENOENT|xcrun|DEX|JVM|BOM|SHA-256|SwiftPM|Capacitor|EPERM|FCM)\b/gi, "")
     .replace(/(?:دليل|بصمة|متابعة|المرجع)\s*[:.]?\s*(?=[.،,]|$)/g, "")
     .replace(/\s{2,}/g, " ")
     .replace(/\s+([.،,؛:])/g, "$1")
@@ -332,4 +339,230 @@ export function humanizeTechnicalText(
 
   const clipped = text.length > 280 ? `${text.slice(0, 277).trim()}...` : text;
   return { plain: clipped, hadJargon };
+}
+
+export type ExecutiveReviewResolution =
+  | { action: "auto_approve"; reason: string }
+  | { action: "auto_defer_dependency"; reason: string }
+  | {
+      action: "auto_escalate_human";
+      plainSummary: string;
+      whyHumanNeeded: string;
+      choices: string[];
+    }
+  | { action: "re_prompt_gm"; reason: string; canAutoRevise: boolean };
+
+const VERIFIED_PASS_RE =
+  /اجتازت المراجعة والاختبارات|يمكن تمرير المهمة|all tests pass|verified cleanly|دون فحوص فاشلة/i;
+const OPEN_SOFTWARE_BUG_RE =
+  /عيوب\s+Android\s+مفتوحة|فقدان الكتابة|تجاوز إداري|فشل\s+O\b|فشل\s+\d|دون دليل خادمي|اختبارات حرجة غير مكتملة|failing tests|open\s+bugs?|race condition/i;
+const PHYSICAL_HUMAN_BLOCKER_RE =
+  /لا يوجد\s+Mac|يتطلب\s+Mac|بدون\s+Mac|Xcode\s*\d*\+?\s*(?:مقوض|مفقود|غير متاح)|هوية\s+Apple|عتادًا?\s+فعلي|الأدلة الحية للمرشح الحالي مفقودة|أجهزة\s+فعلية|هاتفين\s+و?Android\s+TV|no\s+authorized\s+mac|requires?\s+(?:a\s+)?mac|physical\s+(?:iphone|device|android\s+tv)|apple\s+developer\s+(?:team|account|signing)|release\s+keystore/i;
+const DEPENDENCY_WAIT_RE =
+  /بعد\s+[A-Z]\d+(?:\.\d+)?(?:-LIVE)?|لا توجد حزم معتمدة|لم يحدث نشر|اختبار Oracle الإنتاجي محجوب|الأدلة الفعلية مفقودة|بعد اكتمال الجولة|بانتظار اكتمال|pending\s+prerequisites|blocked\s+on\s+dep|waiting\s+(?:for|on)\s+(?:build|deploy|release)/i;
+const READY_FOR_RELEASE_RE =
+  /ready to submit|جاهزة للإرسال|جاهزة للنشر|جاهز للإطلاق|ready for live|ready to release/i;
+
+/**
+ * Pure classification for tasks sitting in `gm_review` or `executive_review`.
+ * Strictly enforces AI-first autonomous resolution while escalating only true
+ * human-only blockers (physical Mac/devices/signing keys or ready exclusive owner gates).
+ */
+export function classifyExecutiveReviewResolution(input: {
+  task: {
+    id: string;
+    projectId: string;
+    title: string;
+    targetOutcome?: string;
+    description?: string;
+    riskLevel: string;
+    stage: string;
+    reviewLane: string;
+    criticVerdict: string;
+    criticSummary: string;
+    ownerKind: string;
+  };
+  project: {
+    autonomyMode: string;
+    autoApproveMaxRisk?: string;
+    pausedByOwner?: boolean;
+  } | null;
+  evidenceSummaries: readonly string[];
+  caveats: readonly string[];
+  siblingTasks?: readonly { id: string; stage: string; title: string }[];
+  ar?: boolean;
+}): ExecutiveReviewResolution {
+  const ar = input.ar !== false;
+  const { task, project } = input;
+  const gate = classifyOwnerBusinessGate({
+    title: task.title,
+    targetOutcome: task.targetOutcome,
+    description: task.description,
+    riskLevel: task.riskLevel,
+    ownerKind: task.ownerKind,
+    ar,
+  });
+  const holdInfo = detectHoldOrIncompleteEvidence({
+    title: task.title,
+    criticSummary: task.criticSummary,
+    criticVerdict: task.criticVerdict,
+    evidenceSummaries: input.evidenceSummaries,
+    caveats: input.caveats,
+    ar,
+  });
+  const allText = [
+    task.title,
+    task.criticSummary,
+    ...input.evidenceSummaries,
+    ...input.caveats,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const hasOpenBugs = OPEN_SOFTWARE_BUG_RE.test(allText);
+  const hasPhysicalBlocker = PHYSICAL_HUMAN_BLOCKER_RE.test(allText);
+  const hasDependencyWait = DEPENDENCY_WAIT_RE.test(allText);
+  const isReadyRelease = READY_FOR_RELEASE_RE.test(allText) && !holdInfo.isHold;
+
+  // 1. Auto-approve verified internal non-critical tasks in full_autonomous projects.
+  //    Wait/dependency phrases inside historical *evidence* items must not override a final Critic pass!
+  const criticPassedCleanly =
+    task.criticVerdict === "pass" && !HARD_FAILURE_RE.test(task.criticSummary);
+  if (
+    project &&
+    !project.pausedByOwner &&
+    project.autonomyMode === "full_autonomous" &&
+    !gate.requiresOwner &&
+    (!holdInfo.isHold || criticPassedCleanly) &&
+    task.riskLevel !== "critical" &&
+    (criticPassedCleanly ||
+      (task.riskLevel === "low" &&
+        VERIFIED_PASS_RE.test(task.criticSummary) &&
+        !OPEN_SOFTWARE_BUG_RE.test(task.criticSummary)))
+  ) {
+    return {
+      action: "auto_approve",
+      reason:
+        humanizeTechnicalText(task.criticSummary, ar).plain ||
+        (ar
+          ? "اجتازت المهمة التحقق المستقل دون أخطاء واعتُمدت تلقائياً."
+          : "Passed independent verification with zero failures and auto-approved."),
+    };
+  }
+
+  // Evaluate dependency / hardware / open-bug classification against the latest critic summary
+  // plus *latest* evidence only (historical rounds may mention superseded failures).
+  const latestText = [
+    task.title,
+    task.criticSummary,
+    ...(input.evidenceSummaries.slice(-2)),
+    ...(input.caveats.slice(-2)),
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const hasLatestOpenBugs = OPEN_SOFTWARE_BUG_RE.test(task.criticSummary);
+  const hasLatestPhysical = PHYSICAL_HUMAN_BLOCKER_RE.test(task.criticSummary);
+  const hasLatestDependency = DEPENDENCY_WAIT_RE.test(latestText) && !hasLatestOpenBugs;
+
+  // 2. Auto-defer dependency waits silently so they don't clog review queues.
+  //    Never swallow a task whose critic summary itself states a physical Mac/hardware blocker!
+  const hasOpenSiblings = input.siblingTasks
+    ? input.siblingTasks.some((s) => s.id !== task.id && s.stage !== "done")
+    : true;
+  if (
+    (DEPENDENCY_WAIT_RE.test(task.criticSummary) || (hasLatestDependency && !hasLatestPhysical)) &&
+    !hasLatestOpenBugs &&
+    !isReadyRelease &&
+    hasOpenSiblings
+  ) {
+    const cleaned = humanizeTechnicalText(task.criticSummary, ar).plain;
+    return {
+      action: "auto_defer_dependency",
+      reason:
+        cleaned ||
+        (ar
+          ? "مؤجلة تلقائياً بانتظار اكتمال المهام أو الحزم السابقة المعتمدة."
+          : "Automatically deferred pending prerequisite tasks or signed builds."),
+    };
+  }
+
+  // 3a. Physical hardware / Mac / devices / signing-only blocker with zero open local bugs.
+  if ((hasLatestPhysical || (hasPhysicalBlocker && !hasOpenBugs)) && !hasLatestOpenBugs) {
+    const isMacIos = /Mac|Xcode|iPhone|Apple|App Store/i.test(allText);
+    if (isMacIos) {
+      return {
+        action: "auto_escalate_human",
+        plainSummary: ar
+          ? "اكتملت الفحوص المحلية بنجاح، لكن توقيع وأرشفة وتشغيل نسخة iPhone يحتاج جهاز Mac مفوّضاً وهوية Apple وجهاز iPhone فعلي."
+          : "Local checks passed, but signing, archiving, and running the iPhone build requires an authorized Mac, Apple Developer identity, and physical iPhone.",
+        whyHumanNeeded: ar
+          ? "لا يستطيع الذكاء الاصطناعي توفير جهاز Mac أو شهادة Apple أو هاتف iPhone فعلي."
+          : "AI cannot supply a physical Mac, Apple signing identity, or physical iPhone.",
+        choices: ar
+          ? [
+              "ربط جهاز Mac وهوية Apple وiPhone لاستكمال الأرشفة والتوقيع",
+              "تأجيل حزمة iPhone مؤقتاً ومتابعة إطلاق الويب وAndroid أولاً",
+              "إعداد خط بناء سحابي CI بعد توفير شهادة التوقيع",
+            ]
+          : [
+              "Connect an authorized Mac, Apple account, and iPhone to finish signing",
+              "Defer iPhone packaging for now and ship Web & Android first",
+              "Set up a macOS CI build pipeline once signing certificates are provided",
+            ],
+      };
+    }
+    return {
+      action: "auto_escalate_human",
+      plainSummary: ar
+        ? "اكتملت الفحوص المحلية، لكن التحقق النهائي يتطلب تشغيل النسخة على الأجهزة الفعلية وتأكيد النتيجة."
+        : "Local checks passed, but final verification requires running the build on physical devices and confirming results.",
+      whyHumanNeeded: ar
+        ? "لا يستطيع الذكاء الاصطناعي تشغيل التطبيق على أجهزة فعلية غير متصلة."
+        : "AI cannot test on physical devices that are not connected.",
+      choices: ar
+        ? [
+            "تشغيل الحزمة على الأجهزة الفعلية وتأكيد النتيجة",
+            "تفويض شخص آخر لتنفيذ جولة الأجهزة الفعلية",
+            "تأجيل الإطلاق العام لحين توفر الأجهزة",
+          ]
+        : [
+            "Run the build on physical devices and confirm the result",
+            "Delegate the physical device verification round to a teammate",
+            "Defer public release until devices are available",
+          ],
+    };
+  }
+
+  // 3b. Ready exclusive owner business gate (no HOLD).
+  if (gate.requiresOwner && !holdInfo.isHold) {
+    return {
+      action: "auto_escalate_human",
+      plainSummary:
+        humanizeTechnicalText(task.criticSummary || task.title, ar).plain ||
+        task.title,
+      whyHumanNeeded: gate.reason,
+      choices: ar
+        ? [
+            "اعتماد التنفيذ/الإطلاق الآن",
+            "طلب مراجعة إضافية قبل الاعتماد",
+            "تأجيل الإطلاق مؤقتاً",
+          ]
+        : [
+            "Approve execution / release now",
+            "Request an extra review before approval",
+            "Defer release for now",
+          ],
+    };
+  }
+
+  // 4. Everything else (open local bugs, HOLD failures, missing server tests) stays with GM / agents.
+  return {
+    action: "re_prompt_gm",
+    reason: holdInfo.isHold
+      ? holdInfo.reason
+      : humanizeTechnicalText(task.criticSummary, ar).plain ||
+        (ar
+          ? "مهمة تقنية بانتظار حسم GM أو إرجاعها للوكلاء لإصلاح العيوب."
+          : "Technical task awaiting GM resolution or revision by agents."),
+    canAutoRevise: !gate.requiresOwner && !hasPhysicalBlocker,
+  };
 }

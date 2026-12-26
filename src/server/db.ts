@@ -404,6 +404,14 @@ export class CommandCenterDb {
       CREATE INDEX IF NOT EXISTS idx_proj_ref_img_project ON project_reference_images(project_id, created_at DESC);
     `);
 
+    // Idempotent cleanup: ensure already-done tasks never keep stale unfinished subtasks.
+    this.db.exec(`
+      UPDATE subtasks
+      SET status = 'done', progress_pct = 100
+      WHERE status != 'done'
+        AND task_id IN (SELECT id FROM tasks WHERE stage = 'done');
+    `);
+
     const now = Date.now();
     const seatCount = (
       this.db.prepare("SELECT COUNT(*) as n FROM agent_seats").get() as { n: number }
@@ -1778,6 +1786,14 @@ export class CommandCenterDb {
         Date.now(),
         id,
       );
+    if (nextStage === "done" && current.stage !== "done") {
+      this.db
+        .prepare(
+          `UPDATE subtasks SET status = 'done', progress_pct = 100, updated_at = ?
+           WHERE task_id = ? AND status != 'done'`,
+        )
+        .run(Date.now(), id);
+    }
     return this.getTask(id)!;
   }
 

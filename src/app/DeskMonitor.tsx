@@ -116,6 +116,7 @@ type ProjectGroupBucket = {
   openDecisions: DecisionCard[];
   liveSwarms: LiveSwarmRow[];
   needsYouCount: number;
+  gmReviewCount: number;
 };
 
 /**
@@ -349,6 +350,7 @@ export function DeskMonitor({
       const pHumanEsc = humanEscalations.filter((e) => e.projectId === pid);
       const pGmEsc = gmEscalations.filter((e) => e.projectId === pid);
       const pReview = reviewTasks.filter((t) => t.projectId === pid);
+      const pGmReview = gmReviewTasks.filter((t) => t.projectId === pid);
       const pBlocked = ownerManualBlockedTasks.filter((t) => t.projectId === pid);
       const pHumanTasks = humanTasks.filter((t) => t.projectId === pid);
       const pHumanSubs = humanSubtasks.filter(
@@ -370,7 +372,8 @@ export function DeskMonitor({
         pNeeds > 0 ||
         pDecs.length > 0 ||
         pSwarms.length > 0 ||
-        pGmEsc.length > 0;
+        pGmEsc.length > 0 ||
+        pGmReview.length > 0;
       if (!isVisible) {
         quietProjects.push(proj);
         continue;
@@ -388,6 +391,7 @@ export function DeskMonitor({
         openDecisions: pDecs,
         liveSwarms: pSwarms,
         needsYouCount: pNeeds,
+        gmReviewCount: pGmReview.length,
       });
     }
     projectBuckets.sort(
@@ -1327,6 +1331,11 @@ export function DeskMonitor({
                             {bucket.gmEscalations.length > 0 ? (
                               <span className="cc-meta-chip cc-ltr-num">
                                 {ar ? `معالجة GM: ${bucket.gmEscalations.length}` : `GM: ${bucket.gmEscalations.length}`}
+                              </span>
+                            ) : null}
+                            {bucket.gmReviewCount > 0 ? (
+                              <span className="cc-pill cc-stage-gm-review cc-ltr-num">
+                                {ar ? `مراجعة GM: ${bucket.gmReviewCount}` : `GM review: ${bucket.gmReviewCount}`}
                               </span>
                             ) : null}
                           </div>

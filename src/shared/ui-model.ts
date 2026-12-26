@@ -15,12 +15,14 @@ import {
   OWNER_GATE_LABELS_EN,
   REVIEW_LANES,
   classifyBlockedTaskHandling,
+  classifyExecutiveReviewResolution,
   classifyOwnerBusinessGate,
   detectHoldOrIncompleteEvidence,
   hasOnlyBlockedRemainingSteps,
   humanizeTechnicalText,
   type BlockedHandlingMode,
   type BlockedKind,
+  type ExecutiveReviewResolution,
   type OwnerGateCategory,
   type ReviewLane,
 } from "./governance-policy";
@@ -36,6 +38,7 @@ export {
   REVIEW_LANES,
   auditSnapshotHumanItems,
   classifyBlockedTaskHandling,
+  classifyExecutiveReviewResolution,
   classifyOwnerBusinessGate,
   detectHoldOrIncompleteEvidence,
   evaluateHumanOnlyClaim,
@@ -43,6 +46,7 @@ export {
   humanizeTechnicalText,
   type BlockedHandlingMode,
   type BlockedKind,
+  type ExecutiveReviewResolution,
   type HumanOnlyReason,
   type HumanPolicyEvaluation,
   type HumanPolicyVerdict,
@@ -956,8 +960,9 @@ export function computeTaskProgress(
   if (subtasks.length > 0) {
     const sum = subtasks.reduce((acc, s) => acc + subtaskEffectiveProgress(s), 0);
     raw = Math.min(95, Math.round(sum / subtasks.length));
-  } else if (task.stage === "review") {
-    raw = Math.max(raw, 90);
+  }
+  if (task.stage === "review") {
+    raw = Math.min(95, Math.max(raw, Math.round(task.progressPct), 90));
   }
   return { verifiedPct: 0, activePct: Math.min(95, raw) };
 }
@@ -966,6 +971,8 @@ export type ProgressRollup = {
   totalTasks: number;
   doneTasks: number;
   reviewTasks: number;
+  ownerReviewTasks: number;
+  gmReviewTasks: number;
   blockedTasks: number;
   doingTasks: number;
   backlogTasks: number;
@@ -983,6 +990,8 @@ function computeRollupForTasks(
       totalTasks: 0,
       doneTasks: 0,
       reviewTasks: 0,
+      ownerReviewTasks: 0,
+      gmReviewTasks: 0,
       blockedTasks: 0,
       doingTasks: 0,
       backlogTasks: 0,
@@ -992,6 +1001,8 @@ function computeRollupForTasks(
   }
   let doneTasks = 0;
   let reviewTasks = 0;
+  let ownerReviewTasks = 0;
+  let gmReviewTasks = 0;
   let blockedTasks = 0;
   let doingTasks = 0;
   let backlogTasks = 0;
@@ -999,8 +1010,11 @@ function computeRollupForTasks(
 
   for (const task of subset) {
     if (task.stage === "done") doneTasks += 1;
-    else if (task.stage === "review") reviewTasks += 1;
-    else if (task.stage === "blocked") blockedTasks += 1;
+    else if (task.stage === "review") {
+      reviewTasks += 1;
+      if (task.reviewLane === "owner") ownerReviewTasks += 1;
+      else gmReviewTasks += 1;
+    } else if (task.stage === "blocked") blockedTasks += 1;
     else if (task.stage === "doing") doingTasks += 1;
     else backlogTasks += 1;
 
@@ -1012,6 +1026,8 @@ function computeRollupForTasks(
     totalTasks,
     doneTasks,
     reviewTasks,
+    ownerReviewTasks,
+    gmReviewTasks,
     blockedTasks,
     doingTasks,
     backlogTasks,

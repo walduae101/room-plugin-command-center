@@ -29,7 +29,9 @@ import {
   computeProjectProgress,
   computeTaskProgress,
   evaluateHumanOnlyClaim,
+  humanizeTechnicalText,
   nextSubtaskStatus,
+  resolveTextDir,
   type AgentSeat,
   type IntakeStatus,
   type OwnerKind,
@@ -62,7 +64,11 @@ import {
   AwarenessBellPopover,
   AwarenessTopBanner,
 } from "./src/app/NotificationCenter";
-import { pushAwarenessEvent } from "./src/app/notifications-store";
+import {
+  pushAwarenessEvent,
+  type AwarenessNotificationItem,
+} from "./src/app/notifications-store";
+import { NeedsYouCard } from "./src/app/NeedsYouCard";
 import { unlockCcAudioContext } from "./src/shared/sound-catalog";
 import { projectAccentHex } from "./src/shared/project-identity";
 
@@ -639,7 +645,9 @@ function CommandCenterPanel() {
   const [railQuery, setRailQuery] = useState("");
   const [editingGoal, setEditingGoal] = useState(false);
   const [composerDrawer, setComposerDrawer] = useState<"none" | "task" | "milestone">("none");
-  const [taskStageFilter, setTaskStageFilter] = useState<"all" | "doing" | "review" | "backlog" | "done">("all");
+  const [taskStageFilter, setTaskStageFilter] = useState<
+    "all" | "doing" | "review" | "gm_review" | "blocked" | "backlog" | "done"
+  >("all");
   const [expandedMilestones, setExpandedMilestones] = useState<Record<string, boolean>>({});
   const [expandedSubtasks, setExpandedSubtasks] = useState<Record<string, boolean>>({});
   const [addingSubtaskFor, setAddingSubtaskFor] = useState<string | null>(null);
@@ -709,6 +717,9 @@ function CommandCenterPanel() {
     const review = scopedTasks.filter(
       (t) => t.stage === "review" && t.reviewLane === "owner",
     ).length;
+    const gmReview = scopedTasks.filter(
+      (t) => t.stage === "review" && t.reviewLane !== "owner",
+    ).length;
     const blocked = scopedTasks.filter((t) => t.stage === "blocked").length;
     const openDecisions = snapshot.decisions.filter(
       (d) =>
@@ -754,6 +765,7 @@ function CommandCenterPanel() {
       doing,
       backlog,
       review,
+      gmReview,
       blocked,
       orphanedBlocked,
       openDecisions,
@@ -763,8 +775,102 @@ function CommandCenterPanel() {
     };
   }, [scopedTasks, snapshot.tasks, snapshot.subtasks, snapshot.decisions, snapshot.escalations, selectedProjectId]);
 
+  const pendingOwnerBellItems = useMemo<AwarenessNotificationItem[]>(() => {
+    const projectById = new Map(snapshot.projects.map((p) => [p.projectId, p]));
+    const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]));
+    const items: AwarenessNotificationItem[] = [];
+    const seenTaskIds = new Set<string>();
+
+    for (const esc of snapshot.escalations) {
+      if (esc.level !== "human") continue;
+      const proj = projectById.get(esc.projectId);
+      const task = taskById.get(esc.taskId);
+      seenTaskIds.add(esc.taskId);
+      items.push({
+        id: `pending_esc_${esc.id}`,
+        kind: "escalation",
+        projectId: esc.projectId,
+        projectName: proj?.name ?? esc.projectId,
+        taskId: esc.taskId,
+        title: task?.title ?? esc.taskId,
+        reason: humanizeTechnicalText(esc.plainSummary || esc.obstacleSummary, ar).plain,
+        createdAt: esc.levelEnteredAt || esc.updatedAt,
+        read: false,
+      });
+    }
+
+    for (const t of snapshot.tasks) {
+      if (t.stage !== "review" || t.reviewLane !== "owner" || seenTaskIds.has(t.id)) continue;
+      const proj = projectById.get(t.projectId);
+      seenTaskIds.add(t.id);
+      items.push({
+        id: `pending_rev_${t.id}`,
+        kind: "approval",
+        projectId: t.projectId,
+        projectName: proj?.name ?? t.projectId,
+        taskId: t.id,
+        title: t.title,
+        reason: ar ? "جاهزة لاعتمادك" : "Ready for your approval",
+        createdAt: t.reviewLaneEnteredAt || t.updatedAt,
+        read: false,
+      });
+    }
+
+    for (const d of snapshot.decisions) {
+      if (d.status !== "open" || !d.blocking || d.category !== "requirements") continue;
+      const proj = d.projectId ? projectById.get(d.projectId) : null;
+      items.push({
+        id: `pending_dec_${d.id}`,
+        kind: "approval",
+        projectId: d.projectId,
+        projectName: proj?.name ?? (ar ? "عام" : "Global"),
+        taskId: d.taskId,
+        title: humanizeTechnicalText(d.prompt, ar).plain,
+        reason: ar ? "قرار مطلوب لمتابعة الطيار الآلي" : "Decision needed to continue Autopilot",
+        createdAt: d.createdAt,
+        read: false,
+      });
+    }
+
+    for (const t of snapshot.tasks) {
+      if (t.stage !== "blocked" || seenTaskIds.has(t.id)) continue;
+      const proj = projectById.get(t.projectId);
+      if (
+        classifyBlockedTaskHandling({
+          task: t,
+          project: proj,
+          subtasks: snapshot.subtasks,
+        }) !== "owner_manual"
+      ) {
+        continue;
+      }
+      items.push({
+        id: `pending_blk_${t.id}`,
+        kind: "escalation",
+        projectId: t.projectId,
+        projectName: proj?.name ?? t.projectId,
+        taskId: t.id,
+        title: t.title,
+        reason: humanizeTechnicalText(
+          t.lastError || (ar ? "متوقفة وتحتاج قراراً أو إعادة تشغيل" : "Blocked and needs owner action"),
+          ar,
+        ).plain,
+        createdAt: t.updatedAt,
+        read: false,
+      });
+    }
+
+    return items.sort((a, b) => b.createdAt - a.createdAt);
+  }, [snapshot.projects, snapshot.tasks, snapshot.subtasks, snapshot.escalations, snapshot.decisions, ar]);
+
   const filteredTasks = useMemo(() => {
     if (taskStageFilter === "all") return scopedTasks;
+    if (taskStageFilter === "review") {
+      return scopedTasks.filter((t) => t.stage === "review" && t.reviewLane === "owner");
+    }
+    if (taskStageFilter === "gm_review") {
+      return scopedTasks.filter((t) => t.stage === "review" && t.reviewLane !== "owner");
+    }
     return scopedTasks.filter((t) => t.stage === taskStageFilter);
   }, [scopedTasks, taskStageFilter]);
 
@@ -804,28 +910,41 @@ function CommandCenterPanel() {
           })
         : null;
     const subtaskOpen = addingSubtaskFor === task.id;
+    const isGmReview = task.stage === "review" && task.reviewLane !== "owner";
     const stageClass =
       task.stage === "doing"
         ? "cc-pill cc-stage-doing"
-        : task.stage === "review"
-          ? "cc-pill cc-stage-review"
-          : task.stage === "blocked"
-            ? "cc-pill cc-stage-blocked"
-            : task.stage === "done"
-              ? "cc-pill cc-stage-done"
-              : "cc-pill cc-stage-backlog";
+        : isGmReview
+          ? "cc-pill cc-stage-gm-review"
+          : task.stage === "review"
+            ? "cc-pill cc-stage-review"
+            : task.stage === "blocked"
+              ? "cc-pill cc-stage-blocked"
+              : task.stage === "done"
+                ? "cc-pill cc-stage-done"
+                : "cc-pill cc-stage-backlog";
+    const stageLabelText = isGmReview
+      ? task.reviewLane === "executive_review"
+        ? ar ? "مراجعة Executive GM" : "Executive GM Review"
+        : ar ? "مراجعة Project GM" : "Project GM Review"
+      : stageLabels[task.stage];
+    const displayStepName = step
+      ? isGmReview && step.gate === "owner"
+        ? ar ? "مراجعة GM" : "GM Review"
+        : step.name
+      : "";
 
     return (
       <article key={task.id} className="cc-tree-task">
         <div className="cc-tree-head">
           <div className="cc-goal-main">
             <div className="cc-chip-row">
-              <span className={stageClass}>{stageLabels[task.stage]}</span>
+              <span className={stageClass}>{stageLabelText}</span>
               <span className="cc-meta-chip">
                 {seat ? seat.name : task.ownerKind === "human" ? ownerLabels.human : "—"}
               </span>
               {steps.length > 0 ? (
-                <span className="cc-step-stepper" aria-label={`${step?.name ?? ""} ${task.currentStepIndex + 1}/${steps.length}`}>
+                <span className="cc-step-stepper" aria-label={`${displayStepName} ${task.currentStepIndex + 1}/${steps.length}`}>
                   <span className="cc-step-dots" aria-hidden="true">
                     {steps.map((s) => (
                       <span
@@ -841,7 +960,7 @@ function CommandCenterPanel() {
                     ))}
                   </span>
                   <span className="cc-ltr-num">
-                    {step ? `${step.name} ${task.currentStepIndex + 1}/${steps.length}` : `${task.currentStepIndex + 1}/${steps.length}`}
+                    {step ? `${displayStepName} ${task.currentStepIndex + 1}/${steps.length}` : `${task.currentStepIndex + 1}/${steps.length}`}
                   </span>
                 </span>
               ) : null}
@@ -849,11 +968,16 @@ function CommandCenterPanel() {
                 {prog.verifiedPct === 100 ? "100%" : `${prog.activePct}%`}
               </span>
             </div>
-            <h3 className={task.stage === "done" ? "cc-item-title cc-text-done" : "cc-item-title"}>
+            <h3
+              className={task.stage === "done" ? "cc-item-title cc-text-done" : "cc-item-title"}
+              dir={resolveTextDir(task.title, locale)}
+            >
               {task.title}
             </h3>
             {task.targetOutcome ? (
-              <p className="cc-item-notes">{task.targetOutcome}</p>
+              <p className="cc-item-notes" dir={resolveTextDir(task.targetOutcome, locale)}>
+                {task.targetOutcome}
+              </p>
             ) : null}
           </div>
 
@@ -928,7 +1052,7 @@ function CommandCenterPanel() {
               <span className="cc-meta-chip">{ar ? "وكيل واحد" : "Single agent"}</span>
             )}
 
-            {task.stage === "review" ? (
+            {task.stage === "review" && !isGmReview ? (
               <button
                 type="button"
                 className="cc-btn cc-btn-sm cc-btn-primary"
@@ -1444,7 +1568,10 @@ function CommandCenterPanel() {
                           t.stage === "review" &&
                           t.reviewLane === "owner",
                       ).length;
-                      const pAlert = pOpenDecs + pReviewOwner;
+                      const pHumanEsc = snapshot.escalations.filter(
+                        (e) => e.level === "human" && e.projectId === p.projectId,
+                      ).length;
+                      const pAlert = pOpenDecs + pReviewOwner + pHumanEsc;
                       return (
                         <button
                           key={p.projectId}
@@ -1490,8 +1617,13 @@ function CommandCenterPanel() {
 
           <AwarenessBellPopover
             locale={locale}
+            pendingItems={pendingOwnerBellItems}
             onOpenItem={(item) => {
-              if (item.taskId) {
+              if (item.kind === "escalation" && item.projectId) {
+                void focusProject(item.projectId, "focus");
+                if (item.taskId) openInspector({ taskId: item.taskId });
+              } else if (item.taskId) {
+                if (item.projectId) void focusProject(item.projectId);
                 openInspector({ taskId: item.taskId });
               } else if (item.projectId) {
                 void focusProject(item.projectId, "focus");
@@ -1722,7 +1854,11 @@ function CommandCenterPanel() {
       <AwarenessTopBanner
         locale={locale}
         onOpenItem={(item) => {
-          if (item.taskId) {
+          if (item.kind === "escalation" && item.projectId) {
+            void focusProject(item.projectId, "focus");
+            if (item.taskId) openInspector({ taskId: item.taskId });
+          } else if (item.taskId) {
+            if (item.projectId) void focusProject(item.projectId);
             openInspector({ taskId: item.taskId });
           } else if (item.projectId) {
             void focusProject(item.projectId, "focus");
@@ -1759,7 +1895,10 @@ function CommandCenterPanel() {
                 t.stage === "review" &&
                 t.reviewLane === "owner",
             ).length;
-            const alertCount = openDecs + pReviewOwner;
+            const pHumanEsc = snapshot.escalations.filter(
+              (e) => e.level === "human" && e.projectId === project.projectId,
+            ).length;
+            const alertCount = openDecs + pReviewOwner + pHumanEsc;
             return (
               <button
                 key={project.projectId}
@@ -1870,13 +2009,17 @@ function CommandCenterPanel() {
                   const openDecs = snapshot.decisions.filter(
                     (d) => d.status === "open" && d.projectId === project.projectId,
                   ).length;
+                  const humanEscCount = snapshot.escalations.filter(
+                    (e) => e.level === "human" && e.projectId === project.projectId,
+                  ).length;
                   const isActive =
                     Boolean(project.ultimateGoal.trim()) ||
                     roll.totalTasks > 0 ||
-                    openDecs > 0;
+                    openDecs > 0 ||
+                    humanEscCount > 0;
                   const attentionScore =
-                    roll.blockedTasks * 3 + roll.reviewTasks * 2 + openDecs;
-                  return { project, roll, openDecs, isActive, attentionScore };
+                    humanEscCount * 4 + roll.ownerReviewTasks * 3 + roll.blockedTasks * 2 + openDecs;
+                  return { project, roll, openDecs, humanEscCount, isActive, attentionScore };
                 });
 
                 const activeList = enriched
@@ -1896,6 +2039,7 @@ function CommandCenterPanel() {
                   project,
                   roll,
                   openDecs,
+                  humanEscCount,
                 }: (typeof enriched)[number]) => {
                   const activeOverrideCount = snapshot.projectSeatOverrides.filter(
                     (ov) =>
@@ -1966,10 +2110,22 @@ function CommandCenterPanel() {
                             {ar ? "يعمل الآن" : "running"}
                           </span>
                         ) : null}
-                        {roll.reviewTasks > 0 ? (
+                        {humanEscCount > 0 ? (
+                          <span className="cc-pill cc-stage-blocked">
+                            <span className="cc-ltr-num">{humanEscCount}</span>{" "}
+                            {ar ? "قرار عاجل" : "urgent"}
+                          </span>
+                        ) : null}
+                        {roll.ownerReviewTasks > 0 ? (
                           <span className="cc-pill cc-stage-review">
-                            <span className="cc-ltr-num">{roll.reviewTasks}</span>{" "}
-                            {ar ? "مراجعة" : "rev"}
+                            <span className="cc-ltr-num">{roll.ownerReviewTasks}</span>{" "}
+                            {ar ? "بانتظارك" : "needs you"}
+                          </span>
+                        ) : null}
+                        {roll.gmReviewTasks > 0 ? (
+                          <span className="cc-pill cc-stage-gm-review">
+                            <span className="cc-ltr-num">{roll.gmReviewTasks}</span>{" "}
+                            {ar ? "مراجعة GM" : "GM review"}
                           </span>
                         ) : null}
                         {roll.blockedTasks > 0 ? (
@@ -2477,6 +2633,139 @@ function CommandCenterPanel() {
                     );
                   })()}
 
+                  {(() => {
+                    const projHumanEscalations = snapshot.escalations.filter(
+                      (e) => e.level === "human" && e.projectId === selectedProject.projectId,
+                    );
+                    const projEscIds = new Set(projHumanEscalations.map((e) => e.taskId));
+                    const projOwnerReviews = scopedTasks.filter(
+                      (t) =>
+                        t.stage === "review" &&
+                        t.reviewLane === "owner" &&
+                        !projEscIds.has(t.id),
+                    );
+                    const projOwnerBlocked = scopedTasks.filter(
+                      (t) =>
+                        t.stage === "blocked" &&
+                        !projEscIds.has(t.id) &&
+                        classifyBlockedTaskHandling({
+                          task: t,
+                          project: selectedProject,
+                          subtasks: snapshot.subtasks,
+                        }) === "owner_manual",
+                    );
+                    const totalOwnerItems =
+                      projHumanEscalations.length +
+                      projOwnerReviews.length +
+                      projOwnerBlocked.length;
+                    if (totalOwnerItems === 0) return null;
+                    return (
+                      <section
+                        className="cc-project-attention-strip"
+                        aria-label={ar ? "يحتاج تدخلك في هذا المشروع" : "Needs your attention in this project"}
+                      >
+                        <div className="cc-row-between">
+                          <h3 className="cc-section-title">
+                            {ar
+                              ? `يحتاج تدخلك في هذا المشروع (${totalOwnerItems})`
+                              : `Needs your attention (${totalOwnerItems})`}
+                          </h3>
+                        </div>
+                        <div className="cc-list">
+                          {projHumanEscalations.map((esc) => (
+                            <NeedsYouCard
+                              key={esc.id}
+                              escalation={esc}
+                              taskTitle={
+                                snapshot.tasks.find((t) => t.id === esc.taskId)?.title ?? esc.taskId
+                              }
+                              locale={locale}
+                              onInspectTask={(taskId) => openInspector({ taskId })}
+                            />
+                          ))}
+                          {projOwnerReviews.map((t) => (
+                            <article key={t.id} className="cc-dock-card">
+                              <div className="cc-swarm-live-head">
+                                <div className="cc-chip-row">
+                                  <span className="cc-pill cc-stage-review">
+                                    {ar ? "بانتظار اعتمادك" : "Ready for approval"}
+                                  </span>
+                                  <strong className="cc-item-title" dir={resolveTextDir(t.title, locale)}>
+                                    {t.title}
+                                  </strong>
+                                </div>
+                                <div className="cc-row-actions">
+                                  <button
+                                    type="button"
+                                    className="cc-btn cc-btn-sm cc-btn-primary"
+                                    onClick={() =>
+                                      void rpc
+                                        .call("approveTask", { taskId: t.id })
+                                        .then((res) => {
+                                          applySnapshot(res.snapshot);
+                                          toast.success(ar ? "تم اعتماد المهمة" : "Task approved");
+                                        })
+                                        .catch((err) => toast.error(String(err).slice(0, 100)))
+                                    }
+                                  >
+                                    {ar ? "اعتماد" : "Approve"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="cc-btn cc-btn-sm"
+                                    onClick={() => openInspector({ taskId: t.id })}
+                                  >
+                                    {ar ? "فحص" : "Inspect"}
+                                  </button>
+                                </div>
+                              </div>
+                            </article>
+                          ))}
+                          {projOwnerBlocked.map((t) => (
+                            <article key={t.id} className="cc-dock-card">
+                              <div className="cc-swarm-live-head">
+                                <div className="cc-chip-row">
+                                  <span className="cc-pill cc-stage-blocked">
+                                    {ar ? "متوقفة" : "Blocked"}
+                                  </span>
+                                  <strong className="cc-item-title" dir={resolveTextDir(t.title, locale)}>
+                                    {t.title}
+                                  </strong>
+                                </div>
+                                <div className="cc-row-actions">
+                                  {t.ownerKind === "agent" ? (
+                                    <button
+                                      type="button"
+                                      className="cc-btn cc-btn-sm cc-btn-primary"
+                                      onClick={() =>
+                                        void rpc
+                                          .call("dispatchTask", { taskId: t.id, force: true })
+                                          .then((res) => {
+                                            applySnapshot(res.snapshot);
+                                            toast.success(ar ? "تمت إعادة التشغيل" : "Task restarted");
+                                          })
+                                          .catch((err) => toast.error(String(err).slice(0, 100)))
+                                      }
+                                    >
+                                      {ar ? "إعادة تشغيل" : "Retry"}
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    className="cc-btn cc-btn-sm"
+                                    onClick={() => openInspector({ taskId: t.id })}
+                                  >
+                                    {ar ? "فحص" : "Inspect"}
+                                  </button>
+                                </div>
+                              </div>
+                            </article>
+                          ))}
+                        </div>
+                      </section>
+                    );
+                  })()}
+
                   <ClarificationCards
                     cards={snapshot.decisions.filter(
                       (d) => d.projectId === selectedProject.projectId,
@@ -2506,7 +2795,13 @@ function CommandCenterPanel() {
                         [
                           ["all", ar ? "الكل" : "All", summary.total],
                           ["doing", ar ? "قيد التنفيذ" : "Running", summary.doing],
-                          ["review", ar ? "بانتظار الاعتماد" : "Review", summary.review],
+                          ["review", ar ? "بانتظارك" : "Needs you", summary.review],
+                          ...(summary.gmReview > 0
+                            ? ([["gm_review", ar ? "مراجعة GM" : "GM review", summary.gmReview]] as const)
+                            : []),
+                          ...(summary.blocked > 0
+                            ? ([["blocked", ar ? "متوقفة" : "Blocked", summary.blocked]] as const)
+                            : []),
                           ["backlog", ar ? "في الانتظار" : "Queued", summary.backlog],
                           ["done", ar ? "مكتملة" : "Done", summary.done],
                         ] as const
@@ -2767,17 +3062,32 @@ function CommandCenterPanel() {
                     if (taskStageFilter !== "all" && groupTasks.length === 0) return null;
                     const open = isMilestoneOpen(m.id, groupTasks, idx);
                     const hasDoing = groupTasks.some((t) => t.stage === "doing");
-                    const hasReview = groupTasks.some((t) => t.stage === "review");
-                    const hasBlocked = groupTasks.some((t) => t.stage === "blocked");
-                    const groupPill = hasBlocked
+                    const hasOwnerReview = groupTasks.some(
+                      (t) => t.stage === "review" && t.reviewLane === "owner",
+                    );
+                    const hasGmReview = groupTasks.some(
+                      (t) => t.stage === "review" && t.reviewLane !== "owner",
+                    );
+                    const hasOwnerBlocked = groupTasks.some(
+                      (t) =>
+                        t.stage === "blocked" &&
+                        classifyBlockedTaskHandling({
+                          task: t,
+                          project: snapshot.projects.find((p) => p.projectId === t.projectId),
+                          subtasks: snapshot.subtasks,
+                        }) === "owner_manual",
+                    );
+                    const groupPill = hasOwnerBlocked
                       ? { cls: "cc-pill cc-stage-blocked", text: ar ? "متوقف" : "Blocked" }
-                      : hasReview
-                        ? { cls: "cc-pill cc-stage-review", text: ar ? "بانتظارك" : "Review" }
-                        : hasDoing
-                          ? { cls: "cc-pill cc-stage-doing", text: ar ? "يعمل الآن" : "Running" }
-                          : mr.totalTasks > 0 && mr.doneTasks === mr.totalTasks
-                            ? { cls: "cc-pill cc-stage-done", text: ar ? "مكتمل" : "Done" }
-                            : { cls: "cc-pill cc-stage-backlog", text: ar ? "مخطط" : "Planned" };
+                      : hasOwnerReview
+                        ? { cls: "cc-pill cc-stage-review", text: ar ? "بانتظارك" : "Needs you" }
+                        : hasGmReview
+                          ? { cls: "cc-pill cc-stage-gm-review", text: ar ? "مراجعة GM" : "GM review" }
+                          : hasDoing
+                            ? { cls: "cc-pill cc-stage-doing", text: ar ? "يعمل الآن" : "Running" }
+                            : mr.totalTasks > 0 && mr.doneTasks === mr.totalTasks
+                              ? { cls: "cc-pill cc-stage-done", text: ar ? "مكتمل" : "Done" }
+                              : { cls: "cc-pill cc-stage-backlog", text: ar ? "مخطط" : "Planned" };
 
                     return (
                       <section key={m.id} className="cc-milestone-group">
@@ -2800,7 +3110,7 @@ function CommandCenterPanel() {
                               {snapshot.projects.find((p) => p.projectId === m.projectId)?.name ?? m.projectId}
                             </span>
                           ) : null}
-                          <span className="cc-milestone-title" dir="auto">{m.title}</span>
+                          <span className="cc-milestone-title" dir={resolveTextDir(m.title, locale)}>{m.title}</span>
                           <span className={groupPill.cls}>{groupPill.text}</span>
                           <span className="cc-milestone-prog">
                             <span className="cc-dual-bar cc-milestone-bar">

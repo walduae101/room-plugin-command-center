@@ -702,4 +702,46 @@ describe("CommandCenterDb & honest progress math", () => {
 
     sqlite.close();
   });
+
+  it("auto-closes subtasks when task becomes done, keeps review activePct >= 90, and separates ownerReviewTasks vs gmReviewTasks (v1.0.2)", () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_v", name: "Verify", kind: "standard" }]);
+
+    const doneTask = db.createTask({ projectId: "proj_v", title: "Already done task" });
+    const s1 = db.createSubtask({ taskId: doneTask.id, title: "Sub 1" });
+    const s2 = db.createSubtask({ taskId: doneTask.id, title: "Sub 2" });
+    db.updateSubtask(s1.id, { status: "done" });
+    db.updateTask(doneTask.id, { stage: "done" }, "owner");
+
+    const snapDone = db.getSnapshot();
+    expect(snapDone.subtasks.filter((s) => s.taskId === doneTask.id).every((s) => s.status === "done")).toBe(true);
+
+    const revOwner = db.createTask({ projectId: "proj_v", title: "Owner review" });
+    db.createSubtask({ taskId: revOwner.id, title: "Unfinished sub" });
+    db.updateTask(revOwner.id, { stage: "review", reviewLane: "owner", progressPct: 30 }, "owner");
+
+    const revGm = db.createTask({ projectId: "proj_v", title: "GM review" });
+    db.updateTask(revGm.id, { stage: "review", reviewLane: "executive_review", progressPct: 90 }, "owner");
+
+    const snap = db.getSnapshot();
+    expect(
+      computeTaskProgress(
+        snap.tasks.find((t) => t.id === revOwner.id)!,
+        snap.subtasks.filter((s) => s.taskId === revOwner.id),
+      ).activePct,
+    ).toBeGreaterThanOrEqual(90);
+
+    const roll = computeProjectProgress("proj_v", snap.tasks, snap.subtasks);
+    expect(roll.reviewTasks).toBe(2);
+    expect(roll.ownerReviewTasks).toBe(1);
+    expect(roll.gmReviewTasks).toBe(1);
+
+    // Also test constructor cleanup on pre-existing stale subtask
+    sqlite.prepare("UPDATE subtasks SET status = 'todo', progress_pct = 0 WHERE id = ?").run(s2.id);
+    const reopenedDb = new CommandCenterDb(sqlite);
+    expect(reopenedDb.getSubtask(s2.id)?.status).toBe("done");
+
+    sqlite.close();
+  });
 });

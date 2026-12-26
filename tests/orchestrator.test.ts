@@ -1120,4 +1120,28 @@ describe("Executive GM & pipeline orchestrator", () => {
 
     await harness.lifecycle.dispose();
   });
+
+  it("computes live swarm elapsedSec from active thread createdAt instead of stale task creation time (v1.0.2)", async () => {
+    const { harness } = await setupHost();
+    const created = (await harness.behavior.callRpc("createTask", {
+      projectId: "proj_alpha",
+      title: "Long-lived task with fresh worker thread",
+      useSwarm: false,
+    })) as { snapshot: { tasks: Array<{ id: string; activeThreadId: string }> } };
+    const taskId = created.snapshot.tasks[0]!.id;
+    const dispatched = (await harness.behavior.callRpc("dispatchTask", {
+      taskId,
+    })) as { snapshot: { tasks: Array<{ id: string; activeThreadId: string | null }> } };
+    const task = dispatched.snapshot.tasks.find((t) => t.id === taskId)!;
+    expect(task.activeThreadId).toBeTruthy();
+
+    const desk = (await harness.behavior.callRpc("getLiveDeskSnapshot", {
+      projectId: "proj_alpha",
+    })) as { activeSwarms: Array<{ taskId: string; elapsedSec: number }> };
+    const row = desk.activeSwarms.find((r) => r.taskId === task.id);
+    expect(row).toBeDefined();
+    expect(row!.elapsedSec).toBeLessThan(60);
+
+    await harness.lifecycle.dispose();
+  });
 });

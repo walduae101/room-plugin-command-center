@@ -8,6 +8,7 @@ import {
   evaluateAndRouteReviewTask,
   kickAutoSwarmQueue,
   publishSnapshot,
+  resolveStaleExecutiveReviews,
 } from "./orchestrator";
 import { raiseWorkerObstacle, sweepTimedOutEscalations } from "./escalations";
 import { classifyBlockedTaskHandling } from "../shared/model";
@@ -174,6 +175,7 @@ export async function runWatchdogSweep(
   retiredSeats: string[];
   escalatedToL2: string[];
   escalatedToHuman: string[];
+  autoResolvedReviews: string[];
 }> {
   const now = opts?.now ?? Date.now();
   const staleMs = opts?.staleThresholdMs ?? STALE_WORKER_MS;
@@ -184,6 +186,7 @@ export async function runWatchdogSweep(
   const kickedTasks: string[] = [];
   const auditedMilestones: string[] = [];
   const retiredSeats: string[] = [];
+  const autoResolvedReviews: string[] = [];
 
   for (const project of snap.projects) {
     if (project.status !== "active" || project.pausedByOwner) continue;
@@ -388,6 +391,25 @@ export async function runWatchdogSweep(
           }
         }
       }
+
+      try {
+        const autoRes = await resolveStaleExecutiveReviews(
+          room,
+          db,
+          project.projectId,
+          { now },
+        );
+        autoResolvedReviews.push(
+          ...autoRes.autoApprovedIds,
+          ...autoRes.autoDeferredIds,
+          ...autoRes.autoEscalatedIds,
+          ...autoRes.autoRevisedIds,
+        );
+      } catch (err) {
+        room.log.warn(
+          `Autonomous review resolution failed for ${project.projectId}: ${String(err)}`,
+        );
+      }
     }
 
     // 6. Auto-retire idle dynamic GM-hired project seats (never owner-created seats)
@@ -431,5 +453,6 @@ export async function runWatchdogSweep(
     retiredSeats,
     escalatedToL2: escSweep.escalatedToL2,
     escalatedToHuman: escSweep.escalatedToHuman,
+    autoResolvedReviews,
   };
 }

@@ -6,6 +6,7 @@ import {
 } from "@cloudroom-dev/plugin-sdk/testing";
 import {
   classifyBlockedTaskHandling,
+  classifyExecutiveReviewResolution,
   classifyOwnerBusinessGate,
   detectHoldOrIncompleteEvidence,
   humanizeTechnicalText,
@@ -17,6 +18,8 @@ import {
   evaluateAndRouteReviewTask,
   kickAutoSwarmQueue,
   resetBlockedHoldCooldownForTest,
+  resetExecutiveReviewCooldownForTest,
+  resolveStaleExecutiveReviews,
   retriageFullAutonomousReviews,
   triageAutonomousBlockedTasks,
 } from "../src/server/orchestrator";
@@ -492,5 +495,163 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     expect(resolveTextDir("Build release pipeline", "ar")).toBe("ltr");
     expect(resolveTextDir("1234", "ar")).toBe("rtl");
     expect(resolveTextDir("1234", "en")).toBe("ltr");
+  });
+
+  it("classifies stuck executive_review items into all 4 autonomous outcomes (v1.0.2)", () => {
+    const proj = { autonomyMode: "full_autonomous", autoApproveMaxRisk: "medium", pausedByOwner: false };
+
+    // 1. A2.3 verified low-risk pass -> auto_approve
+    expect(
+      classifyExecutiveReviewResolution({
+        task: {
+          id: "t_a23",
+          projectId: "proj_aryoon",
+          title: "A2.3 · مراجعة البلاغات المصوّرة في لوحة المشرف قبل النشر",
+          riskLevel: "low",
+          stage: "review",
+          reviewLane: "executive_review",
+          criticVerdict: "escalate_owner",
+          criticSummary: "اجتازت المراجعة والاختبارات المطلوبة دون فحوص فاشلة؛ العزل، التزامن، الصلاحيات موثقة.",
+          ownerKind: "agent",
+        },
+        project: proj,
+        evidenceSummaries: [],
+        caveats: [],
+        ar: true,
+      }).action,
+    ).toBe("auto_approve");
+
+    // 2. A3.2 Mac/iPhone hardware blocker -> auto_escalate_human with 3 plain choices
+    const a32 = classifyExecutiveReviewResolution({
+      task: {
+        id: "t_a32",
+        projectId: "proj_aryoon",
+        title: "A3.2 · تجهيز تطبيق iPhone وحزمة App Store",
+        riskLevel: "critical",
+        stage: "review",
+        reviewLane: "executive_review",
+        criticVerdict: "escalate_owner",
+        criticSummary: "لا يمكن اعتماد المهمة ذاتيًا: ما زال التحقق الحي والتوقيع والأرشيف وتشغيل iPhone متوقفًا ويتطلب Mac مفوضًا وهوية Apple وعتادًا فعليًا.",
+        ownerKind: "agent",
+      },
+      project: proj,
+      evidenceSummaries: ["43/43 و15/15 و197/197 نجحت محلياً"],
+      caveats: [],
+      ar: true,
+    });
+    expect(a32.action).toBe("auto_escalate_human");
+    if (a32.action === "auto_escalate_human") {
+      expect(a32.choices).toHaveLength(3);
+      expect(a32.plainSummary).toContain("Mac");
+      expect(a32.plainSummary).not.toContain("ENOENT");
+    }
+
+    // 3. A4.2 / T3.2-LIVE waiting on unfinished siblings -> auto_defer_dependency
+    expect(
+      classifyExecutiveReviewResolution({
+        task: {
+          id: "t_a42",
+          projectId: "proj_aryoon",
+          title: "A4.2 · إرسال النسخ المعتمدة والتحقق من الإتاحة المجانية",
+          riskLevel: "critical",
+          stage: "review",
+          reviewLane: "executive_review",
+          criticVerdict: "escalate_owner",
+          criticSummary: "لا يمكن اعتماد A4.2 ذاتيًا: لم يحدث نشر أو إرسال، ولا إثبات متجر عام أو توقيع أو قبول مالك.",
+          ownerKind: "agent",
+        },
+        project: proj,
+        evidenceSummaries: [],
+        caveats: [],
+        siblingTasks: [{ id: "t_a31", stage: "doing", title: "A3.1" }],
+        ar: true,
+      }).action,
+    ).toBe("auto_defer_dependency");
+
+    // 4. S2.1 / A3.1 open software bugs -> re_prompt_gm (canAutoRevise=true)
+    const s21 = classifyExecutiveReviewResolution({
+      task: {
+        id: "t_s21",
+        projectId: "proj_siraj",
+        title: "S2.1 · تصحيح عزل التمويل بعد الحجز والجدولة",
+        riskLevel: "low",
+        stage: "review",
+        reviewLane: "executive_review",
+        criticVerdict: "escalate_owner",
+        criticSummary: "المهمة لا يمكن اعتمادها: ما زال HOLD قائمًا مع فشل O، وتجاوز إداري بعد التثبيت.",
+        ownerKind: "agent",
+      },
+      project: proj,
+      evidenceSummaries: [],
+      caveats: [],
+      ar: true,
+    });
+    expect(s21).toMatchObject({ action: "re_prompt_gm", canAutoRevise: true });
+  });
+
+  it("auto-resolves stale executive_review items in runWatchdogSweep (approve, defer, escalate L3, nudge idle GM)", async () => {
+    resetExecutiveReviewCooldownForTest();
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_p", name: "Aryoon", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_p", autonomyMode: "full_autonomous", maxAutoRevisions: 2 });
+
+    const now = Date.now();
+    const oldTs = now - 25 * 60 * 1000;
+
+    const passT = db.createTask({ projectId: "proj_p", title: "A2.3 · مراجعة البلاغات", riskLevel: "low" });
+    db.addEvidence({ taskId: passT.id, kind: "report", summary: "All checks passed cleanly." });
+    db.updateTask(passT.id, {
+      stage: "review",
+      reviewLane: "executive_review",
+      reviewLaneEnteredAt: oldTs,
+      criticVerdict: "escalate_owner",
+      criticSummary: "اجتازت المراجعة والاختبارات المطلوبة دون فحوص فاشلة.",
+    }, "owner");
+
+    const depT = db.createTask({ projectId: "proj_p", title: "A4.2 · إرسال النسخ المعتمدة", riskLevel: "critical" });
+    db.updateTask(depT.id, {
+      stage: "review",
+      reviewLane: "executive_review",
+      reviewLaneEnteredAt: oldTs,
+      criticVerdict: "escalate_owner",
+      criticSummary: "لم يحدث نشر أو إرسال، ولا توجد حزم معتمدة بعد.",
+    }, "owner");
+
+    const macT = db.createTask({ projectId: "proj_p", title: "A3.2 · تجهيز تطبيق iPhone", riskLevel: "critical" });
+    db.updateTask(macT.id, {
+      stage: "review",
+      reviewLane: "executive_review",
+      reviewLaneEnteredAt: oldTs,
+      criticVerdict: "escalate_owner",
+      criticSummary: "يتطلب Mac مفوضًا وهوية Apple وعتادًا فعليًا لتشغيل iPhone.",
+    }, "owner");
+
+    const bugT = db.createTask({ projectId: "proj_p", title: "S2.1 · تصحيح عزل التمويل", riskLevel: "low" });
+    db.updateTask(bugT.id, {
+      stage: "review",
+      reviewLane: "executive_review",
+      reviewLaneEnteredAt: now - 11 * 60 * 1000,
+      criticVerdict: "escalate_owner",
+      criticSummary: "ما زال HOLD قائمًا مع فشل O، وتجاوز إداري بعد التثبيت.",
+    }, "owner");
+
+    const { room, sent, published } = createTestRoom();
+    const sweep = await runWatchdogSweep(room, db, { now });
+    expect(sweep.autoResolvedReviews).toContain(passT.id);
+    expect(sweep.autoResolvedReviews).toContain(depT.id);
+    expect(sweep.autoResolvedReviews).toContain(macT.id);
+    expect(db.getTask(passT.id)?.stage).toBe("done");
+    expect(db.getTask(depT.id)).toMatchObject({ stage: "blocked", blockedKind: "gm_dependency_hold" });
+    expect(db.findOpenEscalationByTask(macT.id)?.level).toBe("human");
+    expect(published.some((p) => p.channel === "owner-attention")).toBe(true);
+    expect(sent.some((m) => JSON.stringify(m).includes(bugT.id))).toBe(true);
+
+    // Calling again immediately respects 10m cooldown for bugT
+    sent.length = 0;
+    const second = await resolveStaleExecutiveReviews(room, db, "proj_p", { now: now + 60_000 });
+    expect(second.nudgedIds).toEqual([]);
+    expect(second.autoRevisedIds).toEqual([]);
+    sqlite.close();
   });
 });

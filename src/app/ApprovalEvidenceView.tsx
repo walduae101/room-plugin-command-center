@@ -8,10 +8,12 @@ import {
 } from "../shared/project-identity";
 import {
   humanizeTechnicalText,
+  resolveTextDir,
   type ApprovalPackage,
   type CriticVerdict,
   type EvidenceAttachment,
   type EvidenceItem,
+  type ReviewLane,
   type TaskItem,
 } from "../shared/ui-model";
 
@@ -22,9 +24,14 @@ type ApprovalEvidenceViewProps = {
   >;
   evidence: readonly EvidenceItem[];
   subtaskCounts?: { done: number; total: number };
+  reviewLane?: ReviewLane;
+  isHold?: boolean;
   mode: "card" | "drawer";
   locale: "ar" | "en";
 };
+
+const PREVIEWABLE_TEXT_EXT_RE =
+  /\.(?:md|markdown|txt|json|jsonl|log|patch|diff|csv|yml|yaml|xml|html)$/i;
 
 const packageCache = new Map<string, ApprovalPackage>();
 
@@ -94,10 +101,31 @@ function fileIconLabel(att: EvidenceAttachment): string {
   return "FILE";
 }
 
-function criticLabel(verdict: CriticVerdict, ar: boolean): string | null {
-  if (verdict === "pass") return ar ? "Critic: اجتاز" : "Critic: Pass";
-  if (verdict === "revise") return ar ? "Critic: يحتاج تعديل" : "Critic: Revise";
-  if (verdict === "escalate_owner") return ar ? "Critic: يحتاج قرارك" : "Critic: Needs you";
+function criticLabel(
+  verdict: CriticVerdict,
+  ar: boolean,
+  reviewLane?: ReviewLane,
+  isHold?: boolean,
+): { text: string; className: string } | null {
+  if (
+    reviewLane === "gm_review" ||
+    reviewLane === "executive_review" ||
+    (isHold && verdict === "escalate_owner")
+  ) {
+    return {
+      text: ar ? "تحت مراجعة GM" : "Under GM review",
+      className: "cc-pill cc-stage-gm-review",
+    };
+  }
+  if (verdict === "pass") {
+    return { text: ar ? "Critic: اجتاز" : "Critic: Pass", className: "cc-pill cc-stage-done" };
+  }
+  if (verdict === "revise") {
+    return { text: ar ? "Critic: يحتاج تعديل" : "Critic: Revise", className: "cc-pill cc-stage-review" };
+  }
+  if (verdict === "escalate_owner") {
+    return { text: ar ? "Critic: يحتاج قرارك" : "Critic: Needs you", className: "cc-pill cc-stage-review" };
+  }
   return null;
 }
 
@@ -114,6 +142,8 @@ export function ApprovalEvidenceView({
   task,
   evidence,
   subtaskCounts,
+  reviewLane,
+  isHold,
   mode,
   locale,
 }: ApprovalEvidenceViewProps) {
@@ -190,7 +220,8 @@ export function ApprovalEvidenceView({
   const visibleHighlights = pkg.highlights.slice(0, maxHighlights);
   const visibleCaveats = pkg.caveats.slice(0, maxCaveats);
   const hasAnyAttachment = pkg.attachments.length > 0;
-  const cLabel = criticLabel(pkg.criticVerdict, ar);
+  const cMeta = criticLabel(pkg.criticVerdict, ar, reviewLane, isHold);
+  const humanizedSummary = humanizeTechnicalText(pkg.summary, ar).plain;
 
   const handleOpenOrReveal = async (filePath: string, reveal = false) => {
     try {
@@ -283,22 +314,14 @@ export function ApprovalEvidenceView({
                 ? ar ? "الملخّص التنفيذي" : "Executive summary"
                 : ar ? "ملخّص الدليل" : "Evidence summary"}
             </span>
-            {cLabel ? (
-              <span
-                className={
-                  pkg.criticVerdict === "pass"
-                    ? "cc-pill cc-stage-done"
-                    : "cc-pill cc-stage-review"
-                }
-              >
-                {cLabel}
+            {cMeta ? (
+              <span className={cMeta.className}>
+                {cMeta.text}
               </span>
             ) : null}
           </div>
-          <p className="cc-hero-goal-text" dir="auto">
-            {mode === "card"
-              ? humanizeTechnicalText(pkg.summary, ar).plain
-              : pkg.summary}
+          <p className="cc-hero-goal-text" dir={resolveTextDir(humanizedSummary, locale)}>
+            {humanizedSummary}
           </p>
         </div>
       ) : null}
@@ -310,9 +333,12 @@ export function ApprovalEvidenceView({
             {ar ? "تنبيهات وتحفّظات قبل الاعتماد" : "Caveats & warnings"}
           </span>
           <ul className="cc-ev-list">
-            {visibleCaveats.map((c, idx) => (
-              <li key={idx} dir="auto">{c}</li>
-            ))}
+            {visibleCaveats.map((c, idx) => {
+              const plain = humanizeTechnicalText(c, ar).plain;
+              return (
+                <li key={idx} dir={resolveTextDir(plain, locale)}>{plain}</li>
+              );
+            })}
           </ul>
         </div>
       ) : null}
@@ -324,9 +350,12 @@ export function ApprovalEvidenceView({
             {ar ? "ما تم إنجازه والتحقق منه" : "Verified highlights"}
           </span>
           <ul className="cc-ev-list">
-            {visibleHighlights.map((h, idx) => (
-              <li key={idx} dir="auto">{h}</li>
-            ))}
+            {visibleHighlights.map((h, idx) => {
+              const plain = humanizeTechnicalText(h, ar).plain;
+              return (
+                <li key={idx} dir={resolveTextDir(plain, locale)}>{plain}</li>
+              );
+            })}
           </ul>
         </div>
       ) : null}
@@ -424,20 +453,23 @@ export function ApprovalEvidenceView({
           <div className="cc-asset-list">
             {[...files, ...reports].map((att) => {
               const sizeStr = formatBytes(att.sizeBytes);
-              const isReport = att.kind === "report";
+              const canPreview = Boolean(
+                att.path &&
+                  (att.kind === "report" || PREVIEWABLE_TEXT_EXT_RE.test(att.path)),
+              );
               return (
                 <div key={att.id} className="cc-asset-chip">
                   <span className={`cc-asset-kind cc-asset-kind-${att.kind}`} dir="ltr">
                     {fileIconLabel(att)}
                   </span>
                   <div className="cc-asset-meta">
-                    <span className="cc-asset-name" dir="auto">{att.label}</span>
+                    <span className="cc-asset-name" dir={resolveTextDir(att.label, locale)}>{att.label}</span>
                     {sizeStr ? (
                       <span className="cc-asset-size cc-ltr-num">{sizeStr}</span>
                     ) : null}
                   </div>
                   <div className="cc-row-actions">
-                    {isReport && att.path ? (
+                    {canPreview && att.path ? (
                       <button
                         type="button"
                         className="cc-btn cc-btn-sm cc-ev-mini-btn"
@@ -471,13 +503,13 @@ export function ApprovalEvidenceView({
             ))}
           </div>
         );
-        if (mode === "card") {
+        if (mode === "card" || techCount > 3) {
           return (
             <details className="cc-tech-evidence-details">
               <summary className="cc-label cc-tech-evidence-summary">
                 {ar ? (
                   <>
-                    عرض الأدلة التقنية للمطورين (<span className="cc-ltr-num">{techCount}</span>)
+                    تفاصيل وملفات تقنية للمطورين (<span className="cc-ltr-num">{techCount}</span>)
                   </>
                 ) : (
                   <>
