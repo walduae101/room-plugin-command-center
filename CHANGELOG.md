@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1 — 2026-12-26
+
+- Added standalone **1-Click Self-Update Bar (`SelfUpdateBar` + `src/server/self-update.ts`)**:
+  - Checks `room.sdk.plugins.checkUpdates({ pluginId: "command-center" })` after startup and inside the periodic watchdog sweep (capped at once every 30 min).
+  - Applies compatible GitHub releases in-place via `room.sdk.plugins.applyUpdate()` without removing the plugin or losing `data.db`.
+  - Automatically yields to `room-plugin-chat-personas`' unified update bar (`window.__ccCpUpdateBarOwner === "chat-personas"`) to prevent duplicate pills.
+- Zero `zod` imports in frontend bundle (`hasZod=False`).
+
 ## 1.0.0 — 2026-12-26
 
 - Public release hardening:

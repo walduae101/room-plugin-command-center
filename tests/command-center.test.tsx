@@ -2009,4 +2009,46 @@ describe("Command Center v2 frontend & compliance", () => {
     expect(arStudio.getAllByText("متاح").length).toBeGreaterThan(0);
     arStudio.unmount();
   });
+
+  it("renders SelfUpdateBar standalone and yields cleanly when chat-personas owns the update bar", async () => {
+    const { SelfUpdateBar, UPDATE_BAR_OWNER_KEY } = await import("../src/app/SelfUpdateBar");
+    const win = window as unknown as Record<string, unknown>;
+    delete win[UPDATE_BAR_OWNER_KEY];
+
+    const snap = emptyBoardSnapshot(600);
+    snap.locale = "en";
+    applySnapshot(snap);
+
+    const preview = {
+      checkedAt: 600,
+      hasUpdate: true,
+      fromVersion: "1.0.0",
+      toVersion: "1.0.2",
+      display: "v1.0.2",
+      applying: false,
+      waitingApproval: false,
+      dismissedVersion: null,
+      lastError: null,
+    };
+
+    const standalone = renderSlot(
+      { component: SelfUpdateBar },
+      { previewStatus: preview },
+      { pluginId: "command-center" },
+    );
+    expect(standalone.container.textContent).toContain("Update ready");
+    expect(standalone.container.textContent).toContain("Command Center v1.0.2");
+    expect(standalone.container.textContent).toContain("Update now");
+    standalone.lifecycle.unmount();
+
+    win[UPDATE_BAR_OWNER_KEY] = "chat-personas";
+    const yielded = renderSlot(
+      { component: SelfUpdateBar },
+      { previewStatus: preview },
+      { pluginId: "command-center" },
+    );
+    expect(yielded.container.textContent).toBe("");
+    yielded.lifecycle.unmount();
+    delete win[UPDATE_BAR_OWNER_KEY];
+  });
 });

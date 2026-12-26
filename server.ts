@@ -102,6 +102,11 @@ import {
   publishBoardSite,
 } from "./src/server/site-publisher";
 import {
+  applySelfUpdateResultSchema,
+  createSelfUpdater,
+  selfUpdateStatusSchema,
+} from "./src/server/self-update";
+import {
   ProjectIconCache,
   findProjectIcon,
   type ProjectIconAsset,
@@ -154,6 +159,22 @@ export const rpcContract = defineRpcContract({
   setLocale: {
     input: z.object({ locale: z.enum(BOARD_LOCALES) }).strict(),
     output: snapshotOutputSchema,
+  },
+  getSelfUpdateStatus: {
+    input: z.null(),
+    output: selfUpdateStatusSchema,
+  },
+  checkSelfUpdateNow: {
+    input: z.null(),
+    output: selfUpdateStatusSchema,
+  },
+  applySelfUpdate: {
+    input: z.null(),
+    output: applySelfUpdateResultSchema,
+  },
+  dismissSelfUpdate: {
+    input: z.object({ version: z.string().max(120).optional() }).strict().optional(),
+    output: selfUpdateStatusSchema,
   },
   ensureGmThread: {
     input: z
@@ -2605,6 +2626,9 @@ export default async function plugin(room: RoomPluginApi) {
 
   /* ── RPC Handlers ──────────────────────────────────────────────────────── */
 
+  const selfUpdater = createSelfUpdater(room);
+  selfUpdater.start();
+
   room.rpc.register(rpcContract, {
     async getBoardSnapshot() {
       await ensureProjectsSynced();
@@ -2618,6 +2642,18 @@ export default async function plugin(room: RoomPluginApi) {
     async setLocale({ locale }) {
       db.setLocale(locale);
       return { snapshot: publishSnapshot(room, db) };
+    },
+    async getSelfUpdateStatus() {
+      return selfUpdater.getStatus();
+    },
+    async checkSelfUpdateNow() {
+      return selfUpdater.checkNow();
+    },
+    async applySelfUpdate() {
+      return selfUpdater.applySelfUpdate();
+    },
+    async dismissSelfUpdate(input) {
+      return selfUpdater.dismiss(input?.version);
     },
     async ensureGmThread({ forceRecreate }) {
       const res = await ensureExecutiveGmThread(room, db, { forceRecreate });
@@ -3472,6 +3508,7 @@ export default async function plugin(room: RoomPluginApi) {
   if (typeof room.background?.schedule === "function") {
     room.background.schedule("command-center-watchdog", "*/3 * * * *", async () => {
       await runWatchdogSweep(room, db);
+      await selfUpdater.maybeCheck();
     });
   }
 
@@ -3754,6 +3791,7 @@ export default async function plugin(room: RoomPluginApi) {
 
   room.log.info("command-center v2 (Executive Board + Single GM + SQLite) loaded");
   room.onDispose(() => {
+    selfUpdater.dispose();
     iconCache.dispose();
     cancelAllAutoSwarmTimers();
     cancelAllEscalationTimers();

@@ -56,6 +56,7 @@ import { ProjectAgentModelsPanel } from "./src/app/ProjectAgentModelsPanel";
 import { ProjectReferenceImages } from "./src/app/ProjectReferenceImages";
 import { ClarificationCards } from "./src/app/ClarificationCards";
 import { DeskMonitor } from "./src/app/DeskMonitor";
+import { SelfUpdateBar } from "./src/app/SelfUpdateBar";
 import { ProjectAvatar, ProjectBadge } from "./src/app/ProjectAvatar";
 import {
   AwarenessBellPopover,
@@ -260,7 +261,7 @@ function CommandCenterBridge() {
     else toast.info(text);
   });
 
-  return null;
+  return <SelfUpdateBar />;
 }
 
 function useHydrateSnapshot() {
