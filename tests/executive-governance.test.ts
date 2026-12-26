@@ -1,0 +1,496 @@
+import Database from "better-sqlite3";
+import { describe, expect, it, vi } from "vitest";
+import {
+  createFakePluginHost,
+  makePluginAgentConfigurationContext,
+} from "@cloudroom-dev/plugin-sdk/testing";
+import {
+  classifyBlockedTaskHandling,
+  classifyOwnerBusinessGate,
+  detectHoldOrIncompleteEvidence,
+  humanizeTechnicalText,
+} from "../src/shared/governance-policy";
+import { CommandCenterDb } from "../src/server/db";
+import { evaluateTaskWithCritic } from "../src/server/critic";
+import {
+  checkGmWaitingHoldsForProject,
+  evaluateAndRouteReviewTask,
+  kickAutoSwarmQueue,
+  resetBlockedHoldCooldownForTest,
+  retriageFullAutonomousReviews,
+  triageAutonomousBlockedTasks,
+} from "../src/server/orchestrator";
+import { runWatchdogSweep } from "../src/server/watchdog";
+import plugin from "../server";
+
+function createTestRoom(opts?: { criticResult?: unknown }) {
+  const sent: unknown[] = [];
+  const published: Array<{ channel: string; payload: unknown }> = [];
+  const room = {
+    pluginId: "command-center",
+    log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    realtime: {
+      publish: (channel: string, payload: unknown) => {
+        published.push({ channel, payload });
+      },
+    },
+    experimental_aiServices: {
+      complete: vi.fn(async () => opts?.criticResult ?? {
+        verdict: "pass",
+        confidence: 0.95,
+        summary: "Verified locally cleanly.",
+        gaps: [],
+      }),
+    },
+    sdk: {
+      projects: { list: vi.fn(async () => [{ id: "proj_p", name: "Atlas", kind: "standard" }]) },
+      threads: {
+        spawn: vi.fn(async () => ({ id: "thr_gm_exec" })),
+        send: vi.fn(async (msg: unknown) => {
+          sent.push(msg);
+          return { ok: true };
+        }),
+        get: vi.fn(async () => ({ id: "thr_gm_exec", status: "idle" })),
+        output: vi.fn(async () => ({ output: "" })),
+        stop: vi.fn(async () => undefined),
+        update: vi.fn(async () => undefined),
+        experimental_listDescendants: vi.fn(async () => []),
+      },
+      environments: {
+        diffFiles: vi.fn(async () => ({ files: [] })),
+      },
+    },
+  };
+  return { room: room as never, sent, published };
+}
+
+describe("Executive Governance & Technical Shield (v5.3)", () => {
+  it("classifies the 5 exclusive owner gates vs internal engineering tasks", () => {
+    expect(
+      classifyOwnerBusinessGate({
+        title: "T8.1 · بناء ويب مستقل بإشعار متاح ومطابقة بيانات اللعبتين",
+      }).requiresOwner,
+    ).toBe(false);
+    expect(
+      classifyOwnerBusinessGate({
+        title: "S2.1 · تصحيح عزل التمويل بعد الحجز والجدولة",
+      }).requiresOwner,
+    ).toBe(false);
+    expect(
+      classifyOwnerBusinessGate({
+        title: "عزل اتجاه LTR للسلاسل والمراجع الرقمية في تصدير PDF",
+      }).requiresOwner,
+    ).toBe(false);
+    expect(
+      classifyOwnerBusinessGate({
+        title: "A3.1 · تجهيز تطبيق Android وحزمة Google Play",
+      }).requiresOwner,
+    ).toBe(false);
+
+    // Genuine owner gates
+    expect(
+      classifyOwnerBusinessGate({ title: "A4.2 · إرسال النسخ المعتمدة والتحقق من الإتاحة المجانية" }),
+    ).toMatchObject({ requiresOwner: true, category: "live_public_release" });
+    expect(
+      classifyOwnerBusinessGate({ title: "شراء خطة استضافة مدفوعة وتفعيل فوترة حقيقية" }),
+    ).toMatchObject({ requiresOwner: true, category: "financial_spend" });
+    expect(
+      classifyOwnerBusinessGate({ title: "ربط شهادة توقيع وإدخال رمز 2FA" }),
+    ).toMatchObject({ requiresOwner: true, category: "physical_hardware_or_keys" });
+    expect(
+      classifyOwnerBusinessGate({ title: "الاعتماد النهائي لإطلاق المشروع" }),
+    ).toMatchObject({ requiresOwner: true, category: "final_launch_signoff" });
+  });
+
+  it("detects HOLD/failed evidence accurately without blocking passed local verification", () => {
+    expect(
+      detectHoldOrIncompleteEvidence({
+        criticVerdict: "escalate_owner",
+        criticSummary: "لا يمكن اعتماد المهمة: فشل Android 8، ولا توجد حزمة AAB موقعة.",
+      }).isHold,
+    ).toBe(true);
+
+    expect(
+      detectHoldOrIncompleteEvidence({
+        criticVerdict: "pass",
+        criticSummary:
+          "يمكن تمرير S2.3 autonomously: تحقق مستقل 9/9، واستمرار HOLD دون نشر.",
+        caveats: ["استمرار HOLD دون نشر"],
+      }).isHold,
+    ).toBe(false);
+
+    expect(
+      detectHoldOrIncompleteEvidence({
+        criticVerdict: "none",
+        evidenceSummaries: ["تقرير التدقيق — الحالة HOLD حتى استكمال التحقق."],
+      }).isHold,
+    ).toBe(true);
+  });
+
+  it("strips developer jargon into plain Arabic summaries", () => {
+    const res = humanizeTechnicalText(
+      "متابعة esc_my48yr6u_g70nfp. المضيف Windows فقط وXcodeBuildMCP يعيد spawn xcrun ENOENT مع 207 رصيد.",
+      true,
+    );
+    expect(res.hadJargon).toBe(true);
+    expect(res.plain).not.toContain("XcodeBuildMCP");
+    expect(res.plain).not.toContain("ENOENT");
+    expect(res.plain).not.toContain("esc_my48yr6u_g70nfp");
+    expect(res.plain).toContain("Mac");
+    expect(res.plain).toContain("207");
+
+    const generic = humanizeTechnicalText(
+      "دليل .gm/qa/a3-3-verify/a41-devices-3417797.log بصمة 942631b80d113dd1bc05ffbafbe0db7522ac409a في trapServices",
+      true,
+    );
+    expect(generic.plain).not.toContain("942631b80d113dd1bc05ffbafbe0db7522ac409a");
+    expect(generic.plain).not.toContain("trapServices");
+    expect(generic.plain).not.toContain(".gm/");
+  });
+
+  it("normalizes decimal Critic confidence (0.95 -> 95) and auto-approves clean internal tasks", async () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_p", name: "Orbit", kind: "standard" }]);
+    db.updateProjectProfile({
+      projectId: "proj_p",
+      autonomyMode: "full_autonomous",
+    });
+    const task = db.createTask({
+      projectId: "proj_p",
+      title: "إصلاح تداخل تسميات الخريطة",
+      riskLevel: "low",
+    });
+    db.addEvidence({
+      taskId: task.id,
+      kind: "report",
+      summary: "All tests pass 702/702.",
+    });
+    db.updateTask(task.id, { stage: "review" }, "owner");
+
+    const { room, published } = createTestRoom({
+      criticResult: {
+        verdict: "pass",
+        confidence: 0.95,
+        summary: "Clean visual and unit test pass.",
+        gaps: [],
+      },
+    });
+    const verdict = await evaluateTaskWithCritic(room, db, db.getTask(task.id)!);
+    expect(verdict.confidence).toBe(95);
+
+    const routed = await evaluateAndRouteReviewTask(room, db, task.id);
+    expect(routed.outcome).toBe("auto_approved");
+    expect(db.getTask(task.id)).toMatchObject({
+      stage: "done",
+      approvalSource: "auto_critic",
+    });
+    expect(published.some((p) => p.channel === "owner-attention")).toBe(false);
+    sqlite.close();
+  });
+
+  it("shields HOLD and internal high-risk tasks into GM review instead of bothering owner", async () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({
+      projectId: "proj_p",
+      autonomyMode: "full_autonomous",
+    });
+
+    const holdTask = db.createTask({
+      projectId: "proj_p",
+      title: "T8.3 · تجميع جرد M8 وإعادة تدقيق الحزم",
+      riskLevel: "high",
+    });
+    db.addEvidence({
+      taskId: holdTask.id,
+      kind: "report",
+      summary: "Local audit done; HOLD before live release.",
+    });
+    db.updateTask(holdTask.id, { stage: "review", criticVerdict: "escalate_owner" }, "owner");
+
+    const passTask = db.createTask({
+      projectId: "proj_p",
+      title: "S2.3 · منع البدء بعد سحب الصلاحية",
+      riskLevel: "low",
+    });
+    db.addEvidence({
+      taskId: passTask.id,
+      kind: "report",
+      summary: "Verified 9/9.",
+    });
+    db.updateTask(
+      passTask.id,
+      {
+        stage: "review",
+        criticVerdict: "pass",
+        criticSummary: "يمكن تمرير S2.3 autonomously: تحقق مستقل 9/9 دون أخطاء.",
+      },
+      "owner",
+    );
+
+    const ownerTask = db.createTask({
+      projectId: "proj_p",
+      title: "A4.2 · إرسال النسخ المعتمدة والتحقق من الإتاحة المجانية",
+      riskLevel: "critical",
+    });
+    db.addEvidence({
+      taskId: ownerTask.id,
+      kind: "report",
+      summary: "Ready to submit live store release.",
+    });
+    db.updateTask(ownerTask.id, { stage: "review", criticVerdict: "escalate_owner" }, "owner");
+
+    const { room, sent } = createTestRoom();
+    const res = await retriageFullAutonomousReviews(room, db, { notifyGm: true });
+    expect(res.autoApprovedIds).toEqual([passTask.id]);
+    expect(res.routedToGmIds).toEqual([holdTask.id]);
+    expect(res.keptForOwnerIds).toEqual([ownerTask.id]);
+    expect(db.getTask(holdTask.id)?.reviewLane).toBe("executive_review");
+    expect(db.getTask(passTask.id)?.stage).toBe("done");
+    expect(sent.length).toBeGreaterThanOrEqual(1);
+
+    // Watchdog promotes stale gm_review (> 4m) -> executive_review
+    const staleTask = db.createTask({
+      projectId: "proj_p",
+      title: "Internal helper refactor",
+      riskLevel: "low",
+    });
+    const oldTs = Date.now() - 5 * 60 * 1000;
+    db.updateTask(
+      staleTask.id,
+      {
+        stage: "review",
+        criticVerdict: "escalate_owner",
+        reviewLane: "gm_review",
+        reviewLaneEnteredAt: oldTs,
+      },
+      "owner",
+    );
+    await runWatchdogSweep(room, db, { now: Date.now() });
+    expect(db.getTask(staleTask.id)?.reviewLane).toBe("executive_review");
+    sqlite.close();
+  });
+
+  it("enforces hard guards on hq_gm_review_task (blocks owner gates & HOLD failures, approves clean internal work)", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "command-center",
+    });
+    await plugin(bb);
+
+    await harness.behavior.callRpc("syncCloudroomProjects", null);
+    await harness.behavior.callRpc("setProjectAutonomy", {
+      projectId: "proj_alpha",
+      autonomyMode: "full_autonomous",
+    });
+
+    const createdInternal = (await harness.behavior.callRpc("createTask", {
+      projectId: "proj_alpha",
+      title: "T8.1 · بناء ويب مستقل محلي",
+      riskLevel: "high",
+      useSwarm: false,
+    })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
+    const internalId = createdInternal.snapshot.tasks.find((t) =>
+      t.title.includes("T8.1"),
+    )!.id;
+
+    const createdOwner = (await harness.behavior.callRpc("createTask", {
+      projectId: "proj_alpha",
+      title: "A4.2 · إرسال النسخ المعتمدة للمتجر",
+      riskLevel: "critical",
+      useSwarm: false,
+    })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
+    const ownerId = createdOwner.snapshot.tasks.find((t) =>
+      t.title.includes("A4.2"),
+    )!.id;
+
+    const gmCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({ pluginMetadata: { boardRole: "gm" } }),
+    );
+    const reviewTool = gmCfg.tools.find((t) => t.name === "hq_gm_review_task")!;
+    const ctx = {
+      threadId: "thr_gm",
+      projectId: "proj_alpha",
+      signal: new AbortController().signal,
+    };
+
+    // Hard block: live public release cannot be approved by GM
+    const blockedRes = await reviewTool.execute(
+      {
+        taskId: ownerId,
+        action: "approve_technical",
+        auditNote: "Trying to bypass owner",
+      },
+      ctx,
+    );
+    expect(blockedRes).toMatchObject({ isError: true });
+    expect(JSON.stringify(blockedRes)).toContain("OWNER_GATE_PROTECTED");
+
+    // Approve clean internal technical task succeeds with gm_executive audit trail
+    const okRes = await reviewTool.execute(
+      {
+        taskId: internalId,
+        action: "approve_technical",
+        auditNote: "Local web build verified cleanly.",
+      },
+      ctx,
+    );
+    expect(JSON.parse(String(okRes))).toMatchObject({
+      ok: true,
+      approved: true,
+      task: {
+        stage: "done",
+        approvalSource: "gm_executive",
+      },
+    });
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("classifies blocked tasks cleanly across supervised, paused, human, waiting hold, and recovering modes (v5.4)", () => {
+    const blockedSub = [{ taskId: "t1", status: "blocked" }];
+    const todoSub = [{ taskId: "t2", status: "todo" }];
+
+    // supervised & pausedByOwner & human -> owner_manual
+    expect(
+      classifyBlockedTaskHandling({
+        task: { id: "t1", ownerKind: "agent", lastError: null, blockedKind: "gm_dependency_hold" },
+        project: { autonomyMode: "supervised", pausedByOwner: false },
+        subtasks: blockedSub,
+      }),
+    ).toBe("owner_manual");
+    expect(
+      classifyBlockedTaskHandling({
+        task: { id: "t1", ownerKind: "agent", lastError: null, blockedKind: "gm_dependency_hold" },
+        project: { autonomyMode: "full_autonomous", pausedByOwner: true },
+        subtasks: blockedSub,
+      }),
+    ).toBe("owner_manual");
+    expect(
+      classifyBlockedTaskHandling({
+        task: { id: "t1", ownerKind: "human", lastError: null },
+        project: { autonomyMode: "full_autonomous", pausedByOwner: false },
+        subtasks: blockedSub,
+      }),
+    ).toBe("owner_manual");
+
+    // autopilot_gated & full_autonomous
+    expect(
+      classifyBlockedTaskHandling({
+        task: { id: "t1", ownerKind: "agent", lastError: null },
+        project: { autonomyMode: "autopilot_gated", pausedByOwner: false },
+        subtasks: blockedSub,
+      }),
+    ).toBe("gm_waiting_hold");
+    expect(
+      classifyBlockedTaskHandling({
+        task: { id: "t2", ownerKind: "agent", lastError: null, blockedKind: "gm_dependency_hold" },
+        project: { autonomyMode: "full_autonomous", pausedByOwner: false },
+        subtasks: todoSub,
+      }),
+    ).toBe("gm_waiting_hold");
+    expect(
+      classifyBlockedTaskHandling({
+        task: { id: "t2", ownerKind: "agent", lastError: "Worker failed", blockedKind: "none" },
+        project: { autonomyMode: "autopilot_gated", pausedByOwner: false },
+        subtasks: todoSub,
+      }),
+    ).toBe("gm_recovering");
+  });
+
+  it("parks defer_waiting in gm_dependency_hold without kickAutoSwarmQueue loops, auto-clears metadata on exit, and sends cooled-down unblock checks", async () => {
+    resetBlockedHoldCooldownForTest();
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({
+      projectId: "proj_p",
+      autonomyMode: "full_autonomous",
+      autopilotEnabled: true,
+      autoAdvancePipeline: true,
+      pausedByOwner: false,
+    });
+
+    const holdTask = db.createTask({
+      projectId: "proj_p",
+      title: "T3.2-LIVE · اختبار الحمل بعد T3.1",
+      riskLevel: "low",
+    });
+    const sub = db.createSubtask({ taskId: holdTask.id, title: "Wait for T3.1 receipt" });
+    db.updateSubtask(sub.id, { status: "blocked" });
+    db.updateTask(holdTask.id, { stage: "blocked", lastError: null }, "owner");
+    const esc = db.createEscalation({
+      projectId: "proj_p",
+      taskId: holdTask.id,
+      level: "project_gm",
+      obstacleSummary: "Waiting on T3.1",
+    });
+    db.updateEscalation(esc.id, {
+      level: "resolved",
+      resolvedBy: "executive_gm",
+      resolutionSummary: "انتظار مقصود لإيصال T3.1-LIVE قبل التشغيل.",
+    });
+
+    const crashTask = db.createTask({
+      projectId: "proj_p",
+      title: "A2.2 · استعادة خطأ مؤقت",
+      riskLevel: "medium",
+    });
+    db.updateTask(crashTask.id, { stage: "blocked", lastError: "Crash: exit 1" }, "owner");
+
+    const { room, sent } = createTestRoom();
+    const triage = await triageAutonomousBlockedTasks(room, db);
+    expect(triage.parkedHoldIds).toEqual([holdTask.id]);
+    expect(triage.escalatedRecoverIds).toEqual([crashTask.id]);
+    expect(db.getTask(holdTask.id)?.blockedKind).toBe("gm_dependency_hold");
+    expect(db.getTask(holdTask.id)?.blockedReason).toContain("T3.1-LIVE");
+    expect(db.findOpenEscalationByTask(holdTask.id)).toBeNull();
+    expect(db.findOpenEscalationByTask(crashTask.id)?.level).toBe("project_gm");
+
+    // kickAutoSwarmQueue must NOT restart a gm_dependency_hold task
+    const kicked = await kickAutoSwarmQueue(room, db, "proj_p");
+    expect(kicked).not.toContain(holdTask.id);
+
+    // Dependency unblock check sends once and respects 5-minute cooldown
+    sent.length = 0;
+    const now = Date.now();
+    const firstCheck = await checkGmWaitingHoldsForProject(room, db, "proj_p", "Task done", { now });
+    const secondCheck = await checkGmWaitingHoldsForProject(room, db, "proj_p", "Task done 2", { now: now + 30_000 });
+    expect(firstCheck).toEqual({ notified: true, waitingTaskIds: [holdTask.id] });
+    expect(secondCheck).toEqual({ notified: false, waitingTaskIds: [holdTask.id] });
+    expect(sent.length).toBe(1);
+
+    // Force check bypasses cooldown
+    const forced = await checkGmWaitingHoldsForProject(room, db, "proj_p", "Manual check", { force: true, now: now + 35_000 });
+    expect(forced.notified).toBe(true);
+    expect(sent.length).toBe(2);
+
+    // Leaving blocked automatically clears blockedKind and blockedReason
+    const reopened = db.updateTask(holdTask.id, { stage: "doing" }, "owner");
+    expect(reopened.blockedKind).toBe("none");
+    expect(reopened.blockedReason).toBe("");
+    sqlite.close();
+  });
+
+  it("supports English governance gate/hold reasons and mixed-script BiDi text direction (v1.0.0)", async () => {
+    const { resolveTextDir } = await import("../src/shared/ui-model");
+    expect(
+      classifyOwnerBusinessGate({
+        title: "Final launch approval for production release",
+        ar: false,
+      }).reason,
+    ).toMatch(/^[A-Za-z]/);
+    expect(
+      detectHoldOrIncompleteEvidence({
+        criticVerdict: "none",
+        evidenceSummaries: ["Audit report — HOLD until verified."],
+        ar: false,
+      }).reason,
+    ).toMatch(/^Task is still on HOLD/);
+    expect(resolveTextDir("A3.2 · تجهيز تطبيق iPhone", "ar")).toBe("rtl");
+    expect(resolveTextDir("Build release pipeline", "ar")).toBe("ltr");
+    expect(resolveTextDir("1234", "ar")).toBe("rtl");
+    expect(resolveTextDir("1234", "en")).toBe("ltr");
+  });
+});

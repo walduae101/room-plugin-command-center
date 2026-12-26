@@ -1,0 +1,71 @@
+{
+  "name": "room-plugin-command-center",
+  "version": "1.0.0",
+  "type": "module",
+  "license": "MIT",
+  "author": "walduae101",
+  "homepage": "https://github.com/walduae101/room-plugin-command-center#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/walduae101/room-plugin-command-center.git"
+  },
+  "bugs": {
+    "url": "https://github.com/walduae101/room-plugin-command-center/issues"
+  },
+  "description": "Autonomous Executive GM board for Cloudroom: unified portfolio goals, Swarms, Executive & Zero-Restart Shields, evidence previews, and bilingual AR/EN awareness.",
+  "keywords": [
+    "cloudroom",
+    "cloudroom-plugin",
+    "executive-gm",
+    "autopilot",
+    "swarm",
+    "governance",
+    "kanban",
+    "goals",
+    "decisions"
+  ],
+  "engines": {
+    "room": ">=221.0",
+    "roomPluginSdk": ">=0.6.65"
+  },
+  "room": {
+    "name": "Command Center",
+    "description": "Autonomous Executive GM board with portfolio goals, Swarms, technical & zero-restart shields, rich evidence previews, and bilingual AR/EN alerts.",
+    "branding": {
+      "icon": "./assets/icon.svg"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": []
+  },
+  "roomMarketplace": {
+    "category": "productivity"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@cloudroom-dev/plugin-sdk": "0.6.65",
+    "@radix-ui/react-popover": "1.1.19",
+    "@testing-library/react": "^16.3.0",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.13.28",
+    "jsdom": "^29.0.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "sonner": "1.7.4",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.1"
+  },
+  "scripts": {
+    "build": "room-cli plugin build",
+    "dev": "room-cli plugin dev",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  }
+}
