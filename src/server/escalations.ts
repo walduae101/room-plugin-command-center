@@ -11,6 +11,7 @@ import {
 } from "../shared/model";
 import type { CommandCenterDb } from "./db";
 import {
+  PROJECT_GM_TOOLS_FINGERPRINT,
   dispatchTaskStep,
   ensureExecutiveGmThread,
   ensureProjectGmThread,
@@ -161,7 +162,15 @@ export async function ensureOperationalProjectGmThread(
         threadId: project.projectGmOpsThreadId,
       });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
-        return { threadId: existing.id, created: false };
+        const storedFp = db.getProjectGmToolsFingerprint(project.projectId, "ops");
+        if (storedFp === PROJECT_GM_TOOLS_FINGERPRINT) {
+          return { threadId: existing.id, created: false };
+        }
+        const status = (existing as unknown as { status?: string }).status;
+        if (status === "active" || status === "starting") {
+          return { threadId: existing.id, created: false };
+        }
+        await room.sdk.threads.archive?.({ threadId: existing.id }).catch(() => undefined);
       }
     } catch {
       // Recreate below.
@@ -176,7 +185,8 @@ export async function ensureOperationalProjectGmThread(
     pluginMetadata: {
       boardRole: "project_gm",
       projectId: project.projectId,
-      version: 4,
+      version: 5,
+      toolsFingerprint: PROJECT_GM_TOOLS_FINGERPRINT,
     },
     prompt: [
       `You are the L1 operational Project GM for "${project.name}" (${project.projectId}).`,
@@ -189,6 +199,7 @@ export async function ensureOperationalProjectGmThread(
     projectId: project.projectId,
     projectGmOpsThreadId: spawned.id,
   });
+  db.setProjectGmToolsFingerprint(project.projectId, "ops", PROJECT_GM_TOOLS_FINGERPRINT);
   return { threadId: spawned.id, created: true };
 }
 
@@ -1047,14 +1058,18 @@ export async function handleEscalationAgentIdle(
 /**
  * Watchdog helper: auto-promotes timed-out L1 -> L2 and L2 -> L3 escalations.
  */
+export const STUCK_RESEARCH_MS = 90 * 1000;
+
 export async function sweepTimedOutEscalations(
   room: RoomPluginApi,
   db: CommandCenterDb,
   now = Date.now(),
-): Promise<{ escalatedToL2: string[]; escalatedToHuman: string[] }> {
+): Promise<{ escalatedToL2: string[]; escalatedToHuman: string[]; recoveredResearch: string[] }> {
   const open = db.listEscalations({ openOnly: true });
+  const ar = db.getLocale() === "ar";
   const escalatedToL2: string[] = [];
   const escalatedToHuman: string[] = [];
+  const recoveredResearch: string[] = [];
 
   for (const esc of open) {
     const elapsed = now - esc.levelEnteredAt;
@@ -1066,15 +1081,39 @@ export async function sweepTimedOutEscalations(
       });
       escalatedToL2.push(esc.id);
     } else if (esc.level === "executive_gm" && elapsed >= L2_TIMEOUT_MS) {
+      const mins = Math.max(1, Math.round(elapsed / 60000));
       await escalateToHuman(room, db, {
         escalationId: esc.id,
         plainSummary: esc.obstacleSummary,
-        whyHumanNeeded: `Executive GM did not resolve within ${Math.round(elapsed / 60000)}m.`,
+        whyHumanNeeded: ar
+          ? `تعذّر على المدير التنفيذي حسم العائق تلقائياً خلال ${mins} دقيقة فحوّله لقرارك.`
+          : `Executive GM could not resolve this automatically within ${mins}m and escalated it for your call.`,
         choices: esc.choices,
       });
       escalatedToHuman.push(esc.id);
+    } else if (
+      esc.level === "human" &&
+      esc.researchStatus === "researching" &&
+      now - esc.updatedAt >= STUCK_RESEARCH_MS
+    ) {
+      let threadLive = false;
+      if (esc.researchThreadId && typeof room.sdk.threads.get === "function") {
+        try {
+          const th = await room.sdk.threads.get({ threadId: esc.researchThreadId });
+          const st = (th as unknown as { status?: string } | null)?.status;
+          threadLive = Boolean(
+            th && th.archivedAt == null && th.deletedAt == null && (st === "active" || st === "starting"),
+          );
+        } catch {
+          threadLive = false;
+        }
+      }
+      if (!threadLive) {
+        await synthesizeTop3Fallback(room, db, esc.id);
+        recoveredResearch.push(esc.id);
+      }
     }
   }
 
-  return { escalatedToL2, escalatedToHuman };
+  return { escalatedToL2, escalatedToHuman, recoveredResearch };
 }

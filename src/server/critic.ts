@@ -211,9 +211,20 @@ export async function generateExecutiveBrief(
     ? snap.tasks.filter((t) => t.projectId === project.projectId)
     : snap.tasks;
   const doing = tasks.filter((t) => t.stage === "doing");
-  const review = tasks.filter((t) => t.stage === "review");
+  const ownerReview = tasks.filter(
+    (t) => t.stage === "review" && t.reviewLane === "owner",
+  );
+  const gmReview = tasks.filter(
+    (t) => t.stage === "review" && t.reviewLane !== "owner",
+  );
   const blocked = tasks.filter((t) => t.stage === "blocked");
-  const autoDone = tasks.filter((t) => t.stage === "done" && t.approvalSource === "auto_critic");
+  const autoDone = tasks.filter(
+    (t) =>
+      t.stage === "done" &&
+      (t.approvalSource === "auto_critic" ||
+        t.approvalSource === "gm_project" ||
+        t.approvalSource === "gm_executive"),
+  );
   const openDecs = snap.decisions.filter(
     (d) => d.status === "open" && (!project || !d.projectId || d.projectId === project.projectId),
   );
@@ -222,12 +233,15 @@ export async function generateExecutiveBrief(
     : null;
 
   const fallbackSummary = ar
-    ? `${project ? project.name : `جميع المشاريع (${snap.projects.length})`}: ${doing.length} قيد التنفيذ، ${review.length} بانتظار اعتمادك، ${blocked.length} متوقفة، ${autoDone.length} معتمدة آلياً.`
-    : `${project ? project.name : `All projects (${snap.projects.length})`}: ${doing.length} running, ${review.length} awaiting review, ${blocked.length} blocked, ${autoDone.length} auto-approved.`;
+    ? `${project ? project.name : `جميع المشاريع (${snap.projects.length})`}: ${doing.length} قيد التنفيذ، ${ownerReview.length} بانتظار اعتمادك${gmReview.length > 0 ? `، ${gmReview.length} مراجعة GM` : ""}، ${blocked.length} متوقفة، ${autoDone.length} معتمدة آلياً.`
+    : `${project ? project.name : `All projects (${snap.projects.length})`}: ${doing.length} running, ${ownerReview.length} awaiting review${gmReview.length > 0 ? `, ${gmReview.length} GM review` : ""}, ${blocked.length} blocked, ${autoDone.length} auto-approved.`;
 
   const fallbackHighlights = [
     ...(doing.slice(0, 2).map((t) => (ar ? `يعمل الآن: ${t.title}` : `Running: ${t.title}`))),
-    ...(review.slice(0, 2).map((t) => (ar ? `بانتظارك: ${t.title}` : `Needs review: ${t.title}`))),
+    ...(ownerReview.slice(0, 2).map((t) => (ar ? `بانتظارك: ${t.title}` : `Needs review: ${t.title}`))),
+    ...(gmReview.length > 0
+      ? [ar ? `قيد مراجعة GM: ${gmReview.length}` : `Under GM review: ${gmReview.length}`]
+      : []),
     ...(openDecs.length > 0
       ? [ar ? `قرارات مفتوحة: ${openDecs.length}` : `Open decisions: ${openDecs.length}`]
       : []),
@@ -246,7 +260,7 @@ export async function generateExecutiveBrief(
       "Return 1 short summary sentence plus up to 5 crisp bullet highlights covering: done, running now, auto-approved by critic, blockers, and owner decisions.",
       "Do not invent any metrics or claim unfinished tasks are done.",
       `Scope: ${project ? `${project.name} (goal: ${project.ultimateGoal || "unset"})` : `Portfolio (${snap.projects.length} projects)`}`,
-      `Counts: total=${tasks.length}, doing=${doing.length}, review=${review.length}, blocked=${blocked.length}, autoApproved=${autoDone.length}, openDecisions=${openDecs.length}`,
+      `Counts: total=${tasks.length}, doing=${doing.length}, ownerReview=${ownerReview.length}, gmReview=${gmReview.length}, blocked=${blocked.length}, autoApproved=${autoDone.length}, openDecisions=${openDecs.length}`,
       `Recent activity:\n${snap.activity
         .filter((a) => !project || a.projectId === project.projectId)
         .slice(0, 10)

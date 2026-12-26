@@ -17,9 +17,12 @@ import {
   classifyBlockedTaskHandling,
   classifyExecutiveReviewResolution,
   classifyOwnerBusinessGate,
+  detectAutonomousProjectDeadlock,
   detectHoldOrIncompleteEvidence,
   hasOnlyBlockedRemainingSteps,
   humanizeTechnicalText,
+  type AutonomousDeadlockKind,
+  type AutonomousDeadlockStatus,
   type BlockedHandlingMode,
   type BlockedKind,
   type ExecutiveReviewResolution,
@@ -40,10 +43,13 @@ export {
   classifyBlockedTaskHandling,
   classifyExecutiveReviewResolution,
   classifyOwnerBusinessGate,
+  detectAutonomousProjectDeadlock,
   detectHoldOrIncompleteEvidence,
   evaluateHumanOnlyClaim,
   hasOnlyBlockedRemainingSteps,
   humanizeTechnicalText,
+  type AutonomousDeadlockKind,
+  type AutonomousDeadlockStatus,
   type BlockedHandlingMode,
   type BlockedKind,
   type ExecutiveReviewResolution,
@@ -326,14 +332,30 @@ export type DesignOption = {
   previewSvg?: string;
 };
 
+export const PROJECT_REFERENCE_KINDS = [
+  "image",
+  "document",
+  "file",
+  "link",
+  "note",
+] as const;
+export type ProjectReferenceKind = (typeof PROJECT_REFERENCE_KINDS)[number];
+
 export type ProjectReferenceImage = {
   id: string;
   projectId: string;
+  kind?: ProjectReferenceKind;
   label: string;
   filePath: string;
   mimeType: string;
+  url?: string | null;
+  noteText?: string;
+  fileSize?: number;
+  originalFilename?: string;
   createdAt: number;
 };
+
+export type ProjectReference = ProjectReferenceImage;
 
 export type TastePreference = {
   id: string;
@@ -440,6 +462,7 @@ export type ProjectProfile = {
   autoPublishSiteOnMilestone: boolean;
   projectGmOpsThreadId: string | null;
   autoResearchBeforeHuman: boolean;
+  hidden?: boolean;
   updatedAt: number;
 };
 
@@ -636,6 +659,7 @@ export type BoardSnapshot = {
   schemaVersion: 2;
   locale: BoardLocale;
   gmThreadId: string | null;
+  gmToolsUpgradePending?: boolean;
   focusedProjectId: string | null;
   publishedSite: PublishedSiteInfo | null;
   projects: ProjectProfile[];
@@ -902,6 +926,7 @@ export function emptyBoardSnapshot(now = Date.now()): BoardSnapshot {
     schemaVersion: 2,
     locale: "ar",
     gmThreadId: null,
+    gmToolsUpgradePending: false,
     focusedProjectId: null,
     publishedSite: null,
     projects: [],

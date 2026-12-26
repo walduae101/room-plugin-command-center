@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   PluginProviderPermissionMode,
   PluginProviderReasoningLevel,
@@ -8,6 +9,7 @@ import {
   classifyBlockedTaskHandling,
   classifyExecutiveReviewResolution,
   classifyOwnerBusinessGate,
+  detectAutonomousProjectDeadlock,
   detectHoldOrIncompleteEvidence,
   humanizeTechnicalText,
   isRiskWithinAutoCap,
@@ -33,6 +35,11 @@ import {
   extractHighlightsAndCaveats,
   mergeAttachments,
 } from "./evidence-extractor";
+import {
+  bootstrapGoalPlan,
+  enhanceGoalWithAi,
+  formatProjectReferencesForPrompt,
+} from "./goal-planner";
 import { checkAndCloseCompletedMilestones } from "./watchdog";
 
 export const GM_TOOL_NAMES = [
@@ -41,6 +48,7 @@ export const GM_TOOL_NAMES = [
   "hq_manage_milestones",
   "hq_create_task",
   "hq_manage_subtasks",
+  "hq_replan_project_scope",
   "hq_audit_human_tasks",
   "hq_dispatch_task",
   "hq_steer_or_stop_agent",
@@ -60,6 +68,7 @@ export const PROJECT_GM_TOOL_NAMES = [
   "hq_manage_milestones",
   "hq_create_task",
   "hq_manage_subtasks",
+  "hq_replan_project_scope",
   "hq_dispatch_task",
   "hq_steer_or_stop_agent",
   "hq_resolve_escalation",
@@ -79,6 +88,75 @@ export const WORKER_TOOL_NAMES = [
   "hq_worker_submit_evidence",
   "hq_worker_request_help",
 ] as const;
+
+export function computeToolsFingerprint(role: string, toolNames: readonly string[]): string {
+  const sorted = [...toolNames].sort().join(",");
+  return createHash("sha256").update(`${role}:${sorted}`).digest("hex").slice(0, 16);
+}
+
+export const GM_TOOLS_FINGERPRINT = computeToolsFingerprint("gm", GM_TOOL_NAMES);
+export const PROJECT_GM_TOOLS_FINGERPRINT = computeToolsFingerprint(
+  "project_gm",
+  PROJECT_GM_TOOL_NAMES,
+);
+
+export function isGmToolsUpgradePending(db: CommandCenterDb): boolean {
+  const existingId = db.getGmThreadId();
+  if (!existingId) return false;
+  return db.getGmThreadToolsFingerprint() !== GM_TOOLS_FINGERPRINT;
+}
+
+async function buildGmContinuityHandoff(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  oldThreadId: string | null,
+  projectId: string | null,
+): Promise<string> {
+  const parts: string[] = [];
+  if (oldThreadId && typeof room.sdk.threads.output === "function") {
+    try {
+      const out = await room.sdk.threads.output({ threadId: oldThreadId });
+      const text = (out?.output ?? "").trim();
+      if (text) {
+        const tail = text.length > 1600 ? `...${text.slice(-1600)}` : text;
+        parts.push(`Previous GM session tail (from ${oldThreadId}):\n${tail}`);
+      }
+    } catch {
+      // Ignore unavailable output from legacy thread.
+    }
+  }
+  const snap = db.getSnapshot();
+  const projects = projectId
+    ? snap.projects.filter((p) => p.projectId === projectId)
+    : snap.projects.filter((p) => !p.hidden);
+  const projectLines = projects
+    .filter((p) => p.ultimateGoal.trim() || snap.tasks.some((t) => t.projectId === p.projectId))
+    .slice(0, 12)
+    .map((p) => {
+      const tasks = snap.tasks.filter((t) => t.projectId === p.projectId);
+      const doing = tasks.filter((t) => t.stage === "doing").length;
+      const gmRev = tasks.filter((t) => t.stage === "review" && t.reviewLane === "executive_review").length;
+      const ownerRev = tasks.filter((t) => t.stage === "review" && t.reviewLane !== "executive_review").length;
+      const blocked = tasks.filter((t) => t.stage === "blocked").length;
+      const done = tasks.filter((t) => t.stage === "done").length;
+      return `- ${p.name} (${p.projectId}, ${p.autonomyMode}): ${done}/${tasks.length} done, ${doing} doing, ${gmRev} GM review, ${ownerRev} owner review, ${blocked} blocked`;
+    });
+  if (projectLines.length > 0) {
+    parts.push(`Live board summary:\n${projectLines.join("\n")}`);
+  }
+  const openDecs = snap.decisions.filter(
+    (d) => d.status === "open" && (!projectId || d.projectId === projectId),
+  ).length;
+  if (openDecs > 0) {
+    parts.push(`Open owner decisions: ${openDecs}.`);
+  }
+  return parts.join("\n\n");
+}
+
+function isThreadCurrentlyBusy(threadObj: unknown): boolean {
+  const status = (threadObj as { status?: string } | null)?.status;
+  return status === "active" || status === "starting";
+}
 
 export const MAX_CONCURRENT_SWARMS_PER_PROJECT = DEFAULT_MAX_CONCURRENT_SWARMS;
 
@@ -107,6 +185,22 @@ export function scheduleAutoSwarmKick(
     });
   }, delayMs);
   scheduledKickTimers.set(projectId, timer);
+}
+
+async function isThreadLive(
+  room: RoomPluginApi,
+  threadId: string | null,
+): Promise<boolean> {
+  if (!threadId) return false;
+  if (typeof room.sdk.threads.get !== "function") return false;
+  try {
+    const th = await room.sdk.threads.get({ threadId });
+    if (!th || th.archivedAt != null || th.deletedAt != null) return false;
+    const status = (th as unknown as { status?: string }).status;
+    return status === "active" || status === "starting";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -155,17 +249,27 @@ export async function kickAutoSwarmQueue(
     const isAutonomous =
       project.autonomyMode === "autopilot_gated" ||
       project.autonomyMode === "full_autonomous";
-    const eligible = projectTasks
+    const candidates = projectTasks
       .filter(
         (t) =>
           t.stage === "backlog" &&
           t.ownerKind === "agent" &&
           (t.useSwarm === true || isAutonomous) &&
-          !t.activeThreadId &&
           !dispatchingTaskIds.has(t.id),
       )
-      .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt)
-      .slice(0, slots);
+      .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+
+    const eligible: TaskItem[] = [];
+    for (const candidate of candidates) {
+      if (eligible.length >= slots) break;
+      if (candidate.activeThreadId) {
+        if (await isThreadLive(room, candidate.activeThreadId)) {
+          continue;
+        }
+        db.updateTask(candidate.id, { activeThreadId: null }, "owner");
+      }
+      eligible.push(candidate);
+    }
 
     for (const candidate of eligible) {
       try {
@@ -245,34 +349,61 @@ function seatExecutionOptions(seat: AgentSeat | null): ExecutionOptions {
 
 /**
  * Ensures exactly one active Executive GM thread exists across all projects.
- * Idempotent: returns existing non-archived thread when still valid.
+ * Idempotent when valid and up to date; safely rotates stale idle threads whose
+ * registered tool manifest changed (e.g. Codex sessions missing newly added tools).
  */
 export async function ensureExecutiveGmThread(
   room: RoomPluginApi,
   db: CommandCenterDb,
-  options?: { forceRecreate?: boolean },
-): Promise<{ threadId: string; created: boolean }> {
+  options?: { forceRecreate?: boolean; reason?: string },
+): Promise<{
+  threadId: string;
+  created: boolean;
+  staleToolsPending?: boolean;
+  rotatedFromThreadId?: string;
+}> {
   const gmSeat = db.getGmSeat();
   const execOpts = seatExecutionOptions(gmSeat);
   const existingId = db.getGmThreadId();
+  let rotateFromId: string | null = null;
+  let rotateReason = options?.reason ?? "";
+
   if (existingId && !options?.forceRecreate) {
     try {
       const existing = await room.sdk.threads.get({ threadId: existingId });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
-        if (gmSeat.modelMode === "custom" && (execOpts.model || execOpts.reasoningLevel)) {
-          await room.sdk.threads
-            .update({
-              threadId: existing.id,
-              ...(execOpts.model ? { model: execOpts.model } : {}),
-              ...(execOpts.reasoningLevel ? { reasoningLevel: execOpts.reasoningLevel } : {}),
-            })
-            .catch(() => undefined);
+        const storedFp = db.getGmThreadToolsFingerprint();
+        if (storedFp === GM_TOOLS_FINGERPRINT) {
+          if (gmSeat.modelMode === "custom" && (execOpts.model || execOpts.reasoningLevel)) {
+            await room.sdk.threads
+              .update({
+                threadId: existing.id,
+                ...(execOpts.model ? { model: execOpts.model } : {}),
+                ...(execOpts.reasoningLevel ? { reasoningLevel: execOpts.reasoningLevel } : {}),
+              })
+              .catch(() => undefined);
+          }
+          return { threadId: existing.id, created: false };
         }
-        return { threadId: existing.id, created: false };
+        // Stored fingerprint is stale or missing -> Codex/provider can't inject new tools into existing thread.
+        if (isThreadCurrentlyBusy(existing)) {
+          return {
+            threadId: existing.id,
+            created: false,
+            staleToolsPending: true,
+          };
+        }
+        rotateFromId = existing.id;
+        rotateReason =
+          rotateReason ||
+          "Previous session predates updated Command Center GM tools (including hq_gm_review_task, hq_hire_project_agent, hq_retire_project_agent, hq_replan_project_scope).";
       }
     } catch {
       // Missing or inaccessible; recreate below.
     }
+  } else if (existingId && options?.forceRecreate) {
+    rotateFromId = existingId;
+    rotateReason = rotateReason || "Manual GM session refresh requested.";
   }
 
   const projects = await room.sdk.projects.list({ includePersonal: true });
@@ -283,30 +414,59 @@ export async function ensureExecutiveGmThread(
     throw new Error("No Cloudroom project available to host the Executive GM thread.");
   }
 
+  const handoff = rotateFromId
+    ? await buildGmContinuityHandoff(room, db, rotateFromId, null)
+    : "";
+
   const spawned = await room.sdk.threads.spawn({
     projectId: personal.id,
     environment: { type: "project-default" },
     title: "Executive GM — Command Center",
     visibility: "visible",
     ...execOpts,
-    pluginMetadata: { boardRole: "gm", version: 2 },
+    pluginMetadata: {
+      boardRole: "gm",
+      version: 3,
+      toolsFingerprint: GM_TOOLS_FINGERPRINT,
+    },
     prompt: [
       "You are the Executive GM for Cloudroom Command Center.",
+      rotateReason ? `[SESSION ROTATED] ${rotateReason}` : "",
+      handoff,
       "Call hq_portfolio_overview to inspect all projects, ultimate goals, open tasks, agent seats, and pending decisions, then report readiness concisely.",
-      "Never mark any task done — only the owner approves review -> done. Never emit thread-pages links.",
-    ].join("\n"),
+      "Never emit thread-pages links.",
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
   });
 
   db.setGmThreadId(spawned.id);
-  db.logActivity({
-    projectId: null,
-    taskId: null,
-    actorSeatId: gmSeat.id,
-    kind: "gm_ready",
-    summary: `Executive GM thread initialized (${spawned.id}).`,
-  });
+  db.setGmThreadToolsFingerprint(GM_TOOLS_FINGERPRINT);
+
+  if (rotateFromId && rotateFromId !== spawned.id) {
+    await room.sdk.threads.archive?.({ threadId: rotateFromId }).catch(() => undefined);
+    db.logActivity({
+      projectId: null,
+      taskId: null,
+      actorSeatId: gmSeat.id,
+      kind: "gm_thread_rotated_for_tools",
+      summary: `Rotated Executive GM thread ${rotateFromId} -> ${spawned.id} to activate updated GM tools.`,
+    });
+  } else {
+    db.logActivity({
+      projectId: null,
+      taskId: null,
+      actorSeatId: gmSeat.id,
+      kind: "gm_ready",
+      summary: `Executive GM thread initialized (${spawned.id}).`,
+    });
+  }
   publishSnapshot(room, db);
-  return { threadId: spawned.id, created: true };
+  return {
+    threadId: spawned.id,
+    created: true,
+    ...(rotateFromId ? { rotatedFromThreadId: rotateFromId } : {}),
+  };
 }
 
 /**
@@ -318,8 +478,14 @@ export async function ensureProjectGmThread(
   room: RoomPluginApi,
   db: CommandCenterDb,
   projectId: string,
-  options?: { forceRecreate?: boolean },
-): Promise<{ threadId: string; created: boolean; scope: "executive" | "project" }> {
+  options?: { forceRecreate?: boolean; reason?: string },
+): Promise<{
+  threadId: string;
+  created: boolean;
+  scope: "executive" | "project";
+  staleToolsPending?: boolean;
+  rotatedFromThreadId?: string;
+}> {
   const project = db.getProject(projectId);
   if (!project || project.gmMode !== "custom") {
     db.setFocusedProjectId(projectId);
@@ -338,25 +504,50 @@ export async function ensureProjectGmThread(
       : {}),
   };
 
+  let rotateFromId: string | null = null;
+  let rotateReason = options?.reason ?? "";
+
   if (project.gmThreadId && !options?.forceRecreate) {
     try {
       const existing = await room.sdk.threads.get({ threadId: project.gmThreadId });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
-        if (execOpts.model || execOpts.reasoningLevel) {
-          await room.sdk.threads
-            .update({
-              threadId: existing.id,
-              ...(execOpts.model ? { model: execOpts.model } : {}),
-              ...(execOpts.reasoningLevel ? { reasoningLevel: execOpts.reasoningLevel } : {}),
-            })
-            .catch(() => undefined);
+        const storedFp = db.getProjectGmToolsFingerprint(project.projectId, "custom");
+        if (storedFp === GM_TOOLS_FINGERPRINT) {
+          if (execOpts.model || execOpts.reasoningLevel) {
+            await room.sdk.threads
+              .update({
+                threadId: existing.id,
+                ...(execOpts.model ? { model: execOpts.model } : {}),
+                ...(execOpts.reasoningLevel ? { reasoningLevel: execOpts.reasoningLevel } : {}),
+              })
+              .catch(() => undefined);
+          }
+          return { threadId: existing.id, created: false, scope: "project" };
         }
-        return { threadId: existing.id, created: false, scope: "project" };
+        if (isThreadCurrentlyBusy(existing)) {
+          return {
+            threadId: existing.id,
+            created: false,
+            scope: "project",
+            staleToolsPending: true,
+          };
+        }
+        rotateFromId = existing.id;
+        rotateReason =
+          rotateReason ||
+          "Previous Project GM session predates updated Command Center GM tools.";
       }
     } catch {
       // Recreate below.
     }
+  } else if (project.gmThreadId && options?.forceRecreate) {
+    rotateFromId = project.gmThreadId;
+    rotateReason = rotateReason || "Manual Project GM session refresh requested.";
   }
+
+  const handoff = rotateFromId
+    ? await buildGmContinuityHandoff(room, db, rotateFromId, project.projectId)
+    : "";
 
   const spawned = await room.sdk.threads.spawn({
     projectId: project.projectId,
@@ -364,17 +555,97 @@ export async function ensureProjectGmThread(
     title: `GM — ${project.name.slice(0, 60)}`,
     visibility: "visible",
     ...execOpts,
-    pluginMetadata: { boardRole: "gm", projectId: project.projectId, version: 2 },
+    pluginMetadata: {
+      boardRole: "gm",
+      projectId: project.projectId,
+      version: 3,
+      toolsFingerprint: GM_TOOLS_FINGERPRINT,
+    },
     prompt: [
       `You are the dedicated Project GM for "${project.name}" (${project.projectId}).`,
+      rotateReason ? `[SESSION ROTATED] ${rotateReason}` : "",
+      handoff,
       project.ultimateGoal ? `Ultimate goal: ${project.ultimateGoal}` : "No ultimate goal set yet.",
-      "Follow Autopilot rules: clarify vague requirements with hq_ask_owner_decision (single/multi + recommendedChoices + allowManual=true), never mark tasks done, and never emit thread-pages links.",
-    ].join("\n"),
+      "Follow Autopilot rules: clarify vague requirements with hq_ask_owner_decision (single/multi + recommendedChoices + allowManual=true), and never emit thread-pages links.",
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
   });
 
   db.updateProjectProfile({ projectId: project.projectId, gmThreadId: spawned.id });
+  db.setProjectGmToolsFingerprint(project.projectId, "custom", GM_TOOLS_FINGERPRINT);
+  if (rotateFromId && rotateFromId !== spawned.id) {
+    await room.sdk.threads.archive?.({ threadId: rotateFromId }).catch(() => undefined);
+    db.logActivity({
+      projectId: project.projectId,
+      taskId: null,
+      actorSeatId: "seat_gm",
+      kind: "gm_thread_rotated_for_tools",
+      summary: `Rotated Project GM thread ${rotateFromId} -> ${spawned.id} for ${project.name}.`,
+    });
+  }
   publishSnapshot(room, db);
-  return { threadId: spawned.id, created: true, scope: "project" };
+  return {
+    threadId: spawned.id,
+    created: true,
+    scope: "project",
+    ...(rotateFromId ? { rotatedFromThreadId: rotateFromId } : {}),
+  };
+}
+
+/**
+ * Rotates any idle Executive GM, custom Project GM, or operational L1 Project GM
+ * thread whose stored tool-manifest fingerprint no longer matches the current code.
+ */
+export async function rotateStaleGmThreadsIfIdle(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+): Promise<string[]> {
+  const rotated: string[] = [];
+
+  const execId = db.getGmThreadId();
+  if (execId && db.getGmThreadToolsFingerprint() !== GM_TOOLS_FINGERPRINT) {
+    try {
+      const res = await ensureExecutiveGmThread(room, db, {
+        reason: "Automatic upgrade to activate the latest GM tools.",
+      });
+      if (res.rotatedFromThreadId) rotated.push(res.threadId);
+    } catch (err) {
+      room.log.warn(`Could not rotate Executive GM thread: ${String(err)}`);
+    }
+  }
+
+  const projects = db.getSnapshot().projects;
+  for (const project of projects) {
+    if (project.hidden) continue;
+    if (
+      project.gmMode === "custom" &&
+      project.gmThreadId &&
+      db.getProjectGmToolsFingerprint(project.projectId, "custom") !== GM_TOOLS_FINGERPRINT
+    ) {
+      try {
+        const res = await ensureProjectGmThread(room, db, project.projectId, {
+          reason: "Automatic upgrade to activate the latest GM tools.",
+        });
+        if (res.rotatedFromThreadId) rotated.push(res.threadId);
+      } catch (err) {
+        room.log.warn(`Could not rotate custom GM thread for ${project.projectId}: ${String(err)}`);
+      }
+    }
+    if (
+      project.projectGmOpsThreadId &&
+      db.getProjectGmToolsFingerprint(project.projectId, "ops") !== PROJECT_GM_TOOLS_FINGERPRINT
+    ) {
+      try {
+        const res = await ensureOperationalProjectGmThread(room, db, project.projectId);
+        if (res.created) rotated.push(res.threadId);
+      } catch (err) {
+        room.log.warn(`Could not rotate ops Project GM thread for ${project.projectId}: ${String(err)}`);
+      }
+    }
+  }
+
+  return rotated;
 }
 
 /**
@@ -382,30 +653,126 @@ export async function ensureProjectGmThread(
  * GM studies requirements, asks single/multi-select questions with recommendations if vague,
  * or breaks down and dispatches immediately when clear.
  */
+export async function notifyDynamicPlanSync(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  projectId: string,
+  reason: string,
+): Promise<boolean> {
+  const project = db.getProject(projectId);
+  if (!project || project.pausedByOwner || project.intakeStatus === "idle") {
+    return false;
+  }
+  const hasExistingGm =
+    project.gmMode === "custom" ? Boolean(project.gmThreadId) : Boolean(db.getGmThreadId());
+  if (!hasExistingGm) return false;
+  try {
+    const gm = await ensureProjectGmThread(room, db, projectId);
+    const refs = db.listProjectReferenceImages(projectId);
+    const refSummary = formatProjectReferencesForPrompt(refs);
+    const msg = [
+      `[DYNAMIC PLAN SYNC] Project: ${project.name} (${projectId})`,
+      `Change: ${reason}`,
+      project.ultimateGoal ? `Current goal:\n${project.ultimateGoal.slice(0, 1200)}` : "",
+      refSummary ? `Current references:\n${refSummary.slice(0, 1200)}` : "",
+      "Call hq_replan_project_scope to adjust remaining backlog tasks and subtasks dynamically if needed. Never alter or remove completed (done) tasks.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    await room.sdk.threads.send({
+      threadId: gm.threadId,
+      mode: "auto",
+      input: [{ type: "text", text: msg, mentions: [] }],
+    });
+    return true;
+  } catch (err) {
+    room.log.warn(`Dynamic plan sync notify failed for ${projectId}: ${String(err)}`);
+    return false;
+  }
+}
+
 export async function startGoalAutopilot(
   room: RoomPluginApi,
   db: CommandCenterDb,
   projectId: string,
-): Promise<{ threadId: string; status: string }> {
+  opts?: { autoEnhance?: boolean; autoBreakdown?: boolean },
+): Promise<{
+  threadId: string;
+  status: string;
+  enhancedGoal: string;
+  planSummary: {
+    createdMilestones: number;
+    createdTasks: number;
+    createdSubtasks: number;
+    updatedTasks: number;
+    usedAi: boolean;
+  } | null;
+}> {
   const project = db.getProject(projectId);
   if (!project) throw new Error(`Project not found: ${projectId}`);
   if (!project.ultimateGoal.trim()) {
     throw new Error("Please enter an ultimate goal first.");
   }
 
+  let currentGoal = project.ultimateGoal.trim();
+  const existingUnfinished = db
+    .getSnapshot()
+    .tasks.some((t) => t.projectId === projectId && t.stage !== "done");
+
+  if (opts?.autoEnhance !== false) {
+    const enhanced = await enhanceGoalWithAi(room, db, {
+      projectId,
+      rawGoal: currentGoal,
+    });
+    if (enhanced.usedAi && enhanced.enhancedGoal.trim() && enhanced.enhancedGoal !== currentGoal) {
+      db.logActivity({
+        projectId,
+        taskId: null,
+        actorSeatId: "seat_gm",
+        kind: "goal_enhanced",
+        summary: `Auto-enhanced goal for ${project.name} (original: ${currentGoal.slice(0, 120)}).`,
+      });
+      currentGoal = enhanced.enhancedGoal.trim();
+      db.updateProjectProfile({ projectId, ultimateGoal: currentGoal });
+    }
+  }
+
+  let planSummary: {
+    createdMilestones: number;
+    createdTasks: number;
+    createdSubtasks: number;
+    updatedTasks: number;
+    usedAi: boolean;
+  } | null = null;
+  if (opts?.autoBreakdown !== false) {
+    planSummary = await bootstrapGoalPlan(room, db, {
+      projectId,
+      goal: currentGoal,
+      reconcileExisting: existingUnfinished,
+    });
+  }
+
   db.updateProjectProfile({ projectId, intakeStatus: "studying" });
+  publishSnapshot(room, db);
+
   const refs = db.listProjectReferenceImages(projectId);
+  const refBlock = formatProjectReferencesForPrompt(refs, { includeTextExcerpts: true });
+  const projTasks = db
+    .getSnapshot()
+    .tasks.filter((t) => t.projectId === projectId)
+    .slice(0, 20);
   const gm = await ensureProjectGmThread(room, db, projectId);
   const intakePrompt = [
-    `[AUTOPILOT] ${project.name} (${project.projectId}) — Goal: ${project.ultimateGoal}`,
-    refs.length > 0
-      ? `Design reference images attached by owner: ${refs.map((r) => `${r.label} (${r.filePath})`).join("; ")}`
+    `[AUTOPILOT] ${project.name} (${project.projectId}) — Goal:\n${currentGoal}`,
+    refBlock ? `Project references attached by owner:\n${refBlock}` : "",
+    projTasks.length > 0
+      ? `Current plan tasks (${projTasks.length}):\n${projTasks.map((t) => `- [${t.id}] (${t.stage}) ${t.title}`).join("\n")}`
       : "",
-    "1. Inspect the repo and requirements briefly.",
+    "1. Inspect the repo, references, and generated plan briefly.",
     "2. If anything is vague, call hq_ask_owner_decision (single/multi, 3-5 choices, recommendedChoices, allowManual=true, category='requirements') and wait.",
-    "3. If clear, create milestones/tasks/subtasks (Swarm is ON by default) and dispatch the first ready step.",
-    "4. Never emit thread-pages URLs and never mark tasks done.",
-  ].filter(Boolean).join("\n");
+    "3. Dynamically refine backlog tasks/subtasks via hq_replan_project_scope as progress and requirements evolve (never modify done tasks).",
+    "4. Dispatch the first ready step automatically (Swarm is ON by default). Never emit thread-pages URLs and never mark tasks done.",
+  ].filter(Boolean).join("\n\n");
 
   await room.sdk.threads.send({
     threadId: gm.threadId,
@@ -421,7 +788,33 @@ export async function startGoalAutopilot(
     summary: `Autopilot studying requirements for ${project.name}.`,
   });
   publishSnapshot(room, db);
-  return { threadId: gm.threadId, status: "studying" };
+
+  const latestProj = db.getProject(projectId);
+  const hasBlockingReq = db
+    .getSnapshot()
+    .decisions.some(
+      (d) =>
+        d.projectId === projectId &&
+        d.status === "open" &&
+        d.blocking &&
+        d.category === "requirements",
+    );
+  if (
+    latestProj &&
+    !latestProj.pausedByOwner &&
+    !hasBlockingReq &&
+    (latestProj.autonomyMode === "autopilot_gated" ||
+      latestProj.autonomyMode === "full_autonomous")
+  ) {
+    scheduleAutoSwarmKick(room, db, projectId, 1500);
+  }
+
+  return {
+    threadId: gm.threadId,
+    status: "studying",
+    enhancedGoal: currentGoal,
+    planSummary,
+  };
 }
 
 /**
@@ -593,9 +986,9 @@ export async function submitDecisionAnswersAndResume(
     try {
       const gm = await ensureProjectGmThread(room, db, projectId);
       const msg = [
-        `[AUTOPILOT OWNER ANSWERS] ${proj.name} (${projectId}):`,
+        `[AUTOPILOT OWNER ANSWERS & DYNAMIC PLAN SYNC] ${proj.name} (${projectId}):`,
         ...lines,
-        "Proceed now: create milestones/tasks/subtasks and dispatch ready steps.",
+        "Proceed now: update pending backlog tasks/subtasks dynamically via hq_replan_project_scope (never alter done tasks), create any missing tasks, and dispatch ready steps.",
       ].join("\n");
       await room.sdk.threads.send({
         threadId: gm.threadId,
@@ -623,6 +1016,7 @@ function buildStepPrompt(
   const snapshot = db.getSnapshot();
   const project = snapshot.projects.find((p) => p.projectId === task.projectId);
   const refs = db.listProjectReferenceImages(task.projectId);
+  const refBlock = formatProjectReferencesForPrompt(refs);
   const subtasks = snapshot.subtasks
     .filter((s) => s.taskId === task.id)
     .sort((a, b) => a.orderIndex - b.orderIndex);
@@ -633,10 +1027,8 @@ function buildStepPrompt(
   const lines = [
     `# Task: ${task.title}`,
     `Project: ${project?.name ?? task.projectId} (${task.projectId})`,
-    project?.ultimateGoal ? `Ultimate Goal: ${project.ultimateGoal}` : "",
-    refs.length > 0
-      ? `Design Reference Images: ${refs.map((r) => `${r.label} (${r.filePath})`).join("; ")}`
-      : "",
+    project?.ultimateGoal ? `Ultimate Goal:\n${project.ultimateGoal}` : "",
+    refBlock ? `## Project References\n${refBlock}` : "",
     task.targetOutcome ? `Target Outcome: ${task.targetOutcome}` : "",
     task.description ? `Details:\n${task.description}` : "",
     step
@@ -1015,7 +1407,15 @@ export async function pauseOrResumeProject(
     ? snap.projects.filter((p) => p.projectId === projectId)
     : snap.projects;
   for (const proj of targets) {
-    db.updateProjectProfile({ projectId: proj.projectId, pausedByOwner: paused });
+    const restoreAutoAdvance =
+      !paused &&
+      proj.autonomyMode !== "supervised" &&
+      !proj.autoAdvancePipeline;
+    db.updateProjectProfile({
+      projectId: proj.projectId,
+      pausedByOwner: paused,
+      ...(restoreAutoAdvance ? { autoAdvancePipeline: true } : {}),
+    });
     if (paused) {
       const timer = scheduledKickTimers.get(proj.projectId);
       if (timer) {
@@ -1213,6 +1613,12 @@ export async function kickProjectQueueExplicit(
 
   for (const project of targets) {
     if (project.pausedByOwner) continue;
+    if (project.autonomyMode !== "supervised" && !project.autoAdvancePipeline) {
+      db.updateProjectProfile({
+        projectId: project.projectId,
+        autoAdvancePipeline: true,
+      });
+    }
     const projectTasks = snap.tasks.filter((t) => t.projectId === project.projectId);
     const doingCount = projectTasks.filter(
       (t) => t.stage === "doing" && t.ownerKind === "agent",
@@ -1221,16 +1627,26 @@ export async function kickProjectQueueExplicit(
     const slots = cap - doingCount;
     if (slots <= 0) continue;
 
-    const eligible = projectTasks
+    const candidates = projectTasks
       .filter(
         (t) =>
           t.stage === "backlog" &&
           t.ownerKind === "agent" &&
-          !t.activeThreadId &&
           !dispatchingTaskIds.has(t.id),
       )
-      .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt)
-      .slice(0, slots);
+      .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+
+    const eligible: TaskItem[] = [];
+    for (const candidate of candidates) {
+      if (eligible.length >= slots) break;
+      if (candidate.activeThreadId) {
+        if (await isThreadLive(room, candidate.activeThreadId)) {
+          continue;
+        }
+        db.updateTask(candidate.id, { activeThreadId: null }, "owner");
+      }
+      eligible.push(candidate);
+    }
 
     for (const candidate of eligible) {
       try {
@@ -1296,6 +1712,9 @@ export async function handleThreadEvent(
       await handleEscalationAgentIdle(room, db, threadId);
       const execGmId = db.getGmThreadId();
       if (execGmId && threadId === execGmId) {
+        if (db.getGmThreadToolsFingerprint() !== GM_TOOLS_FINGERPRINT) {
+          await rotateStaleGmThreadsIfIdle(room, db);
+        }
         for (const timer of scheduledKickTimers.values()) clearTimeout(timer);
         scheduledKickTimers.clear();
         await kickAutoSwarmQueue(room, db, null);
@@ -1303,6 +1722,12 @@ export async function handleThreadEvent(
       }
       const proj = db.getSnapshot().projects.find((p) => p.gmThreadId === threadId);
       if (proj) {
+        if (
+          proj.gmMode === "custom" &&
+          db.getProjectGmToolsFingerprint(proj.projectId, "custom") !== GM_TOOLS_FINGERPRINT
+        ) {
+          await rotateStaleGmThreadsIfIdle(room, db);
+        }
         const timer = scheduledKickTimers.get(proj.projectId);
         if (timer) {
           clearTimeout(timer);
@@ -2430,6 +2855,12 @@ export async function checkGmWaitingHoldsForProject(
   }
   waitingHoldCheckCooldown.set(projectId, now);
 
+  const noActiveWork = !snap.tasks.some(
+    (t) =>
+      t.projectId === projectId &&
+      (t.stage === "doing" || t.stage === "review"),
+  );
+
   const lines = [
     `[GM DEPENDENCY UNBLOCK CHECK] Project: ${project.name} (${projectId})`,
     `Trigger: ${triggerSummary}`,
@@ -2438,20 +2869,27 @@ export async function checkGmWaitingHoldsForProject(
       (t) =>
         `- [${t.id}] ${t.title}${t.blockedReason ? ` (reason: ${t.blockedReason.slice(0, 140)})` : ""}`,
     ),
-    "Check if prerequisites are now satisfied. For any ready task: unblock subtasks via hq_manage_subtasks and restart via hq_dispatch_task (or escalate ONLY if a genuine exclusive owner gate is ready). If still waiting, leave parked without interrupting the owner.",
+    noActiveWork
+      ? "WARNING: ZERO tasks are currently running or in review in this project. Leaving all tasks parked will permanently deadlock this autonomous project. Either create/dispatch an AI task immediately to resolve the missing prerequisite, OR call hq_ask_owner_decision / hq_escalate_to_human if a genuine owner-only blocker (rights, signing certificate, live deploy console, physical device) prevents progress."
+      : "Check if prerequisites are now satisfied. For any ready task: unblock subtasks via hq_manage_subtasks and restart via hq_dispatch_task (or escalate ONLY if a genuine exclusive owner gate is ready). If still waiting, leave parked without interrupting the owner.",
   ];
 
   try {
     let targetThreadId: string;
-    try {
-      const gm =
-        project.gmMode === "custom"
-          ? await ensureProjectGmThread(room, db, projectId)
-          : await ensureOperationalProjectGmThread(room, db, projectId);
-      targetThreadId = gm.threadId;
-    } catch {
+    if (noActiveWork) {
       const exec = await ensureExecutiveGmThread(room, db);
       targetThreadId = exec.threadId;
+    } else {
+      try {
+        const gm =
+          project.gmMode === "custom"
+            ? await ensureProjectGmThread(room, db, projectId)
+            : await ensureOperationalProjectGmThread(room, db, projectId);
+        targetThreadId = gm.threadId;
+      } catch {
+        const exec = await ensureExecutiveGmThread(room, db);
+        targetThreadId = exec.threadId;
+      }
     }
     await room.sdk.threads.send({
       threadId: targetThreadId,
@@ -2471,5 +2909,272 @@ export async function checkGmWaitingHoldsForProject(
       `Could not send dependency unblock check for ${projectId}: ${String(err)}`,
     );
     return { notified: false, waitingTaskIds };
+  }
+}
+
+export const DEADLOCK_INITIAL_GRACE_MS = 10 * 60 * 1000;
+export const DEADLOCK_BREAK_COOLDOWN_MS = 15 * 60 * 1000;
+type DeadlockWakeRecord = { lastWakeAt: number; attempts: number };
+const deadlockBreakStates = new WeakMap<
+  CommandCenterDb,
+  Map<string, DeadlockWakeRecord>
+>();
+
+function getDeadlockStateMap(
+  db: CommandCenterDb,
+): Map<string, DeadlockWakeRecord> {
+  let map = deadlockBreakStates.get(db);
+  if (!map) {
+    map = new Map();
+    deadlockBreakStates.set(db, map);
+  }
+  return map;
+}
+
+export function resetDeadlockBreakCooldownForTest(db?: CommandCenterDb): void {
+  if (db) deadlockBreakStates.delete(db);
+}
+
+/**
+ * Breaks silent deadlocks on active, unpaused autonomous projects that still have
+ * unfinished tasks but 0 running, 0 review, and 0 open owner escalations/decisions:
+ * 1. Self-heals `autoAdvancePipeline = false` and kicks stalled `backlog` tasks.
+ * 2. Wakes Executive GM with `[AUTONOMOUS DEADLOCK BREAKER]` (10m initial grace, 15m cooldown).
+ * 3. After 2 unaddressed wakes, escalates the highest-priority parked task to `human`
+ *    with plain non-technical language so a project can never stay silently deadlocked.
+ */
+export async function breakAutonomousProjectDeadlock(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  projectId: string,
+  opts?: { now?: number; force?: boolean },
+): Promise<{
+  deadlocked: boolean;
+  action:
+    | "none"
+    | "restored_and_kicked"
+    | "woke_executive_gm"
+    | "escalated_human_fallback"
+    | "cooldown_or_busy";
+  startedIds: string[];
+  escalatedTaskId: string | null;
+}> {
+  const now = opts?.now ?? Date.now();
+  const snap = db.getSnapshot();
+  const isAr = snap.locale === "ar";
+  const project = snap.projects.find((p) => p.projectId === projectId) ?? null;
+  const stateMap = getDeadlockStateMap(db);
+
+  const status = detectAutonomousProjectDeadlock({
+    project,
+    tasks: snap.tasks,
+    escalations: snap.escalations,
+    decisions: snap.decisions,
+    subtasks: snap.subtasks,
+    ar: isAr,
+  });
+
+  if (!project || !status.deadlocked) {
+    stateMap.delete(projectId);
+    return {
+      deadlocked: false,
+      action: "none",
+      startedIds: [],
+      escalatedTaskId: null,
+    };
+  }
+
+  // Step A: Self-heal autoAdvancePipeline and kick stalled backlog tasks.
+  if (!project.autoAdvancePipeline) {
+    db.updateProjectProfile({
+      projectId: project.projectId,
+      autoAdvancePipeline: true,
+    });
+    db.logActivity({
+      projectId,
+      taskId: null,
+      actorSeatId: "seat_gm",
+      kind: "auto_advance_restored",
+      summary: `Restored autoAdvancePipeline on autonomous project: ${project.name}`,
+    });
+  }
+  if (status.backlogAgentIds.length > 0) {
+    const startedIds = await kickAutoSwarmQueue(room, db, projectId);
+    if (startedIds.length > 0) {
+      stateMap.delete(projectId);
+      publishSnapshot(room, db);
+      return {
+        deadlocked: true,
+        action: "restored_and_kicked",
+        startedIds,
+        escalatedTaskId: null,
+      };
+    }
+  }
+
+  // Step B: All remaining tasks are parked in gm_dependency_hold (or backlog could not start).
+  const projectTasks = snap.tasks.filter((t) => t.projectId === projectId);
+  const prior = stateMap.get(projectId);
+  if (!opts?.force) {
+    const lastTaskUpdate = projectTasks.reduce(
+      (m, t) => Math.max(m, t.updatedAt),
+      0,
+    );
+    const lastEscUpdate = snap.escalations
+      .filter((e) => e.projectId === projectId)
+      .reduce((m, e) => Math.max(m, e.updatedAt), 0);
+    const lastProjectActivityAt = Math.max(lastTaskUpdate, lastEscUpdate);
+    if (
+      !prior &&
+      lastProjectActivityAt > 0 &&
+      now - lastProjectActivityAt < DEADLOCK_INITIAL_GRACE_MS
+    ) {
+      return {
+        deadlocked: true,
+        action: "cooldown_or_busy",
+        startedIds: [],
+        escalatedTaskId: null,
+      };
+    }
+    if (prior && now - prior.lastWakeAt < DEADLOCK_BREAK_COOLDOWN_MS) {
+      return {
+        deadlocked: true,
+        action: "cooldown_or_busy",
+        startedIds: [],
+        escalatedTaskId: null,
+      };
+    }
+    if (await isThreadLive(room, db.getGmThreadId())) {
+      return {
+        deadlocked: true,
+        action: "cooldown_or_busy",
+        startedIds: [],
+        escalatedTaskId: null,
+      };
+    }
+  }
+
+  const doneCount = projectTasks.filter((t) => t.stage === "done").length;
+
+  // Fallback safety net after 2 unaddressed wakes: escalate highest-priority parked task to human.
+  if (prior && prior.attempts >= 2 && status.dependencyHoldIds.length > 0) {
+    const holdSet = new Set(status.dependencyHoldIds);
+    const topTask = projectTasks
+      .filter((t) => holdSet.has(t.id))
+      .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt)[0]!;
+
+    const rawReason = topTask.blockedReason || topTask.criticSummary || topTask.title;
+    const humanized = humanizeTechnicalText(rawReason, isAr).plain;
+    const plainSummary = isAr
+      ? `توقف مشروع ${project.name} مؤقتاً عند ${doneCount}/${projectTasks.length} دون أي مهام تعمل حالياً لأن ${status.dependencyHoldIds.length} مهام متبقية تنتظر متطلبات خارجية: ${humanized}`
+      : `Project ${project.name} stalled at ${doneCount}/${projectTasks.length} with 0 active tasks because ${status.dependencyHoldIds.length} remaining task(s) are waiting on external prerequisites: ${humanized}`;
+    const whyHumanNeeded = isAr
+      ? "حاول المدير التنفيذي فكّ الجمود مرتين تلقائياً دون تقدّم، وقد يتطلب الأمر صلاحية أو قراراً حصرياً منك."
+      : "Executive GM was woken twice automatically with no progress; an exclusive owner decision or access may be needed.";
+    const choices = isAr
+      ? [
+          "توفير المتطلب أو الصلاحية الناقصة لمتابعة التنفيذ",
+          "تأجيل الجزء المحجوب مؤقتاً واستكمال باقي المشروع",
+          "فتح محادثة المدير التنفيذي لمراجعة العائق",
+        ]
+      : [
+          "Provide the missing requirement or access to resume",
+          "Defer the blocked part and finish the rest",
+          "Open GM Chat to inspect the blocker",
+        ];
+
+    let esc = db.findOpenEscalationByTask(topTask.id);
+    if (!esc) {
+      esc = db.createEscalation({
+        projectId,
+        taskId: topTask.id,
+        workerThreadId: topTask.activeThreadId,
+        level: "executive_gm",
+        obstacleSummary: plainSummary,
+        rawDetails: rawReason,
+        choices,
+      });
+    }
+    if (esc.level !== "human") {
+      await escalateToHuman(room, db, {
+        escalationId: esc.id,
+        plainSummary,
+        whyHumanNeeded,
+        recommendedAction: choices[0],
+        choices,
+      });
+    }
+    stateMap.set(projectId, { lastWakeAt: now, attempts: prior.attempts + 1 });
+    db.logActivity({
+      projectId,
+      taskId: topTask.id,
+      actorSeatId: "seat_gm",
+      kind: "deadlock_escalated_human",
+      summary: `Escalated persistent autonomous deadlock after ${prior.attempts} GM wakes: ${topTask.title}`,
+    });
+    publishSnapshot(room, db);
+    return {
+      deadlocked: true,
+      action: "escalated_human_fallback",
+      startedIds: [],
+      escalatedTaskId: topTask.id,
+    };
+  }
+
+  // Primary deadlock wake: send strict directive to Executive GM.
+  const holdSet = new Set(status.dependencyHoldIds);
+  const parkedTasks = projectTasks.filter((t) => holdSet.has(t.id));
+  const lines = [
+    `[AUTONOMOUS DEADLOCK BREAKER] Project: ${project.name} (${projectId})`,
+    project.ultimateGoal ? `Ultimate goal: ${project.ultimateGoal}` : "",
+    `Progress: ${doneCount}/${projectTasks.length} done | 0 running | 0 in review | 0 open owner escalations/decisions.`,
+    `Deadlock kind: ${status.kind}`,
+    parkedTasks.length > 0 ? `Parked tasks (${parkedTasks.length}):` : "",
+    ...parkedTasks.map(
+      (t) =>
+        `- [${t.id}] ${t.title}${t.blockedReason ? ` — reason: ${t.blockedReason.slice(0, 180)}` : ""}`,
+    ),
+    "Required actions:",
+    "1. Identify the root blocker (including any prerequisite marked done without its required output or receipt).",
+    "2. Create, unblock, or dispatch AI tasks immediately for everything AI can resolve autonomously.",
+    isAr
+      ? "3. Call hq_ask_owner_decision (category='requirements', blocking=true) or hq_escalate_to_human in plain Arabic (Western digits 0-9) for any genuine owner-only blocker (rights, signing keys/certificates, live deploy console, physical hardware)."
+      : "3. Call hq_ask_owner_decision (category='requirements', blocking=true) or hq_escalate_to_human in plain English (Western digits 0-9) for any genuine owner-only blocker (rights, signing keys/certificates, live deploy console, physical hardware).",
+    "4. Do NOT disable autoAdvancePipeline and do NOT leave this autonomous project with 0 active tasks and 0 owner prompts.",
+  ].filter(Boolean);
+
+  try {
+    const exec = await ensureExecutiveGmThread(room, db);
+    await room.sdk.threads.send({
+      threadId: exec.threadId,
+      mode: "auto",
+      input: [{ type: "text", text: lines.join("\n"), mentions: [] }],
+    });
+    stateMap.set(projectId, {
+      lastWakeAt: now,
+      attempts: (prior?.attempts ?? 0) + 1,
+    });
+    db.logActivity({
+      projectId,
+      taskId: null,
+      actorSeatId: "seat_gm",
+      kind: "deadlock_breaker_sent",
+      summary: `Woke Executive GM to break autonomous deadlock (${status.kind}, ${parkedTasks.length} parked).`,
+    });
+    publishSnapshot(room, db);
+    return {
+      deadlocked: true,
+      action: "woke_executive_gm",
+      startedIds: [],
+      escalatedTaskId: null,
+    };
+  } catch (err) {
+    room.log.warn(`Deadlock breaker failed to wake Executive GM for ${projectId}: ${String(err)}`);
+    return {
+      deadlocked: true,
+      action: "cooldown_or_busy",
+      startedIds: [],
+      escalatedTaskId: null,
+    };
   }
 }

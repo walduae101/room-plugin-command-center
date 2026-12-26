@@ -63,12 +63,14 @@ import {
   undoEscalationChoice,
 } from "./src/server/escalations";
 import {
+  GM_TOOLS_FINGERPRINT,
   GM_TOOL_NAMES,
   PROJECT_GM_TOOL_NAMES,
   RESEARCH_ADVISOR_TOOL_NAMES,
   WORKER_TOOL_NAMES,
   approveTask,
   approveTasksBatch,
+  breakAutonomousProjectDeadlock,
   cancelAllAutoSwarmTimers,
   checkGmWaitingHoldsForProject,
   delegateTaskToExecutiveGm,
@@ -79,6 +81,7 @@ import {
   handleThreadEvent,
   kickAutoSwarmQueue,
   kickProjectQueueExplicit,
+  notifyDynamicPlanSync,
   pauseOrResumeProject,
   proposeDesignOptions,
   publishSnapshot,
@@ -112,12 +115,24 @@ import {
   type ProjectIconAsset,
 } from "./src/server/project-icons";
 import {
+  getGithubImportStatus,
+  importGithubRepos,
+  scanGithubAccountRepos,
+} from "./src/server/github-import";
+import {
+  executeMergeProjects,
+  previewMergeProjects,
+} from "./src/server/project-merge";
+import {
   buildEvidenceMediaResponse,
   buildEvidenceTextResponse,
   isPathWithinPolicy,
+  isSafeAbsoluteLocalPath,
+  isSensitiveLocalFile,
   openOrRevealLocalAsset,
   type EvidencePathPolicy,
 } from "./src/server/evidence-media";
+import { enhanceGoalWithAi } from "./src/server/goal-planner";
 import {
   buildTaskApprovalPackage,
   extractAttachmentsFromText,
@@ -186,6 +201,8 @@ export const rpcContract = defineRpcContract({
       .object({
         threadId: z.string(),
         created: z.boolean(),
+        staleToolsPending: z.boolean().optional(),
+        rotatedFromThreadId: z.string().optional(),
         snapshot: boardSnapshotSchema,
       })
       .strict(),
@@ -202,17 +219,50 @@ export const rpcContract = defineRpcContract({
         threadId: z.string(),
         created: z.boolean(),
         scope: z.enum(["executive", "project"]),
+        staleToolsPending: z.boolean().optional(),
+        rotatedFromThreadId: z.string().optional(),
         snapshot: boardSnapshotSchema,
       })
       .strict(),
   },
   startGoalAutopilot: {
-    input: z.object({ projectId: z.string().min(1).max(160) }).strict(),
+    input: z
+      .object({
+        projectId: z.string().min(1).max(160),
+        autoEnhance: z.boolean().optional(),
+        autoBreakdown: z.boolean().optional(),
+      })
+      .strict(),
     output: z
       .object({
         threadId: z.string(),
         status: z.string(),
+        enhancedGoal: z.string(),
+        planSummary: z
+          .object({
+            createdMilestones: z.number().int().min(0),
+            createdTasks: z.number().int().min(0),
+            createdSubtasks: z.number().int().min(0),
+            updatedTasks: z.number().int().min(0),
+            usedAi: z.boolean(),
+          })
+          .nullable(),
         snapshot: boardSnapshotSchema,
+      })
+      .strict(),
+  },
+  enhanceProjectGoal: {
+    input: z
+      .object({
+        projectId: z.string().min(1).max(160),
+        rawGoal: z.string().min(1).max(8000),
+      })
+      .strict(),
+    output: z
+      .object({
+        enhancedGoal: z.string(),
+        usedAi: z.boolean(),
+        highlights: z.array(z.string()),
       })
       .strict(),
   },
@@ -287,7 +337,7 @@ export const rpcContract = defineRpcContract({
     input: z
       .object({
         projectId: z.string().min(1).max(160),
-        ultimateGoal: z.string().max(1000).optional(),
+        ultimateGoal: z.string().max(8000).optional(),
         status: z.enum(PROJECT_STATUSES).optional(),
         defaultPipelineTemplateId: z.string().min(1).max(120).optional(),
         autoAdvancePipeline: z.boolean().optional(),
@@ -808,6 +858,380 @@ export const rpcContract = defineRpcContract({
     input: z.object({ id: z.string().min(1).max(120) }).strict(),
     output: snapshotOutputSchema,
   },
+  addProjectReferenceFile: {
+    input: z
+      .object({
+        projectId: z.string().min(1).max(160),
+        label: z.string().trim().max(160).optional(),
+        filename: z.string().trim().min(1).max(260),
+        mimeType: z.string().max(120).optional(),
+        dataBase64: z.string().min(1).max(21_000_000),
+        noteText: z.string().max(8000).optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        reference: projectReferenceImageSchema,
+        snapshot: boardSnapshotSchema,
+      })
+      .strict(),
+  },
+  addProjectReferenceLink: {
+    input: z
+      .object({
+        projectId: z.string().min(1).max(160),
+        label: z.string().trim().max(160).optional(),
+        url: z.string().trim().min(1).max(2048),
+        noteText: z.string().max(8000).optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        reference: projectReferenceImageSchema,
+        snapshot: boardSnapshotSchema,
+      })
+      .strict(),
+  },
+  addProjectReferenceNote: {
+    input: z
+      .object({
+        projectId: z.string().min(1).max(160),
+        label: z.string().trim().min(1).max(160),
+        noteText: z.string().trim().min(1).max(8000),
+      })
+      .strict(),
+    output: z
+      .object({
+        reference: projectReferenceImageSchema,
+        snapshot: boardSnapshotSchema,
+      })
+      .strict(),
+  },
+  addProjectReferenceLocalPath: {
+    input: z
+      .object({
+        projectId: z.string().min(1).max(160),
+        label: z.string().trim().max(160).optional(),
+        filePath: z.string().trim().min(1).max(600),
+      })
+      .strict(),
+    output: z
+      .object({
+        reference: projectReferenceImageSchema,
+        snapshot: boardSnapshotSchema,
+      })
+      .strict(),
+  },
+  openProjectReference: {
+    input: z.object({ id: z.string().min(1).max(120) }).strict(),
+    output: z
+      .object({
+        ok: z.boolean(),
+        action: z.enum(["open", "reveal"]),
+        error: z.string().optional(),
+      })
+      .strict(),
+  },
+  listProjectHosts: {
+    input: z.null().optional(),
+    output: z
+      .object({
+        hosts: z.array(
+          z
+            .object({
+              id: z.string(),
+              name: z.string(),
+              status: z.string(),
+              platform: z.string().nullable(),
+            })
+            .strict(),
+        ),
+      })
+      .strict(),
+  },
+  pickProjectFolder: {
+    input: z
+      .object({
+        hostId: z.string().max(160).nullable().optional(),
+      })
+      .strict()
+      .optional(),
+    output: z
+      .object({
+        path: z.string().nullable(),
+        hostId: z.string(),
+      })
+      .strict(),
+  },
+  createCloudroomProject: {
+    input: z
+      .object({
+        name: z.string().trim().min(1).max(160),
+        path: z.string().trim().min(1).max(600),
+        hostId: z.string().max(160).nullable().optional(),
+        createDirectoryIfMissing: z.boolean().optional(),
+        ultimateGoal: z.string().max(8000).optional(),
+        autonomyMode: z.enum(AUTONOMY_MODES).optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        projectId: z.string(),
+        snapshot: boardSnapshotSchema,
+      })
+      .strict(),
+  },
+  manageCloudroomProject: {
+    input: z
+      .object({
+        projectId: z.string().min(1).max(160),
+        name: z.string().trim().min(1).max(160).optional(),
+        gitRemoteUrl: z.string().max(500).nullable().optional(),
+        directoryPath: z.string().trim().max(600).optional(),
+        hostId: z.string().max(160).nullable().optional(),
+        hidden: z.boolean().optional(),
+      })
+      .strict(),
+    output: snapshotOutputSchema,
+  },
+  listHiddenCloudroomProjects: {
+    input: z.null().optional(),
+    output: z
+      .object({
+        projects: z.array(
+          z
+            .object({
+              id: z.string(),
+              name: z.string(),
+              sourcePath: z.string().nullable(),
+            })
+            .strict(),
+        ),
+      })
+      .strict(),
+  },
+  deleteCloudroomProject: {
+    input: z
+      .object({
+        projectId: z.string().min(1).max(160),
+        confirmName: z.string().trim().min(1).max(160),
+      })
+      .strict(),
+    output: z
+      .object({
+        ok: z.boolean(),
+        snapshot: boardSnapshotSchema,
+      })
+      .strict(),
+  },
+  openProjectDirectory: {
+    input: z.object({ projectId: z.string().min(1).max(160) }).strict(),
+    output: z
+      .object({
+        ok: z.boolean(),
+        error: z.string().optional(),
+      })
+      .strict(),
+  },
+  getGithubImportStatus: {
+    input: z.null().optional(),
+    output: z
+      .object({
+        ghInstalled: z.boolean(),
+        gitInstalled: z.boolean(),
+        authenticated: z.boolean(),
+        login: z.string().nullable(),
+        name: z.string().nullable(),
+        error: z.string().nullable(),
+      })
+      .strict(),
+  },
+  scanGithubRepos: {
+    input: z.null().optional(),
+    output: z
+      .object({
+        account: z
+          .object({
+            ghInstalled: z.boolean(),
+            gitInstalled: z.boolean(),
+            authenticated: z.boolean(),
+            login: z.string().nullable(),
+            name: z.string().nullable(),
+            error: z.string().nullable(),
+          })
+          .strict(),
+        repos: z.array(
+          z
+            .object({
+              fullName: z.string(),
+              owner: z.string(),
+              name: z.string(),
+              description: z.string(),
+              cloneUrl: z.string(),
+              htmlUrl: z.string(),
+              private: z.boolean(),
+              archived: z.boolean(),
+              fork: z.boolean(),
+              isOrg: z.boolean(),
+              language: z.string().nullable(),
+              defaultBranch: z.string(),
+              updatedAt: z.string(),
+              alreadyImportedProjectId: z.string().nullable(),
+            })
+            .strict(),
+        ),
+      })
+      .strict(),
+  },
+  importGithubProjects: {
+    input: z
+      .object({
+        parentDirectory: z.string().trim().min(1).max(600),
+        hostId: z.string().max(160).nullable().optional(),
+        autonomyMode: z.enum(AUTONOMY_MODES).optional(),
+        repos: z
+          .array(
+            z
+              .object({
+                fullName: z.string().trim().min(1).max(260),
+                cloneUrl: z.string().trim().max(500).optional(),
+                name: z.string().trim().max(120).optional(),
+                customDirName: z.string().trim().max(120).optional(),
+              })
+              .strict(),
+          )
+          .min(1)
+          .max(200),
+      })
+      .strict(),
+    output: z
+      .object({
+        results: z.array(
+          z
+            .object({
+              fullName: z.string(),
+              name: z.string(),
+              targetPath: z.string(),
+              status: z.enum(["imported", "linked_existing", "skipped", "failed"]),
+              projectId: z.string().nullable(),
+              message: z.string(),
+            })
+            .strict(),
+        ),
+        importedCount: z.number().int().min(0),
+        linkedCount: z.number().int().min(0),
+        skippedCount: z.number().int().min(0),
+        failedCount: z.number().int().min(0),
+        snapshot: boardSnapshotSchema,
+      })
+      .strict(),
+  },
+  previewMergeProjects: {
+    input: z
+      .object({
+        sourceProjectIds: z.array(z.string().min(1).max(160)).min(1).max(30),
+        targetProjectId: z.string().min(1).max(160),
+        fileMode: z.enum(["subfolder", "root"]).optional(),
+        subfolderPrefix: z.string().max(64).optional(),
+        excludeHeavyDirs: z.boolean().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        preview: z
+          .object({
+            targetProjectId: z.string(),
+            targetName: z.string(),
+            targetPath: z.string().nullable(),
+            fileMode: z.enum(["subfolder", "root"]),
+            subfolderPrefix: z.string(),
+            excludeHeavyDirs: z.boolean(),
+            sources: z.array(
+              z
+                .object({
+                  projectId: z.string(),
+                  name: z.string(),
+                  sourcePath: z.string().nullable(),
+                  destinationPath: z.string().nullable(),
+                  threadCount: z.number().int().min(0),
+                  archivedThreadCount: z.number().int().min(0),
+                  activeThreadCount: z.number().int().min(0),
+                  opsGmThreadCount: z.number().int().min(0),
+                  fileCount: z.number().int().min(0),
+                  totalBytes: z.number().int().min(0),
+                  conflictCount: z.number().int().min(0),
+                  milestoneCount: z.number().int().min(0),
+                  taskCount: z.number().int().min(0),
+                  referenceCount: z.number().int().min(0),
+                  decisionCount: z.number().int().min(0),
+                })
+                .strict(),
+            ),
+            totals: z
+              .object({
+                threads: z.number().int().min(0),
+                archivedThreads: z.number().int().min(0),
+                activeThreads: z.number().int().min(0),
+                files: z.number().int().min(0),
+                totalBytes: z.number().int().min(0),
+                conflicts: z.number().int().min(0),
+                milestones: z.number().int().min(0),
+                tasks: z.number().int().min(0),
+                references: z.number().int().min(0),
+                decisions: z.number().int().min(0),
+              })
+              .strict(),
+            warnings: z.array(z.string()),
+          })
+          .strict(),
+      })
+      .strict(),
+  },
+  mergeCloudroomProjects: {
+    input: z
+      .object({
+        sourceProjectIds: z.array(z.string().min(1).max(160)).min(1).max(30),
+        targetProjectId: z.string().min(1).max(160),
+        fileMode: z.enum(["subfolder", "root"]).optional(),
+        subfolderPrefix: z.string().max(64).optional(),
+        excludeHeavyDirs: z.boolean().optional(),
+        mergeGoals: z.boolean().optional(),
+        afterMergeSourceAction: z.enum(["hide", "delete", "keep"]).optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        result: z
+          .object({
+            targetProjectId: z.string(),
+            movedThreads: z.number().int().min(0),
+            archivedOpsThreads: z.number().int().min(0),
+            copiedFiles: z.number().int().min(0),
+            copiedBytes: z.number().int().min(0),
+            renamedConflicts: z.array(z.string()),
+            movedMilestones: z.number().int().min(0),
+            movedTasks: z.number().int().min(0),
+            movedDecisions: z.number().int().min(0),
+            movedEscalations: z.number().int().min(0),
+            movedReferences: z.number().int().min(0),
+            movedSeats: z.number().int().min(0),
+            mergedOverrides: z.number().int().min(0),
+            destinationDirs: z.array(
+              z
+                .object({
+                  sourceProjectId: z.string(),
+                  sourceName: z.string(),
+                  destDir: z.string(),
+                })
+                .strict(),
+            ),
+            warnings: z.array(z.string()),
+          })
+          .strict(),
+        snapshot: boardSnapshotSchema,
+      })
+      .strict(),
+  },
   approveTasksBatch: {
     input: z
       .object({
@@ -925,7 +1349,53 @@ export const rpcContract = defineRpcContract({
 });
 
 const MAX_REF_UPLOAD_BYTES = 6 * 1024 * 1024;
+const MAX_GENERIC_REF_BYTES = 15 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 15 * 1024 * 1024;
+const BLOCKED_EXEC_REF_EXTS = new Set([
+  ".exe",
+  ".bat",
+  ".cmd",
+  ".com",
+  ".msi",
+  ".ps1",
+  ".vbs",
+  ".vbe",
+  ".scr",
+  ".dll",
+  ".so",
+  ".dylib",
+  ".pif",
+  ".lnk",
+  ".reg",
+  ".hta",
+]);
+const DOC_REF_EXTS = new Set([
+  ".pdf",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".md",
+  ".markdown",
+  ".txt",
+  ".rtf",
+  ".odt",
+  ".ods",
+  ".odp",
+  ".csv",
+]);
+const IMAGE_REF_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]);
+
+function inferReferenceKind(filename: string, mimeType = ""): "image" | "document" | "file" {
+  const ext = path.extname(filename).toLowerCase();
+  if (mimeType.startsWith("image/") || IMAGE_REF_EXTS.has(ext)) return "image";
+  if (DOC_REF_EXTS.has(ext) || mimeType === "application/pdf" || mimeType.startsWith("text/")) {
+    return "document";
+  }
+  return "file";
+}
 const MIME_TO_EXT: Record<string, string> = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
@@ -990,6 +1460,7 @@ function toolError(message: string) {
 
 export default async function plugin(room: RoomPluginApi) {
   const db = new CommandCenterDb(room.storage.database());
+  db.setExpectedGmToolsFingerprint(GM_TOOLS_FINGERPRINT);
   await db.migrateLegacyKvIfNeeded(room.storage.kv);
 
   let projectsSyncedOnce = false;
@@ -1168,7 +1639,7 @@ export default async function plugin(room: RoomPluginApi) {
       const parsed = z
         .object({
           projectId: z.string().min(1).max(160),
-          ultimateGoal: z.string().max(1000).optional(),
+          ultimateGoal: z.string().max(8000).optional(),
           status: z.enum(PROJECT_STATUSES).optional(),
           autoAdvancePipeline: z.boolean().optional(),
           useSwarmByDefault: z.boolean().optional(),
@@ -1176,7 +1647,21 @@ export default async function plugin(room: RoomPluginApi) {
         .strict()
         .safeParse(params);
       if (!parsed.success) return toolError("Invalid parameters.");
-      const updated = db.updateProjectProfile(parsed.data);
+      const existing = db.getProject(parsed.data.projectId);
+      const blockDisableAutoAdvance = Boolean(
+        existing &&
+          !existing.pausedByOwner &&
+          (existing.autonomyMode === "autopilot_gated" ||
+            existing.autonomyMode === "full_autonomous") &&
+          parsed.data.autoAdvancePipeline === false,
+      );
+      const { autoAdvancePipeline, ...rest } = parsed.data;
+      const updated = db.updateProjectProfile({
+        ...rest,
+        ...(blockDisableAutoAdvance || autoAdvancePipeline === undefined
+          ? {}
+          : { autoAdvancePipeline }),
+      });
       db.logActivity({
         projectId: updated.projectId,
         taskId: null,
@@ -1185,7 +1670,16 @@ export default async function plugin(room: RoomPluginApi) {
         summary: `Updated ultimate goal for ${updated.name}.`,
       });
       publishSnapshot(room, db);
-      return boundOutput({ ok: true, project: updated });
+      return boundOutput({
+        ok: true,
+        project: updated,
+        ...(blockDisableAutoAdvance
+          ? {
+              warning:
+                "autoAdvancePipeline cannot be disabled by GM on autonomous projects. Use task defer_waiting or escalate_owner_decision instead.",
+            }
+          : {}),
+      });
     },
   });
 
@@ -1237,6 +1731,198 @@ export default async function plugin(room: RoomPluginApi) {
       });
       publishSnapshot(room, db);
       return boundOutput({ ok: true, milestone: ms });
+    },
+  });
+
+  room.agents.registerTool({
+    name: "hq_replan_project_scope",
+    description:
+      "Dynamically adjust pending backlog tasks and subtasks based on progress, blockers, or updated requirements. Strictly refuses altering or deleting done tasks.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        projectId: { type: "string" },
+        reason: { type: "string" },
+        addTasks: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              title: { type: "string" },
+              milestoneId: { type: ["string", "null"] },
+              targetOutcome: { type: "string" },
+              riskLevel: { type: "string", enum: [...RISK_LEVELS] },
+              assignedSeatId: { type: ["string", "null"] },
+              subtasks: { type: "array", items: { type: "string" } },
+            },
+            required: ["title"],
+          },
+        },
+        updateTasks: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              taskId: { type: "string" },
+              title: { type: "string" },
+              targetOutcome: { type: "string" },
+              priority: { type: "integer", minimum: 1, maximum: 3 },
+              addSubtasks: { type: "array", items: { type: "string" } },
+              removeSubtaskIds: { type: "array", items: { type: "string" } },
+            },
+            required: ["taskId"],
+          },
+        },
+        removeBacklogTaskIds: {
+          type: "array",
+          items: { type: "string" },
+        },
+      },
+      required: ["projectId", "reason"],
+    },
+    async execute(params) {
+      const parsed = z
+        .object({
+          projectId: z.string().min(1).max(160),
+          reason: z.string().trim().min(1).max(500),
+          addTasks: z
+            .array(
+              z
+                .object({
+                  title: z.string().trim().min(1).max(200),
+                  milestoneId: z.string().max(120).nullable().optional(),
+                  targetOutcome: z.string().max(500).optional(),
+                  riskLevel: z.enum(RISK_LEVELS).optional(),
+                  assignedSeatId: z.string().max(120).nullable().optional(),
+                  subtasks: z.array(z.string().trim().min(1).max(240)).max(8).optional(),
+                })
+                .strict(),
+            )
+            .max(12)
+            .optional(),
+          updateTasks: z
+            .array(
+              z
+                .object({
+                  taskId: z.string().min(1).max(120),
+                  title: z.string().trim().min(1).max(200).optional(),
+                  targetOutcome: z.string().max(500).optional(),
+                  priority: z.number().int().min(1).max(3).optional(),
+                  addSubtasks: z.array(z.string().trim().min(1).max(240)).max(8).optional(),
+                  removeSubtaskIds: z.array(z.string().min(1).max(120)).max(8).optional(),
+                })
+                .strict(),
+            )
+            .max(15)
+            .optional(),
+          removeBacklogTaskIds: z.array(z.string().min(1).max(120)).max(12).optional(),
+        })
+        .strict()
+        .safeParse(params);
+      if (!parsed.success) return toolError("Invalid parameters for hq_replan_project_scope.");
+      const d = parsed.data;
+      const project = db.getProject(d.projectId);
+      if (!project) return toolError(`Project not found: ${d.projectId}`);
+
+      const addedTaskIds: string[] = [];
+      const updatedTaskIds: string[] = [];
+      const removedTaskIds: string[] = [];
+      const rejectedIds: Array<{ id: string; reason: string }> = [];
+
+      for (const t of d.addTasks ?? []) {
+        const created = db.createTask({
+          projectId: d.projectId,
+          milestoneId: t.milestoneId ?? null,
+          title: t.title,
+          targetOutcome: t.targetOutcome ?? "",
+          assignedSeatId: t.assignedSeatId ?? "seat_builder",
+          ownerKind: "agent",
+          useSwarm: project.useSwarmByDefault,
+          riskLevel: normalizeProposedTaskRisk(
+            t.riskLevel,
+            t.title,
+            t.targetOutcome ?? "",
+          ),
+        });
+        for (const subTitle of t.subtasks ?? []) {
+          db.createSubtask({
+            taskId: created.id,
+            title: subTitle,
+            ownerKind: "agent",
+          });
+        }
+        addedTaskIds.push(created.id);
+      }
+
+      for (const u of d.updateTasks ?? []) {
+        const existing = db.getTask(u.taskId);
+        if (!existing || existing.projectId !== d.projectId) {
+          rejectedIds.push({ id: u.taskId, reason: "Task not found in project" });
+          continue;
+        }
+        if (existing.stage === "done") {
+          rejectedIds.push({ id: u.taskId, reason: "Completed (done) tasks cannot be modified" });
+          continue;
+        }
+        if (u.title !== undefined || u.targetOutcome !== undefined || u.priority !== undefined) {
+          db.updateTask(
+            existing.id,
+            {
+              ...(u.title !== undefined ? { title: u.title } : {}),
+              ...(u.targetOutcome !== undefined ? { targetOutcome: u.targetOutcome } : {}),
+              ...(u.priority !== undefined ? { priority: u.priority } : {}),
+            },
+            "gm",
+          );
+        }
+        for (const subTitle of u.addSubtasks ?? []) {
+          db.createSubtask({
+            taskId: existing.id,
+            title: subTitle,
+            ownerKind: "agent",
+          });
+        }
+        for (const subId of u.removeSubtaskIds ?? []) {
+          db.deleteSubtask(subId);
+        }
+        updatedTaskIds.push(existing.id);
+      }
+
+      for (const remId of d.removeBacklogTaskIds ?? []) {
+        const existing = db.getTask(remId);
+        if (!existing || existing.projectId !== d.projectId) {
+          rejectedIds.push({ id: remId, reason: "Task not found in project" });
+          continue;
+        }
+        if (existing.stage !== "backlog") {
+          rejectedIds.push({ id: remId, reason: `Only backlog tasks can be removed (current stage: ${existing.stage})` });
+          continue;
+        }
+        db.deleteTask(remId);
+        removedTaskIds.push(remId);
+      }
+
+      db.logActivity({
+        projectId: d.projectId,
+        taskId: null,
+        actorSeatId: "seat_gm",
+        kind: "plan_dynamically_updated",
+        summary: `Replanned ${project.name} (+${addedTaskIds.length}, ~${updatedTaskIds.length}, -${removedTaskIds.length}): ${d.reason.slice(0, 140)}`,
+      });
+      publishSnapshot(room, db);
+      if (addedTaskIds.length > 0 && !project.pausedByOwner && project.autonomyMode !== "supervised") {
+        scheduleAutoSwarmKick(room, db, d.projectId, 1500);
+      }
+      return boundOutput({
+        ok: true,
+        addedTaskIds,
+        updatedTaskIds,
+        removedTaskIds,
+        rejectedIds,
+      });
     },
   });
 
@@ -2663,9 +3349,15 @@ export default async function plugin(room: RoomPluginApi) {
       const res = await ensureProjectGmThread(room, db, projectId, { forceRecreate });
       return { ...res, snapshot: db.getSnapshot() };
     },
-    async startGoalAutopilot({ projectId }) {
-      const res = await startGoalAutopilot(room, db, projectId);
+    async startGoalAutopilot({ projectId, autoEnhance, autoBreakdown }) {
+      const res = await startGoalAutopilot(room, db, projectId, {
+        autoEnhance,
+        autoBreakdown,
+      });
       return { ...res, snapshot: db.getSnapshot() };
+    },
+    async enhanceProjectGoal({ projectId, rawGoal }) {
+      return enhanceGoalWithAi(room, db, { projectId, rawGoal });
     },
     async submitDecisionAnswers({ answers }) {
       const res = await submitDecisionAnswersAndResume(room, db, answers);
@@ -2686,6 +3378,7 @@ export default async function plugin(room: RoomPluginApi) {
       return { snapshot: publishSnapshot(room, db) };
     },
     async updateProjectProfile(input) {
+      const prevGoal = db.getProject(input.projectId)?.ultimateGoal ?? "";
       db.updateProjectProfile(input);
       db.logActivity({
         projectId: input.projectId,
@@ -2695,6 +3388,18 @@ export default async function plugin(room: RoomPluginApi) {
         summary: "Updated project goal/pipeline settings.",
       });
       publishSnapshot(room, db);
+      if (
+        input.ultimateGoal !== undefined &&
+        input.ultimateGoal.trim() &&
+        input.ultimateGoal.trim() !== prevGoal.trim()
+      ) {
+        void notifyDynamicPlanSync(
+          room,
+          db,
+          input.projectId,
+          "Owner updated the project ultimate goal.",
+        );
+      }
       if (
         input.useSwarmByDefault === true ||
         input.autopilotEnabled === true ||
@@ -3138,7 +3843,7 @@ export default async function plugin(room: RoomPluginApi) {
     },
     async deleteProjectReferenceImage({ id }) {
       const removed = db.deleteProjectReferenceImage(id);
-      if (removed) {
+      if (removed && removed.filePath) {
         try {
           const refsRoot = path.resolve(resolveReferencesRoot(db));
           const resolvedFile = path.resolve(removed.filePath);
@@ -3155,17 +3860,386 @@ export default async function plugin(room: RoomPluginApi) {
           projectId: removed.projectId,
           taskId: null,
           actorSeatId: null,
-          kind: "reference_image_deleted",
-          summary: `Removed design reference image: ${removed.label}`,
+          kind: "reference_deleted",
+          summary: `Removed project reference: ${removed.label}`,
         });
       }
       return { snapshot: publishSnapshot(room, db) };
+    },
+    async addProjectReferenceFile({ projectId, label, filename, mimeType, dataBase64, noteText }) {
+      const safeName = path.basename(filename.replaceAll("\\", "/")).trim();
+      const ext = path.extname(safeName).toLowerCase();
+      if (!safeName || BLOCKED_EXEC_REF_EXTS.has(ext) || isSensitiveLocalFile(safeName)) {
+        throw new Error(`Blocked or unsafe file type: ${safeName || filename}`);
+      }
+      const cleanedB64 = dataBase64.replace(/^data:[^;]+;base64,/i, "").trim();
+      const buf = Buffer.from(cleanedB64, "base64");
+      if (buf.length === 0 || buf.length > MAX_GENERIC_REF_BYTES) {
+        throw new Error("Reference file must be between 1 byte and 15 MiB.");
+      }
+      if (ext === ".svg" || mimeType === "image/svg+xml") {
+        const text = buf.toString("utf8");
+        if (/<script\b|<foreignObject\b|\bon[a-z]+\s*=|javascript:/i.test(text)) {
+          throw new Error("SVG contains disallowed active content.");
+        }
+      }
+      const safeExt = /^\.[a-z0-9]{1,12}$/i.test(ext) ? ext : ".bin";
+      const refsRoot = resolveReferencesRoot(db);
+      const projDir = path.join(refsRoot, safePathSlug(projectId));
+      fs.mkdirSync(projDir, { recursive: true });
+      const fileId = `ref_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const targetPath = path.join(projDir, `${fileId}${safeExt}`);
+      fs.writeFileSync(targetPath, buf);
+      const kind = inferReferenceKind(safeName, mimeType);
+      const resolvedLabel =
+        (label && label.trim()) || safeName.replace(/\.[^.]+$/, "").slice(0, 120) || "reference";
+      const reference = db.addProjectReferenceImage({
+        id: fileId,
+        projectId,
+        kind,
+        label: resolvedLabel,
+        filePath: targetPath,
+        mimeType: mimeType?.trim() || EXT_TO_MIME[ext] || "application/octet-stream",
+        noteText: noteText ?? "",
+        fileSize: buf.length,
+        originalFilename: safeName,
+      });
+      db.logActivity({
+        projectId,
+        taskId: null,
+        actorSeatId: null,
+        kind: "reference_added",
+        summary: `Added ${kind} reference: ${resolvedLabel}`,
+      });
+      const snapshot = publishSnapshot(room, db);
+      void notifyDynamicPlanSync(room, db, projectId, `Added ${kind} reference: ${resolvedLabel}`);
+      return { reference, snapshot };
+    },
+    async addProjectReferenceLink({ projectId, label, url, noteText }) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(url.trim());
+      } catch {
+        throw new Error("Please enter a valid http:// or https:// URL.");
+      }
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        throw new Error("Only http:// and https:// links are allowed.");
+      }
+      const resolvedLabel =
+        (label && label.trim()) ||
+        `${parsedUrl.hostname}${parsedUrl.pathname !== "/" ? parsedUrl.pathname : ""}`.slice(0, 120);
+      const reference = db.addProjectReferenceImage({
+        projectId,
+        kind: "link",
+        label: resolvedLabel,
+        filePath: "",
+        mimeType: "text/uri-list",
+        url: parsedUrl.toString(),
+        noteText: noteText ?? "",
+      });
+      db.logActivity({
+        projectId,
+        taskId: null,
+        actorSeatId: null,
+        kind: "reference_added",
+        summary: `Added link reference: ${resolvedLabel}`,
+      });
+      const snapshot = publishSnapshot(room, db);
+      void notifyDynamicPlanSync(room, db, projectId, `Added link reference: ${resolvedLabel}`);
+      return { reference, snapshot };
+    },
+    async addProjectReferenceNote({ projectId, label, noteText }) {
+      const reference = db.addProjectReferenceImage({
+        projectId,
+        kind: "note",
+        label: label.trim(),
+        filePath: "",
+        mimeType: "text/markdown",
+        noteText: noteText.trim(),
+      });
+      db.logActivity({
+        projectId,
+        taskId: null,
+        actorSeatId: null,
+        kind: "reference_added",
+        summary: `Added note reference: ${label.trim()}`,
+      });
+      const snapshot = publishSnapshot(room, db);
+      void notifyDynamicPlanSync(room, db, projectId, `Added note reference: ${label.trim()}`);
+      return { reference, snapshot };
+    },
+    async addProjectReferenceLocalPath({ projectId, label, filePath }) {
+      if (!isSafeAbsoluteLocalPath(filePath) || isSensitiveLocalFile(filePath)) {
+        throw new Error("Unsafe or sensitive local file path.");
+      }
+      if (!fs.existsSync(filePath)) {
+        throw new Error("File not found on disk.");
+      }
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) {
+        throw new Error("Reference path must point to a file.");
+      }
+      const base = path.basename(filePath);
+      const kind = inferReferenceKind(base);
+      const resolvedLabel = (label && label.trim()) || base.slice(0, 120);
+      const reference = db.addProjectReferenceImage({
+        projectId,
+        kind,
+        label: resolvedLabel,
+        filePath,
+        mimeType: EXT_TO_MIME[path.extname(base).toLowerCase()] || "application/octet-stream",
+        fileSize: stat.size,
+        originalFilename: base,
+      });
+      db.logActivity({
+        projectId,
+        taskId: null,
+        actorSeatId: null,
+        kind: "reference_added",
+        summary: `Linked local ${kind} reference: ${resolvedLabel}`,
+      });
+      const snapshot = publishSnapshot(room, db);
+      void notifyDynamicPlanSync(room, db, projectId, `Linked local ${kind} reference: ${resolvedLabel}`);
+      return { reference, snapshot };
+    },
+    async openProjectReference({ id }) {
+      const ref = db.getProjectReferenceImage(id);
+      if (!ref || !ref.filePath) {
+        return { ok: false, action: "reveal" as const, error: "Reference has no local file path." };
+      }
+      return openOrRevealLocalAsset(ref.filePath, false, process.platform, buildAllowedEvidencePolicy(db));
+    },
+    async listProjectHosts() {
+      const hosts = await room.sdk.hosts.list();
+      return {
+        hosts: hosts.map((h) => ({
+          id: h.id,
+          name: h.name,
+          status: h.status,
+          platform: h.platform ?? null,
+        })),
+      };
+    },
+    async pickProjectFolder(input) {
+      const hosts = await room.sdk.hosts.list();
+      const targetHostId =
+        input?.hostId?.trim() ||
+        hosts.find((h) => h.status === "connected")?.id ||
+        hosts[0]?.id;
+      if (!targetHostId) {
+        throw new Error("No connected Cloudroom host machine available.");
+      }
+      const picked = await room.sdk.hosts.pickFolder({
+        hostId: targetHostId,
+        clientHostId: targetHostId,
+      });
+      return { path: picked.path ?? null, hostId: targetHostId };
+    },
+    async createCloudroomProject(input) {
+      if (!isSafeAbsoluteLocalPath(input.path)) {
+        throw new Error("Please enter a valid absolute directory path.");
+      }
+      const hosts = await room.sdk.hosts.list();
+      const targetHostId =
+        input.hostId?.trim() ||
+        hosts.find((h) => h.status === "connected")?.id ||
+        hosts[0]?.id;
+      if (!targetHostId) {
+        throw new Error("No connected Cloudroom host machine available.");
+      }
+      if (input.createDirectoryIfMissing && !fs.existsSync(input.path)) {
+        fs.mkdirSync(input.path, { recursive: true });
+      }
+      const created = await room.sdk.projects.create({
+        name: input.name,
+        source: {
+          hostId: targetHostId,
+          path: input.path,
+          type: "local_path",
+        },
+      });
+      db.syncProjects([created]);
+      const enableAuto =
+        input.autonomyMode === "autopilot_gated" ||
+        input.autonomyMode === "full_autonomous";
+      if (input.ultimateGoal?.trim() || input.autonomyMode) {
+        db.updateProjectProfile({
+          projectId: created.id,
+          ...(input.ultimateGoal?.trim() ? { ultimateGoal: input.ultimateGoal.trim() } : {}),
+          ...(input.autonomyMode ? { autonomyMode: input.autonomyMode } : {}),
+          ...(enableAuto ? { autoAdvancePipeline: true, autopilotEnabled: true } : {}),
+        });
+      }
+      db.logActivity({
+        projectId: created.id,
+        taskId: null,
+        actorSeatId: null,
+        kind: "project_created",
+        summary: `Created project: ${created.name}`,
+      });
+      return { projectId: created.id, snapshot: publishSnapshot(room, db) };
+    },
+    async manageCloudroomProject(input) {
+      const { projectId, name, gitRemoteUrl, directoryPath, hostId, hidden } = input;
+      if (name !== undefined || gitRemoteUrl !== undefined || hidden !== undefined) {
+        await room.sdk.projects.update({
+          projectId,
+          ...(name !== undefined ? { name } : {}),
+          ...(typeof gitRemoteUrl === "string" && gitRemoteUrl.trim()
+            ? { gitRemoteUrl: gitRemoteUrl.trim() }
+            : {}),
+          ...(hidden !== undefined ? { hidden } : {}),
+        });
+      }
+      if (directoryPath !== undefined && directoryPath.trim()) {
+        if (!isSafeAbsoluteLocalPath(directoryPath)) {
+          throw new Error("Please enter a valid absolute directory path.");
+        }
+        const existing = await room.sdk.projects.get({ projectId });
+        const defaultSource =
+          existing.sources?.find((s) => s.isDefault) ?? existing.sources?.[0] ?? null;
+        if (defaultSource) {
+          await room.sdk.projects.sources.update({
+            projectId,
+            sourceId: defaultSource.id,
+            type: "local_path",
+            path: directoryPath.trim(),
+            isDefault: true,
+          });
+        } else {
+          const hosts = await room.sdk.hosts.list();
+          const targetHostId =
+            hostId?.trim() ||
+            hosts.find((h) => h.status === "connected")?.id ||
+            hosts[0]?.id;
+          if (!targetHostId) {
+            throw new Error("No connected Cloudroom host machine available.");
+          }
+          await room.sdk.projects.sources.add({
+            projectId,
+            hostId: targetHostId,
+            type: "local_path",
+            path: directoryPath.trim(),
+          });
+        }
+        iconCache.invalidate(projectId);
+      }
+      db.updateProjectProfile({
+        projectId,
+        ...(name !== undefined ? { name } : {}),
+        ...(gitRemoteUrl !== undefined ? { gitRemoteUrl: gitRemoteUrl ? gitRemoteUrl.trim() : null } : {}),
+        ...(directoryPath !== undefined && directoryPath.trim()
+          ? { sourcePath: directoryPath.trim() }
+          : {}),
+        ...(hidden !== undefined ? { hidden } : {}),
+      });
+      db.logActivity({
+        projectId,
+        taskId: null,
+        actorSeatId: null,
+        kind: hidden === true ? "project_hidden" : hidden === false ? "project_unhidden" : "project_updated",
+        summary:
+          hidden === true
+            ? "Hidden project from active list (threads preserved)."
+            : hidden === false
+              ? "Restored hidden project to active list."
+              : "Updated Cloudroom project settings.",
+      });
+      return { snapshot: publishSnapshot(room, db) };
+    },
+    async listHiddenCloudroomProjects() {
+      const hiddenList = await room.sdk.projects.list({ hidden: true });
+      return {
+        projects: hiddenList
+          .filter((p) => p.kind !== "personal")
+          .map((p) => ({
+            id: p.id,
+            name: p.name,
+            sourcePath: p.sources?.[0]?.path ?? null,
+          })),
+      };
+    },
+    async deleteCloudroomProject({ projectId, confirmName }) {
+      const proj = db.getProject(projectId);
+      if (!proj) throw new Error("Project not found.");
+      if (confirmName.trim() !== proj.name.trim()) {
+        throw new Error("CONFIRMATION_NAME_MISMATCH");
+      }
+      await room.sdk.projects.delete({ projectId });
+      const { deletedRefs } = db.deleteProjectCascade(projectId);
+      const refsRoot = path.resolve(resolveReferencesRoot(db));
+      for (const ref of deletedRefs) {
+        if (!ref.filePath) continue;
+        try {
+          const resolvedFile = path.resolve(ref.filePath);
+          if (
+            resolvedFile.startsWith(`${refsRoot}${path.sep}`) &&
+            fs.existsSync(resolvedFile)
+          ) {
+            fs.unlinkSync(resolvedFile);
+          }
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      iconCache.invalidate(projectId);
+      db.logActivity({
+        projectId: null,
+        taskId: null,
+        actorSeatId: null,
+        kind: "project_deleted",
+        summary: `Permanently deleted project: ${proj.name}`,
+      });
+      return { ok: true, snapshot: publishSnapshot(room, db) };
+    },
+    async openProjectDirectory({ projectId }) {
+      const proj = db.getProject(projectId);
+      if (!proj?.sourcePath || !isSafeAbsoluteLocalPath(proj.sourcePath)) {
+        return { ok: false, error: "Project has no local directory path." };
+      }
+      const res = await openOrRevealLocalAsset(proj.sourcePath, false, process.platform, {
+        allowedRoots: [proj.sourcePath],
+      });
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
+    },
+    async getGithubImportStatus() {
+      return getGithubImportStatus();
+    },
+    async scanGithubRepos() {
+      return scanGithubAccountRepos(db);
+    },
+    async importGithubProjects(input) {
+      const res = await importGithubRepos(room, db, input);
+      for (const item of res.results) {
+        if (item.projectId) iconCache.invalidate(item.projectId);
+      }
+      return { ...res, snapshot: publishSnapshot(room, db) };
+    },
+    async previewMergeProjects(input) {
+      const preview = await previewMergeProjects(room, db, input);
+      return { preview };
+    },
+    async mergeCloudroomProjects(input) {
+      const result = await executeMergeProjects(room, db, input);
+      iconCache.invalidate(input.targetProjectId);
+      for (const sid of input.sourceProjectIds) {
+        iconCache.invalidate(sid);
+      }
+      return { result, snapshot: db.getSnapshot() };
     },
     async getLiveDeskSnapshot({ projectId }) {
       return getLiveDeskSnapshot(room, db, projectId);
     },
     async setProjectAutonomy(input) {
-      db.updateProjectProfile(input);
+      const enableAuto =
+        input.autonomyMode === "autopilot_gated" ||
+        input.autonomyMode === "full_autonomous";
+      db.updateProjectProfile({
+        ...input,
+        ...(enableAuto
+          ? { autoAdvancePipeline: true, autopilotEnabled: true }
+          : {}),
+      });
       db.logActivity({
         projectId: input.projectId,
         taskId: null,
@@ -3271,6 +4345,13 @@ export default async function plugin(room: RoomPluginApi) {
       const notifiedProjects: string[] = [];
       for (const proj of targetProjects) {
         if (proj.pausedByOwner || proj.autonomyMode === "supervised") continue;
+        const dl = await breakAutonomousProjectDeadlock(room, db, proj.projectId, {
+          force: true,
+        });
+        if (dl.action !== "none") {
+          notifiedProjects.push(proj.projectId);
+          continue;
+        }
         const checked = await checkGmWaitingHoldsForProject(
           room,
           db,
@@ -3605,6 +4686,7 @@ export default async function plugin(room: RoomPluginApi) {
       { name: "audit-human", usage: "room-cli command-center audit-human [projectId]", summary: "Audit human-assigned tasks and subtasks." },
       { name: "defaults", usage: "room-cli command-center defaults", summary: "Print portable locale and global agent seat defaults as JSON." },
       { name: "apply-defaults", usage: "room-cli command-center apply-defaults --file <path>", summary: "Apply portable locale and global agent seat defaults from JSON." },
+      { name: "sweep", usage: "room-cli command-center sweep [--unblock <projectId>]", summary: "Run watchdog sweep and optionally force unblock check on a project." },
     ],
     async run(argv) {
       await ensureProjectsSynced();
@@ -3782,9 +4864,35 @@ export default async function plugin(room: RoomPluginApi) {
           };
         }
       }
+      if (sub === "sweep") {
+        const unblockIdx = argv.indexOf("--unblock");
+        const targetPid = unblockIdx >= 0 ? argv[unblockIdx + 1] ?? null : null;
+        const sweep = await runWatchdogSweep(room, db);
+        let unblock: Record<string, unknown> | null = null;
+        if (targetPid) {
+          const dl = await breakAutonomousProjectDeadlock(room, db, targetPid, {
+            force: true,
+          });
+          const check =
+            dl.action === "woke_executive_gm" || dl.action === "escalated_human_fallback"
+              ? null
+              : await checkGmWaitingHoldsForProject(
+                  room,
+                  db,
+                  targetPid,
+                  "Manual CLI unblock check",
+                  { force: true },
+                );
+          unblock = { projectId: targetPid, deadlock: dl, waitingCheck: check };
+        }
+        return {
+          exitCode: 0,
+          stdout: boundOutput({ ok: true, sweep, unblock }, 16000),
+        };
+      }
       return {
         exitCode: 1,
-        stderr: `Unknown subcommand: ${sub}. Expected status, portfolio, tasks, agents, decisions, gm, audit-human, defaults, or apply-defaults.`,
+        stderr: `Unknown subcommand: ${sub}. Expected status, portfolio, tasks, agents, decisions, gm, audit-human, defaults, apply-defaults, or sweep.`,
       };
     },
   });

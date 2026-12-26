@@ -434,6 +434,11 @@ export class ProjectIconCache<Value> {
     return load;
   }
 
+  invalidate(projectId: string): void {
+    this.#entries.delete(projectId);
+    this.#inFlight.delete(projectId);
+  }
+
   clear(): void {
     this.#entries.clear();
   }

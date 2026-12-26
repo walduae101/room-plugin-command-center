@@ -8,16 +8,22 @@ import {
   classifyBlockedTaskHandling,
   classifyExecutiveReviewResolution,
   classifyOwnerBusinessGate,
+  detectAutonomousProjectDeadlock,
   detectHoldOrIncompleteEvidence,
   humanizeTechnicalText,
 } from "../src/shared/governance-policy";
 import { CommandCenterDb } from "../src/server/db";
 import { evaluateTaskWithCritic } from "../src/server/critic";
 import {
+  DEADLOCK_BREAK_COOLDOWN_MS,
+  DEADLOCK_INITIAL_GRACE_MS,
+  breakAutonomousProjectDeadlock,
   checkGmWaitingHoldsForProject,
   evaluateAndRouteReviewTask,
   kickAutoSwarmQueue,
+  kickProjectQueueExplicit,
   resetBlockedHoldCooldownForTest,
+  resetDeadlockBreakCooldownForTest,
   resetExecutiveReviewCooldownForTest,
   resolveStaleExecutiveReviews,
   retriageFullAutonomousReviews,
@@ -652,6 +658,285 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     const second = await resolveStaleExecutiveReviews(room, db, "proj_p", { now: now + 60_000 });
     expect(second.nudgedIds).toEqual([]);
     expect(second.autoRevisedIds).toEqual([]);
+    sqlite.close();
+  });
+
+  it("detects autonomous project deadlocks accurately across all 4 states and exclusions", () => {
+    const baseProject = {
+      projectId: "proj_p",
+      status: "active",
+      autonomyMode: "full_autonomous",
+      autoAdvancePipeline: true,
+      pausedByOwner: false,
+    };
+
+    // Supervised / paused projects are never reported deadlocked
+    expect(
+      detectAutonomousProjectDeadlock({
+        project: { ...baseProject, autonomyMode: "supervised" },
+        tasks: [{ id: "t1", projectId: "proj_p", stage: "backlog", ownerKind: "agent", lastError: null }],
+        escalations: [],
+        decisions: [],
+        subtasks: [],
+      }).kind,
+    ).toBe("none");
+    expect(
+      detectAutonomousProjectDeadlock({
+        project: { ...baseProject, pausedByOwner: true },
+        tasks: [{ id: "t1", projectId: "proj_p", stage: "backlog", ownerKind: "agent", lastError: null }],
+        escalations: [],
+        decisions: [],
+        subtasks: [],
+      }).kind,
+    ).toBe("none");
+
+    // auto_advance_disabled
+    expect(
+      detectAutonomousProjectDeadlock({
+        project: { ...baseProject, autoAdvancePipeline: false },
+        tasks: [{ id: "t1", projectId: "proj_p", stage: "backlog", ownerKind: "agent", lastError: null }],
+        escalations: [],
+        decisions: [],
+        subtasks: [],
+      }),
+    ).toMatchObject({ deadlocked: true, kind: "auto_advance_disabled", backlogAgentIds: ["t1"] });
+
+    // backlog_stalled
+    expect(
+      detectAutonomousProjectDeadlock({
+        project: baseProject,
+        tasks: [{ id: "t1", projectId: "proj_p", stage: "backlog", ownerKind: "agent", lastError: null }],
+        escalations: [],
+        decisions: [],
+        subtasks: [],
+      }),
+    ).toMatchObject({ deadlocked: true, kind: "backlog_stalled", backlogAgentIds: ["t1"] });
+
+    // dependency_deadlock
+    expect(
+      detectAutonomousProjectDeadlock({
+        project: baseProject,
+        tasks: [
+          {
+            id: "t1",
+            projectId: "proj_p",
+            stage: "blocked",
+            ownerKind: "agent",
+            lastError: null,
+            blockedKind: "gm_dependency_hold",
+          },
+        ],
+        escalations: [],
+        decisions: [],
+        subtasks: [],
+      }),
+    ).toMatchObject({ deadlocked: true, kind: "dependency_deadlock", dependencyHoldIds: ["t1"] });
+
+    // Exclusions: active doing, review, open escalation, blocking requirements decision, or human task/subtask
+    expect(
+      detectAutonomousProjectDeadlock({
+        project: baseProject,
+        tasks: [
+          { id: "t1", projectId: "proj_p", stage: "blocked", ownerKind: "agent", lastError: null, blockedKind: "gm_dependency_hold" },
+          { id: "t2", projectId: "proj_p", stage: "doing", ownerKind: "agent", lastError: null },
+        ],
+        escalations: [],
+        decisions: [],
+        subtasks: [],
+      }).deadlocked,
+    ).toBe(false);
+    expect(
+      detectAutonomousProjectDeadlock({
+        project: baseProject,
+        tasks: [{ id: "t1", projectId: "proj_p", stage: "blocked", ownerKind: "agent", lastError: null, blockedKind: "gm_dependency_hold" }],
+        escalations: [{ projectId: "proj_p", level: "human" }],
+        decisions: [],
+        subtasks: [],
+      }).deadlocked,
+    ).toBe(false);
+    expect(
+      detectAutonomousProjectDeadlock({
+        project: baseProject,
+        tasks: [{ id: "t1", projectId: "proj_p", stage: "blocked", ownerKind: "agent", lastError: null, blockedKind: "gm_dependency_hold" }],
+        escalations: [],
+        decisions: [{ projectId: "proj_p", status: "open", blocking: true, category: "requirements" }],
+        subtasks: [],
+      }).deadlocked,
+    ).toBe(false);
+    expect(
+      detectAutonomousProjectDeadlock({
+        project: baseProject,
+        tasks: [{ id: "t1", projectId: "proj_p", stage: "blocked", ownerKind: "agent", lastError: null, blockedKind: "gm_dependency_hold" }],
+        escalations: [],
+        decisions: [],
+        subtasks: [{ taskId: "t1", ownerKind: "human", status: "todo" }],
+      }).deadlocked,
+    ).toBe(false);
+  });
+
+  it("clears stale activeThreadId on backlog transition and during DB startup cleanup", () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    const task = db.createTask({ projectId: "proj_p", title: "Atlas worker task" });
+
+    db.updateTask(task.id, { stage: "doing", activeThreadId: "thr_old" }, "owner");
+    expect(db.getTask(task.id)?.activeThreadId).toBe("thr_old");
+
+    // Moving back to backlog clears activeThreadId automatically
+    db.updateTask(task.id, { stage: "backlog" }, "owner");
+    expect(db.getTask(task.id)?.activeThreadId).toBeNull();
+
+    // Simulate legacy DB row with stale active_thread_id in backlog
+    sqlite.prepare("UPDATE tasks SET stage = 'backlog', active_thread_id = 'thr_legacy' WHERE id = ?").run(task.id);
+    const dbReopened = new CommandCenterDb(sqlite);
+    expect(dbReopened.getTask(task.id)?.activeThreadId).toBeNull();
+    sqlite.close();
+  });
+
+  it("prevents GM from disabling autoAdvancePipeline on autonomous projects via hq_set_project_goal", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "command-center",
+    });
+    await plugin(bb);
+    await harness.behavior.callRpc("syncCloudroomProjects", null);
+    await harness.behavior.callRpc("setProjectAutonomy", {
+      projectId: "proj_alpha",
+      autonomyMode: "full_autonomous",
+    });
+
+    const gmCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({ pluginMetadata: { boardRole: "gm" } }),
+    );
+    const setGoalTool = gmCfg.tools.find((t) => t.name === "hq_set_project_goal")!;
+    const res = await setGoalTool.execute(
+      { projectId: "proj_alpha", autoAdvancePipeline: false },
+      { threadId: "thr_gm", projectId: "proj_alpha", signal: new AbortController().signal },
+    );
+    const parsed = JSON.parse(String((res as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? res));
+    expect(parsed.ok).toBe(true);
+    expect(parsed.project.autoAdvancePipeline).toBe(true);
+    expect(String(parsed.warning)).toContain("autoAdvancePipeline cannot be disabled");
+    await harness.lifecycle.dispose();
+  });
+
+  it("clears stale activeThreadId and dispatches backlog tasks in kickAutoSwarmQueue and kickProjectQueueExplicit", async () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({
+      projectId: "proj_p",
+      autonomyMode: "full_autonomous",
+      autoAdvancePipeline: true,
+      autopilotEnabled: true,
+    });
+    const t1 = db.createTask({ projectId: "proj_p", title: "Atlas task 1", useSwarm: false });
+    const t2 = db.createTask({ projectId: "proj_p", title: "Atlas task 2", useSwarm: true });
+    sqlite.prepare("UPDATE tasks SET stage = 'backlog', active_thread_id = 'thr_dead_1' WHERE id = ?").run(t1.id);
+    sqlite.prepare("UPDATE tasks SET stage = 'backlog', active_thread_id = 'thr_dead_2' WHERE id = ?").run(t2.id);
+
+    const { room } = createTestRoom();
+    let spawnSeq = 0;
+    (room as unknown as { sdk: { threads: { spawn: ReturnType<typeof vi.fn>; get: ReturnType<typeof vi.fn> } } }).sdk.threads.spawn =
+      vi.fn(async () => ({ id: `thr_spawn_${++spawnSeq}`, environmentId: "env_1" }));
+    (room as unknown as { sdk: { threads: { spawn: ReturnType<typeof vi.fn>; get: ReturnType<typeof vi.fn> } } }).sdk.threads.get =
+      vi.fn(async () => ({ id: "thr_dead", status: "idle" }));
+
+    const kickedAuto = await kickAutoSwarmQueue(room, db, "proj_p");
+    expect(kickedAuto).toEqual([t1.id, t2.id]);
+    expect(db.getTask(t1.id)?.stage).toBe("doing");
+    expect(db.getTask(t1.id)?.activeThreadId).toBe("thr_spawn_1");
+
+    // Verify kickProjectQueueExplicit also restores autoAdvancePipeline and clears stale thread
+    const t3 = db.createTask({ projectId: "proj_p", title: "Atlas task 3", useSwarm: false });
+    sqlite.prepare("UPDATE tasks SET stage = 'backlog', active_thread_id = 'thr_dead_3' WHERE id = ?").run(t3.id);
+    db.updateProjectProfile({ projectId: "proj_p", autoAdvancePipeline: false });
+
+    const kickedExplicit = await kickProjectQueueExplicit(room, db, "proj_p");
+    expect(kickedExplicit).toEqual([t3.id]);
+    expect(db.getProject("proj_p")?.autoAdvancePipeline).toBe(true);
+    expect(db.getTask(t3.id)?.stage).toBe("doing");
+    sqlite.close();
+  });
+
+  it("self-heals autoAdvancePipeline, wakes Executive GM with cooldown, and escalates to human after 2 unaddressed wakes", async () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    resetDeadlockBreakCooldownForTest(db);
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({
+      projectId: "proj_p",
+      autonomyMode: "full_autonomous",
+      autoAdvancePipeline: false,
+      autopilotEnabled: true,
+      ultimateGoal: "Ship Atlas cleanly",
+    });
+
+    const tBacklog = db.createTask({ projectId: "proj_p", title: "Atlas stalled backlog" });
+    sqlite.prepare("UPDATE tasks SET stage = 'backlog', active_thread_id = 'thr_stale_backlog' WHERE id = ?").run(tBacklog.id);
+
+    const { room, sent } = createTestRoom();
+    (room as unknown as { sdk: { threads: { spawn: ReturnType<typeof vi.fn>; get: ReturnType<typeof vi.fn> } } }).sdk.threads.spawn =
+      vi.fn(async () => ({ id: "thr_gm_or_worker", environmentId: "env_1" }));
+    (room as unknown as { sdk: { threads: { spawn: ReturnType<typeof vi.fn>; get: ReturnType<typeof vi.fn> } } }).sdk.threads.get =
+      vi.fn(async () => ({ id: "thr_stale_backlog", status: "idle" }));
+
+    // 1. Watchdog restores autoAdvancePipeline and kicks stalled backlog task immediately
+    const now0 = Date.now();
+    const dl1 = await breakAutonomousProjectDeadlock(room, db, "proj_p", { now: now0 });
+    expect(dl1).toMatchObject({ deadlocked: true, action: "restored_and_kicked", startedIds: [tBacklog.id] });
+    expect(db.getProject("proj_p")?.autoAdvancePipeline).toBe(true);
+    expect(db.getTask(tBacklog.id)?.stage).toBe("doing");
+
+    // 2. Move task to pure gm_dependency_hold deadlock (0 doing, 0 review, 0 escalations)
+    db.updateTask(
+      tBacklog.id,
+      {
+        stage: "blocked",
+        blockedKind: "gm_dependency_hold",
+        blockedReason: "Waiting on missing release receipt",
+        lastError: null,
+      },
+      "owner",
+    );
+    sent.length = 0;
+
+    // Immediately after parking -> respects 10m initial grace period
+    const grace = await breakAutonomousProjectDeadlock(room, db, "proj_p", { now: now0 });
+    expect(grace).toMatchObject({ deadlocked: true, action: "cooldown_or_busy" });
+
+    // Wake 1 after grace period -> Executive GM receives [AUTONOMOUS DEADLOCK BREAKER]
+    const wake1Time = now0 + DEADLOCK_INITIAL_GRACE_MS + 1000;
+    const wake1 = await breakAutonomousProjectDeadlock(room, db, "proj_p", { now: wake1Time });
+    expect(wake1.action).toBe("woke_executive_gm");
+    expect(sent.some((m) => JSON.stringify(m).includes("[AUTONOMOUS DEADLOCK BREAKER]"))).toBe(true);
+
+    // Within 15m cooldown -> skipped
+    const cooled = await breakAutonomousProjectDeadlock(room, db, "proj_p", {
+      now: wake1Time + DEADLOCK_BREAK_COOLDOWN_MS - 1000,
+    });
+    expect(cooled.action).toBe("cooldown_or_busy");
+
+    // Wake 2 after cooldown -> Executive GM woken again
+    sent.length = 0;
+    const wake2 = await breakAutonomousProjectDeadlock(room, db, "proj_p", {
+      now: wake1Time + DEADLOCK_BREAK_COOLDOWN_MS + 1000,
+    });
+    expect(wake2.action).toBe("woke_executive_gm");
+
+    // Attempt 3 after cooldown -> fallback escalates to human!
+    const wake3 = await breakAutonomousProjectDeadlock(room, db, "proj_p", {
+      now: wake1Time + 2 * DEADLOCK_BREAK_COOLDOWN_MS + 2000,
+    });
+    expect(wake3.action).toBe("escalated_human_fallback");
+    expect(wake3.escalatedTaskId).toBe(tBacklog.id);
+    expect(db.findOpenEscalationByTask(tBacklog.id)?.level).toBe("human");
+
+    // Once an open escalation exists, project is no longer deadlocked and counter resets
+    const cleared = await breakAutonomousProjectDeadlock(room, db, "proj_p", {
+      now: wake1Time + 3 * DEADLOCK_BREAK_COOLDOWN_MS,
+    });
+    expect(cleared).toMatchObject({ deadlocked: false, action: "none" });
     sqlite.close();
   });
 });

@@ -109,6 +109,7 @@ export type CloudroomProjectRow = {
 
 export class CommandCenterDb {
   private readonly db: Database.Database;
+  private expectedGmToolsFingerprint: string | null = null;
 
   constructor(database: Database.Database) {
     this.db = database;
@@ -273,6 +274,9 @@ export class CommandCenterDb {
     this.ensureColumn("project_profiles", "project_gm_ops_thread_id", "TEXT");
     this.ensureColumn("project_profiles", "auto_research_before_human", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("project_profiles", "source_path", "TEXT");
+    this.ensureColumn("project_profiles", "hidden", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("project_profiles", "gm_thread_tools_fingerprint", "TEXT");
+    this.ensureColumn("project_profiles", "project_gm_ops_tools_fingerprint", "TEXT");
 
     this.ensureColumn("evidence_items", "attachments_json", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("evidence_items", "highlights_json", "TEXT NOT NULL DEFAULT '[]'");
@@ -399,10 +403,21 @@ export class CommandCenterDb {
         label TEXT NOT NULL,
         file_path TEXT NOT NULL,
         mime_type TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'image',
+        url TEXT,
+        note_text TEXT NOT NULL DEFAULT '',
+        file_size INTEGER NOT NULL DEFAULT 0,
+        original_filename TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_proj_ref_img_project ON project_reference_images(project_id, created_at DESC);
     `);
+
+    this.ensureColumn("project_reference_images", "kind", "TEXT NOT NULL DEFAULT 'image'");
+    this.ensureColumn("project_reference_images", "url", "TEXT");
+    this.ensureColumn("project_reference_images", "note_text", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("project_reference_images", "file_size", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("project_reference_images", "original_filename", "TEXT NOT NULL DEFAULT ''");
 
     // Idempotent cleanup: ensure already-done tasks never keep stale unfinished subtasks.
     this.db.exec(`
@@ -410,6 +425,13 @@ export class CommandCenterDb {
       SET status = 'done', progress_pct = 100
       WHERE status != 'done'
         AND task_id IN (SELECT id FROM tasks WHERE stage = 'done');
+    `);
+
+    // Idempotent cleanup: queued backlog tasks must never keep stale active_thread_id references.
+    this.db.exec(`
+      UPDATE tasks
+      SET active_thread_id = NULL
+      WHERE stage = 'backlog' AND active_thread_id IS NOT NULL;
     `);
 
     const now = Date.now();
@@ -515,6 +537,46 @@ export class CommandCenterDb {
 
   setGmThreadId(threadId: string | null): void {
     this.setMeta("gm_thread_id", threadId);
+  }
+
+  setExpectedGmToolsFingerprint(fp: string | null): void {
+    this.expectedGmToolsFingerprint = fp;
+  }
+
+  getGmThreadToolsFingerprint(): string | null {
+    return this.getMeta("gm_thread_tools_fingerprint");
+  }
+
+  setGmThreadToolsFingerprint(fp: string | null): void {
+    this.setMeta("gm_thread_tools_fingerprint", fp);
+  }
+
+  getProjectGmToolsFingerprint(
+    projectId: string,
+    kind: "custom" | "ops",
+  ): string | null {
+    const col =
+      kind === "custom"
+        ? "gm_thread_tools_fingerprint"
+        : "project_gm_ops_tools_fingerprint";
+    const row = this.db
+      .prepare(`SELECT ${col} as fp FROM project_profiles WHERE project_id = ?`)
+      .get(projectId) as { fp?: string | null } | undefined;
+    return row?.fp ? String(row.fp) : null;
+  }
+
+  setProjectGmToolsFingerprint(
+    projectId: string,
+    kind: "custom" | "ops",
+    fp: string | null,
+  ): void {
+    const col =
+      kind === "custom"
+        ? "gm_thread_tools_fingerprint"
+        : "project_gm_ops_tools_fingerprint";
+    this.db
+      .prepare(`UPDATE project_profiles SET ${col} = ? WHERE project_id = ?`)
+      .run(fp, projectId);
   }
 
   getFocusedProjectId(): string | null {
@@ -664,22 +726,28 @@ export class CommandCenterDb {
       .run(projectId, name.slice(0, 160), now);
   }
 
-  syncProjects(rows: readonly CloudroomProjectRow[]): number {
+  syncProjects(
+    rows: readonly CloudroomProjectRow[],
+    opts?: { pruneMissing?: boolean },
+  ): number {
     const now = Date.now();
     const stmt = this.db.prepare(`
       INSERT INTO project_profiles
-        (project_id, name, kind, git_remote_url, source_path, ultimate_goal, status, default_pipeline_template_id, auto_advance_pipeline, updated_at)
-      VALUES (?, ?, ?, ?, ?, '', 'active', 'pipe_standard', 1, ?)
+        (project_id, name, kind, git_remote_url, source_path, ultimate_goal, status, default_pipeline_template_id, auto_advance_pipeline, hidden, updated_at)
+      VALUES (?, ?, ?, ?, ?, '', 'active', 'pipe_standard', 1, 0, ?)
       ON CONFLICT(project_id) DO UPDATE SET
         name = excluded.name,
         kind = excluded.kind,
         git_remote_url = excluded.git_remote_url,
-        source_path = COALESCE(excluded.source_path, project_profiles.source_path)
+        source_path = COALESCE(excluded.source_path, project_profiles.source_path),
+        hidden = 0
     `);
     let synced = 0;
+    const seenIds = new Set<string>();
     const tx = this.db.transaction(() => {
       for (const row of rows) {
         if (!row.id || row.kind === "personal") continue;
+        seenIds.add(row.id);
         const defaultSource =
           row.sources?.find((s) => s.isDefault && typeof s.path === "string" && s.path.trim()) ??
           row.sources?.find((s) => typeof s.path === "string" && s.path.trim()) ??
@@ -694,6 +762,18 @@ export class CommandCenterDb {
         );
         synced += 1;
       }
+      if (opts?.pruneMissing && seenIds.size > 0) {
+        const existing = this.db
+          .prepare("SELECT project_id FROM project_profiles WHERE kind != 'personal' AND hidden = 0")
+          .all() as Array<{ project_id: string }>;
+        for (const r of existing) {
+          if (!seenIds.has(r.project_id)) {
+            this.db
+              .prepare("DELETE FROM project_profiles WHERE project_id = ?")
+              .run(r.project_id);
+          }
+        }
+      }
     });
     tx();
     return synced;
@@ -701,6 +781,9 @@ export class CommandCenterDb {
 
   updateProjectProfile(input: {
     projectId: string;
+    name?: string;
+    gitRemoteUrl?: string | null;
+    sourcePath?: string | null;
     ultimateGoal?: string;
     status?: ProjectStatus;
     defaultPipelineTemplateId?: string;
@@ -724,26 +807,35 @@ export class CommandCenterDb {
     autoPublishSiteOnMilestone?: boolean;
     projectGmOpsThreadId?: string | null;
     autoResearchBeforeHuman?: boolean;
+    hidden?: boolean;
   }): ProjectProfile {
-    this.ensureProjectPlaceholder(input.projectId, input.projectId);
+    this.ensureProjectPlaceholder(input.projectId, input.name ?? input.projectId);
     const existing = this.getProject(input.projectId)!;
     const now = Date.now();
     this.db
       .prepare(
         `UPDATE project_profiles
-         SET ultimate_goal = ?, status = ?, default_pipeline_template_id = ?, auto_advance_pipeline = ?,
+         SET name = ?, git_remote_url = ?, source_path = ?,
+             ultimate_goal = ?, status = ?, default_pipeline_template_id = ?, auto_advance_pipeline = ?,
              gm_mode = ?, gm_provider_id = ?, gm_model = ?, gm_reasoning_level = ?, gm_permission_mode = ?,
              gm_thread_id = ?, autopilot_enabled = ?, use_swarm_by_default = ?, design_autopilot = ?,
              has_design_reference = ?, intake_status = ?,
              autonomy_mode = ?, auto_approve_max_risk = ?, max_concurrent_swarms = ?,
              max_auto_revisions = ?, paused_by_owner = ?, auto_publish_site_on_milestone = ?,
-             project_gm_ops_thread_id = ?, auto_research_before_human = ?,
+             project_gm_ops_thread_id = ?, auto_research_before_human = ?, hidden = ?,
              updated_at = ?
          WHERE project_id = ?`,
       )
       .run(
+        input.name !== undefined ? input.name.trim().slice(0, 160) || existing.name : existing.name,
+        input.gitRemoteUrl !== undefined
+          ? input.gitRemoteUrl ? input.gitRemoteUrl.trim().slice(0, 500) : null
+          : existing.gitRemoteUrl,
+        input.sourcePath !== undefined
+          ? input.sourcePath ? input.sourcePath.trim().slice(0, 600) : null
+          : existing.sourcePath,
         input.ultimateGoal !== undefined
-          ? input.ultimateGoal.slice(0, 1000)
+          ? input.ultimateGoal.slice(0, 8000)
           : existing.ultimateGoal,
         input.status ?? existing.status,
         input.defaultPipelineTemplateId ?? existing.defaultPipelineTemplateId,
@@ -769,10 +861,208 @@ export class CommandCenterDb {
           ? input.projectGmOpsThreadId
           : existing.projectGmOpsThreadId,
         (input.autoResearchBeforeHuman ?? existing.autoResearchBeforeHuman) ? 1 : 0,
+        (input.hidden ?? existing.hidden ?? false) ? 1 : 0,
         now,
         input.projectId,
       );
     return this.getProject(input.projectId)!;
+  }
+
+  deleteProjectCascade(projectId: string): { deletedRefs: ProjectReferenceImage[] } {
+    const deletedRefs = this.listProjectReferenceImages(projectId);
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare("DELETE FROM subtasks WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)")
+        .run(projectId);
+      this.db
+        .prepare("DELETE FROM evidence_items WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)")
+        .run(projectId);
+      this.db.prepare("DELETE FROM tasks WHERE project_id = ?").run(projectId);
+      this.db.prepare("DELETE FROM milestones WHERE project_id = ?").run(projectId);
+      this.db.prepare("DELETE FROM decisions WHERE project_id = ?").run(projectId);
+      this.db.prepare("DELETE FROM escalations WHERE project_id = ?").run(projectId);
+      this.db.prepare("DELETE FROM project_reference_images WHERE project_id = ?").run(projectId);
+      this.db.prepare("DELETE FROM project_seat_overrides WHERE project_id = ?").run(projectId);
+      this.db.prepare("DELETE FROM executive_briefs WHERE project_id = ?").run(projectId);
+      this.db.prepare("DELETE FROM activity_log WHERE project_id = ?").run(projectId);
+      this.db.prepare("DELETE FROM taste_preferences WHERE project_id = ?").run(projectId);
+      this.db
+        .prepare("DELETE FROM agent_seats WHERE scope = 'project' AND project_id = ?")
+        .run(projectId);
+      this.db.prepare("DELETE FROM project_profiles WHERE project_id = ?").run(projectId);
+    });
+    tx();
+    if (this.getFocusedProjectId() === projectId) {
+      this.setFocusedProjectId(null);
+    }
+    return { deletedRefs };
+  }
+
+  mergeProjects(input: {
+    sourceProjectIds: string[];
+    targetProjectId: string;
+    mergeGoals: boolean;
+    hideSources: boolean;
+  }): {
+    movedMilestones: number;
+    movedTasks: number;
+    movedDecisions: number;
+    movedEscalations: number;
+    movedReferences: number;
+    movedSeats: number;
+    mergedOverrides: number;
+  } {
+    const target = this.getProject(input.targetProjectId);
+    if (!target) {
+      throw new Error(`Target project not found: ${input.targetProjectId}`);
+    }
+    const sources = [...new Set(input.sourceProjectIds)].filter(
+      (id) => id && id !== input.targetProjectId,
+    );
+    if (sources.length === 0) {
+      throw new Error("At least one distinct source project is required.");
+    }
+
+    let movedMilestones = 0;
+    let movedTasks = 0;
+    let movedDecisions = 0;
+    let movedEscalations = 0;
+    let movedReferences = 0;
+    let movedSeats = 0;
+    let mergedOverrides = 0;
+    const mergedGoalParts: string[] = [];
+    if (target.ultimateGoal.trim()) {
+      mergedGoalParts.push(target.ultimateGoal.trim());
+    }
+    let targetHasImageRef = this.listProjectReferenceImages(input.targetProjectId).some(
+      (r) => (r.kind ?? "image") === "image",
+    );
+
+    const tx = this.db.transaction(() => {
+      const now = Date.now();
+      for (const sourceId of sources) {
+        const src = this.getProject(sourceId);
+        if (!src) continue;
+
+        movedMilestones += this.db
+          .prepare("UPDATE milestones SET project_id = ? WHERE project_id = ?")
+          .run(input.targetProjectId, sourceId).changes;
+        movedTasks += this.db
+          .prepare("UPDATE tasks SET project_id = ? WHERE project_id = ?")
+          .run(input.targetProjectId, sourceId).changes;
+        movedDecisions += this.db
+          .prepare("UPDATE decisions SET project_id = ? WHERE project_id = ?")
+          .run(input.targetProjectId, sourceId).changes;
+        movedEscalations += this.db
+          .prepare("UPDATE escalations SET project_id = ? WHERE project_id = ?")
+          .run(input.targetProjectId, sourceId).changes;
+        this.db
+          .prepare("UPDATE activity_log SET project_id = ? WHERE project_id = ?")
+          .run(input.targetProjectId, sourceId);
+        this.db
+          .prepare("UPDATE taste_preferences SET project_id = ? WHERE project_id = ?")
+          .run(input.targetProjectId, sourceId);
+        this.db
+          .prepare("UPDATE executive_briefs SET project_id = ? WHERE project_id = ?")
+          .run(input.targetProjectId, sourceId);
+
+        const srcRefs = this.listProjectReferenceImages(sourceId);
+        if (srcRefs.some((r) => (r.kind ?? "image") === "image")) {
+          targetHasImageRef = true;
+        }
+        movedReferences += this.db
+          .prepare("UPDATE project_reference_images SET project_id = ? WHERE project_id = ?")
+          .run(input.targetProjectId, sourceId).changes;
+
+        movedSeats += this.db
+          .prepare("UPDATE agent_seats SET project_id = ? WHERE scope = 'project' AND project_id = ?")
+          .run(input.targetProjectId, sourceId).changes;
+
+        const srcOverrides = this.db
+          .prepare("SELECT * FROM project_seat_overrides WHERE project_id = ?")
+          .all(sourceId) as Record<string, unknown>[];
+        for (const ov of srcOverrides) {
+          const ins = this.db
+            .prepare(
+              `INSERT OR IGNORE INTO project_seat_overrides
+               (project_id, seat_id, model_mode, model_pool_json, pool_strategy, permission_mode, pool_cursor, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              input.targetProjectId,
+              String(ov.seat_id),
+              String(ov.model_mode),
+              String(ov.model_pool_json),
+              String(ov.pool_strategy),
+              ov.permission_mode ?? null,
+              Number(ov.pool_cursor ?? 0),
+              now,
+            );
+          mergedOverrides += ins.changes;
+        }
+        this.db
+          .prepare("DELETE FROM project_seat_overrides WHERE project_id = ?")
+          .run(sourceId);
+
+        if (input.mergeGoals && src.ultimateGoal.trim()) {
+          mergedGoalParts.push(`[${src.name}]\n${src.ultimateGoal.trim()}`);
+        }
+
+        if (input.hideSources) {
+          this.db
+            .prepare(
+              "UPDATE project_profiles SET hidden = 1, paused_by_owner = 1, updated_at = ? WHERE project_id = ?",
+            )
+            .run(now, sourceId);
+        }
+      }
+
+      if (input.mergeGoals && mergedGoalParts.length > 0) {
+        const combinedGoal = mergedGoalParts.join("\n\n").slice(0, 8000);
+        this.db
+          .prepare("UPDATE project_profiles SET ultimate_goal = ?, updated_at = ? WHERE project_id = ?")
+          .run(combinedGoal, now, input.targetProjectId);
+      }
+
+      if (targetHasImageRef) {
+        this.db
+          .prepare("UPDATE project_profiles SET has_design_reference = 1, updated_at = ? WHERE project_id = ?")
+          .run(now, input.targetProjectId);
+      }
+
+      const sourceNames = sources
+        .map((id) => this.getProject(id)?.name ?? id)
+        .join(", ");
+      this.db
+        .prepare(
+          "INSERT INTO activity_log (id, project_id, task_id, actor_seat_id, kind, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          makeId("act"),
+          input.targetProjectId,
+          null,
+          "seat_gm",
+          "projects_merged",
+          `Merged project(s) [${sourceNames}] into ${target.name} (${movedTasks} tasks, ${movedMilestones} milestones, ${movedReferences} references).`,
+          now,
+        );
+    });
+    tx();
+
+    const focused = this.getFocusedProjectId();
+    if (focused && sources.includes(focused)) {
+      this.setFocusedProjectId(input.targetProjectId);
+    }
+
+    return {
+      movedMilestones,
+      movedTasks,
+      movedDecisions,
+      movedEscalations,
+      movedReferences,
+      movedSeats,
+      mergedOverrides,
+    };
   }
 
   getProject(projectId: string): ProjectProfile | null {
@@ -1699,6 +1989,12 @@ export class CommandCenterDb {
           : current.progressPct;
 
     const nextStage = patch.stage ?? current.stage;
+    const nextActiveThreadId =
+      patch.activeThreadId !== undefined
+        ? patch.activeThreadId
+        : nextStage === "backlog"
+          ? null
+          : current.activeThreadId;
     const nextBlockedKind: BlockedKind =
       nextStage !== "blocked"
         ? "none"
@@ -1754,9 +2050,7 @@ export class CommandCenterDb {
         nextProgress,
         patch.pipelineTemplateId ?? current.pipelineTemplateId,
         patch.currentStepIndex ?? current.currentStepIndex,
-        patch.activeThreadId !== undefined
-          ? patch.activeThreadId
-          : current.activeThreadId,
+        nextActiveThreadId,
         patch.environmentId !== undefined
           ? patch.environmentId
           : current.environmentId,
@@ -2687,31 +2981,45 @@ export class CommandCenterDb {
   addProjectReferenceImage(input: {
     id?: string;
     projectId: string;
+    kind?: "image" | "document" | "file" | "link" | "note";
     label: string;
-    filePath: string;
-    mimeType: string;
+    filePath?: string;
+    mimeType?: string;
+    url?: string | null;
+    noteText?: string;
+    fileSize?: number;
+    originalFilename?: string;
     createdAt?: number;
   }): ProjectReferenceImage {
     this.ensureProjectPlaceholder(input.projectId, input.projectId);
-    const id = input.id ?? makeId("refimg");
+    const id = input.id ?? makeId("ref");
+    const kind = input.kind ?? "image";
     const createdAt = input.createdAt ?? Date.now();
     this.db
       .prepare(
-        `INSERT INTO project_reference_images (id, project_id, label, file_path, mime_type, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO project_reference_images
+          (id, project_id, kind, label, file_path, mime_type, url, note_text, file_size, original_filename, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.projectId,
+        kind,
         input.label.slice(0, 160),
-        input.filePath.slice(0, 600),
-        input.mimeType.slice(0, 80),
+        (input.filePath ?? "").slice(0, 600),
+        (input.mimeType ?? "application/octet-stream").slice(0, 120),
+        input.url ? input.url.slice(0, 2048) : null,
+        (input.noteText ?? "").slice(0, 8000),
+        Math.max(0, Math.round(input.fileSize ?? 0)),
+        (input.originalFilename ?? "").slice(0, 260),
         createdAt,
       );
-    this.updateProjectProfile({
-      projectId: input.projectId,
-      hasDesignReference: true,
-    });
+    if (kind === "image") {
+      this.updateProjectProfile({
+        projectId: input.projectId,
+        hasDesignReference: true,
+      });
+    }
     return this.getProjectReferenceImage(id)!;
   }
 
@@ -2719,12 +3027,12 @@ export class CommandCenterDb {
     const existing = this.getProjectReferenceImage(id);
     if (!existing) return null;
     this.db.prepare("DELETE FROM project_reference_images WHERE id = ?").run(id);
-    const remaining = (
+    const remainingImages = (
       this.db
-        .prepare("SELECT COUNT(*) as n FROM project_reference_images WHERE project_id = ?")
+        .prepare("SELECT COUNT(*) as n FROM project_reference_images WHERE project_id = ? AND (kind = 'image' OR kind IS NULL)")
         .get(existing.projectId) as { n: number }
     ).n;
-    if (remaining === 0) {
+    if (remainingImages === 0) {
       this.updateProjectProfile({
         projectId: existing.projectId,
         hasDesignReference: false,
@@ -2787,10 +3095,17 @@ export class CommandCenterDb {
         .all() as Record<string, unknown>[]
     ).map(mapActivity);
 
+    const gmThreadId = this.getGmThreadId();
+    const gmToolsUpgradePending =
+      this.expectedGmToolsFingerprint !== null &&
+      gmThreadId !== null &&
+      this.getGmThreadToolsFingerprint() !== this.expectedGmToolsFingerprint;
+
     return {
       schemaVersion: 2,
       locale: this.getLocale(),
-      gmThreadId: this.getGmThreadId(),
+      gmThreadId,
+      gmToolsUpgradePending,
       focusedProjectId: this.getFocusedProjectId(),
       publishedSite: this.getPublishedSite(),
       projects,
@@ -2857,6 +3172,7 @@ function mapProject(r: Record<string, unknown>): ProjectProfile {
       r.auto_research_before_human === undefined
         ? true
         : Number(r.auto_research_before_human) !== 0,
+    hidden: r.hidden === undefined ? false : Number(r.hidden) !== 0,
     updatedAt: Number(r.updated_at ?? 0),
   };
 }
@@ -3130,12 +3446,25 @@ function mapEscalation(r: Record<string, unknown>): EscalationItem {
 }
 
 function mapProjectReferenceImage(r: Record<string, unknown>): ProjectReferenceImage {
+  const rawKind = String(r.kind ?? "image");
+  const kind: ProjectReferenceImage["kind"] =
+    rawKind === "document" ||
+    rawKind === "file" ||
+    rawKind === "link" ||
+    rawKind === "note"
+      ? rawKind
+      : "image";
   return {
     id: String(r.id),
     projectId: String(r.project_id),
+    kind,
     label: String(r.label),
-    filePath: String(r.file_path),
-    mimeType: String(r.mime_type),
+    filePath: String(r.file_path ?? ""),
+    mimeType: String(r.mime_type ?? "application/octet-stream"),
+    url: r.url ? String(r.url) : null,
+    noteText: String(r.note_text ?? ""),
+    fileSize: Math.max(0, Number(r.file_size ?? 0) || 0),
+    originalFilename: String(r.original_filename ?? ""),
     createdAt: Number(r.created_at ?? 0),
   };
 }

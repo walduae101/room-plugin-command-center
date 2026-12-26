@@ -24,6 +24,7 @@ import {
   MODEL_MODES,
   OWNER_KINDS,
   POOL_STRATEGIES,
+  PROJECT_REFERENCE_KINDS,
   PROJECT_SEAT_MODES,
   PROJECT_STATUSES,
   PROVIDER_HEALTH_STATUSES,
@@ -144,9 +145,14 @@ export const projectReferenceImageSchema = z
   .object({
     id: z.string().min(1).max(120),
     projectId: z.string().min(1).max(160),
+    kind: z.enum(PROJECT_REFERENCE_KINDS).default("image"),
     label: z.string().min(1).max(160),
-    filePath: z.string().min(1).max(600),
-    mimeType: z.string().min(1).max(80),
+    filePath: z.string().max(600).default(""),
+    mimeType: z.string().max(120).default("application/octet-stream"),
+    url: z.string().max(2048).nullable().default(null),
+    noteText: z.string().max(8000).default(""),
+    fileSize: z.number().int().min(0).default(0),
+    originalFilename: z.string().max(260).default(""),
     createdAt: z.number().finite(),
   })
   .strict();
@@ -200,7 +206,7 @@ export const projectProfileSchema = z
     kind: z.enum(["standard", "personal"]).default("standard"),
     gitRemoteUrl: z.string().max(500).nullable().default(null),
     sourcePath: z.string().max(600).nullable().default(null),
-    ultimateGoal: z.string().max(1000).default(""),
+    ultimateGoal: z.string().max(8000).default(""),
     status: z.enum(PROJECT_STATUSES).default("active"),
     defaultPipelineTemplateId: z.string().min(1).max(120).default("pipe_standard"),
     autoAdvancePipeline: z.boolean().default(true),
@@ -223,6 +229,7 @@ export const projectProfileSchema = z
     autoPublishSiteOnMilestone: z.boolean().default(false),
     projectGmOpsThreadId: z.string().max(160).nullable().default(null),
     autoResearchBeforeHuman: z.boolean().default(true),
+    hidden: z.boolean().default(false),
     updatedAt: z.number().finite(),
   })
   .strict();
@@ -453,6 +460,7 @@ export const boardSnapshotSchema = z
     schemaVersion: z.literal(2),
     locale: z.enum(BOARD_LOCALES),
     gmThreadId: z.string().nullable(),
+    gmToolsUpgradePending: z.boolean().default(false),
     focusedProjectId: z.string().nullable(),
     publishedSite: publishedSiteSchema.nullable().default(null),
     projects: z.array(projectProfileSchema),
@@ -567,7 +575,7 @@ export function formatGmInstructions(snapshot: BoardSnapshot): string {
     "Autopilot intake: inspect the repo/goal briefly. If vague, call hq_ask_owner_decision (single/multi, 3-5 choices, recommendedChoices, allowManual=true, category='requirements') and wait. Once clear, create milestones/tasks/subtasks and dispatch.",
     "Design/UI/UX (NON-BLOCKING): Without a reference, call hq_propose_design_options (3-5 options with previewPath or compact previewSvg) and continue immediately with the returned recommended option.",
     focusRefs.length > 0
-      ? `Attached Design Reference Images (${focus!.name}): ${focusRefs.map((r) => `${cleanLine(r.label, 30)}=${r.filePath}`).join("; ")}.`
+      ? `Attached Project References (${focus!.name}): ${focusRefs.map((r) => `[${r.kind ?? "image"}] ${cleanLine(r.label, 30)}=${r.url || r.filePath || cleanLine(r.noteText ?? "", 40)}`).join("; ")}.`
       : "",
     topTaste.length > 0
       ? `Learned User Taste: ${topTaste.join(", ")}.`
@@ -587,7 +595,7 @@ export function formatGmInstructions(snapshot: BoardSnapshot): string {
       ? `Open Captain's Calls (${openDecisions.length}):\n${decisionLines.join("\n")}`
       : "Open Captain's Calls: 0.",
     "Dynamic team hiring: Use hq_hire_project_agent (projectId, hireReason, modelInheritFromSeatId) for specialized tasks and hq_retire_project_agent when done.",
-    "Tools: hq_portfolio_overview, hq_set_project_goal, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_audit_human_tasks, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_human, hq_ask_owner_decision, hq_propose_design_options, hq_manage_agent_seats, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task, hq_publish_board_site.",
+    "Tools: hq_portfolio_overview, hq_set_project_goal, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_replan_project_scope, hq_audit_human_tasks, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_human, hq_ask_owner_decision, hq_propose_design_options, hq_manage_agent_seats, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task, hq_publish_board_site.",
   ];
 
   const out = parts.filter(Boolean).join("\n\n");
@@ -646,7 +654,7 @@ export function formatProjectGmInstructions(
       ? `Open L1 obstacles:\n${openEscs.join("\n")}`
       : "Open L1 obstacles: 0.",
     "Dynamic project team: You may hire specialized project-scoped agents via hq_hire_project_agent (inherits project models) and retire them via hq_retire_project_agent once their tasks/milestone complete.",
-    "Tools: hq_portfolio_overview, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_executive, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task.",
+    "Tools: hq_portfolio_overview, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_replan_project_scope, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_executive, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task.",
   ];
   const out = parts.filter(Boolean).join("\n\n");
   return out.length > 3500 ? `${out.slice(0, 3497)}...` : out;

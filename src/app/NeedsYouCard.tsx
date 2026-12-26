@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../../server";
@@ -26,8 +26,8 @@ const RISK_AR: Record<RiskLevel, string> = {
 
 /**
  * Calm, zero-noise owner intervention card for L3 escalations.
- * Shows only what matters (3 lines max), pre-researched Top-3 solutions with
- * 1-click apply + 5-second Undo toast, and progressive disclosure for details.
+ * Shows clear live progress + skeleton cards while top-3 research runs (never a
+ * confusing disabled research button), and 1-click apply + 5-second Undo once ready.
  */
 export function NeedsYouCard({
   escalation,
@@ -38,10 +38,36 @@ export function NeedsYouCard({
 }: NeedsYouCardProps) {
   const rpc = useRpc<typeof rpcContract>();
   const ar = locale === "ar";
+  const dir = ar ? "rtl" : "ltr";
   const [busy, setBusy] = useState(false);
   const [researchBusy, setResearchBusy] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualDraft, setManualDraft] = useState("");
+  const [elapsedSec, setElapsedSec] = useState(() =>
+    escalation.researchStatus === "researching"
+      ? Math.max(0, Math.floor((Date.now() - escalation.updatedAt) / 1000))
+      : 0,
+  );
+
+  const isResearching = escalation.researchStatus === "researching";
+  const hasSolutions =
+    escalation.researchStatus === "ready" &&
+    escalation.researchSolutions.length > 0;
+  const researchFailed = escalation.researchStatus === "failed";
+
+  useEffect(() => {
+    if (!isResearching) {
+      setElapsedSec(0);
+      return;
+    }
+    const anchorMs = escalation.updatedAt || Date.now();
+    const tick = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - anchorMs) / 1000)));
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [isResearching, escalation.updatedAt]);
 
   const applyChoice = async (payload: {
     solutionRank?: number;
@@ -101,8 +127,8 @@ export function NeedsYouCard({
       applySnapshot(res.snapshot);
       toast.info(
         ar
-          ? "باحث القرارات يدرس البدائل لإعداد أفضل 3 حلول"
-          : "Research Advisor is preparing the top 3 solutions",
+          ? "بدأ تحليل المشكلة وإعداد أفضل 3 حلول مع توصية"
+          : "Analyzing issue and preparing the top 3 solutions",
       );
     } catch (err) {
       toast.error(String(err).slice(0, 100));
@@ -111,13 +137,18 @@ export function NeedsYouCard({
     }
   };
 
-  const hasSolutions =
-    escalation.researchStatus === "ready" &&
-    escalation.researchSolutions.length > 0;
+  const summaryText = humanizeTechnicalText(
+    escalation.plainSummary || escalation.obstacleSummary,
+    ar,
+  ).plain;
+  const whyText = escalation.whyHumanNeeded
+    ? humanizeTechnicalText(escalation.whyHumanNeeded, ar).plain
+    : "";
 
   return (
     <article
       className="cc-needs-you-card"
+      dir={dir}
       aria-label={ar ? `تدخل مطلوب: ${taskTitle}` : `Action needed: ${taskTitle}`}
     >
       <div className="cc-needs-head">
@@ -125,9 +156,19 @@ export function NeedsYouCard({
           <span className="cc-pill cc-stage-review">
             {ar ? "قرارك مطلوب" : "Needs your call"}
           </span>
-          {projectName ? <span className="cc-meta-chip">{projectName}</span> : null}
+          {projectName ? (
+            <span className="cc-meta-chip">
+              <bdi dir="auto">{projectName}</bdi>
+            </span>
+          ) : null}
           <span className="cc-meta-chip">
-            {ar ? "تصعيد L3" : "L3"}
+            {ar ? (
+              <>
+                تصعيد <span className="cc-ltr-num">L3</span>
+              </>
+            ) : (
+              "L3"
+            )}
           </span>
         </div>
         {onInspectTask ? (
@@ -142,29 +183,61 @@ export function NeedsYouCard({
       </div>
 
       <div className="cc-needs-body">
-        <h3 className="cc-item-title">{taskTitle}</h3>
-        <p className="cc-needs-summary">
-          {humanizeTechnicalText(
-            escalation.plainSummary || escalation.obstacleSummary,
-            ar,
-          ).plain}
-        </p>
-        {escalation.whyHumanNeeded ? (
-          <p className="cc-item-notes">
-            {humanizeTechnicalText(escalation.whyHumanNeeded, ar).plain}
-          </p>
+        <h3 className="cc-item-title" dir={dir}>{taskTitle}</h3>
+        <p className="cc-needs-summary" dir={dir}>{summaryText}</p>
+        {whyText ? (
+          <p className="cc-item-notes" dir={dir}>{whyText}</p>
         ) : null}
       </div>
 
-      {/* Research Status & Top-3 Solutions */}
-      {escalation.researchStatus === "researching" ? (
-        <div className="cc-research-strip">
-          <span>
-            {ar
-              ? "باحث القرارات يدرس البدائل ويُعدّ أفضل 3 حلول مع توصية..."
-              : "Research Advisor is preparing the top 3 ranked solutions..."}
-          </span>
+      {/* Live Research Progress + Skeletons (never shows a confusing disabled button) */}
+      {isResearching ? (
+        <div className="cc-section-block" role="status" aria-live="polite">
+          <div className="cc-research-progress-card">
+            <div className="cc-research-progress-head">
+              <span className="cc-spinner" aria-hidden="true" />
+              <div className="cc-research-progress-copy">
+                <strong className="cc-card-title">
+                  {ar
+                    ? "جاري تحليل المشكلة وتجهيز أفضل 3 حلول لك..."
+                    : "Analyzing the issue and preparing the top 3 solutions..."}
+                </strong>
+                <span className="cc-item-notes">
+                  {ar
+                    ? "لا يلزم النقر على شيء الآن — ستظهر 3 خيارات واضحة مع التوصية الأفضل خلال لحظات."
+                    : "No action needed right now — 3 ranked options with 1 recommendation will appear shortly."}
+                </span>
+              </div>
+              <span className="cc-meta-chip" dir={dir}>
+                {ar ? (
+                  <>
+                    <span className="cc-ltr-num">{elapsedSec}</span> ث
+                  </>
+                ) : (
+                  <span className="cc-ltr-num">{elapsedSec}s</span>
+                )}
+              </span>
+            </div>
+          </div>
+
+          <div className="cc-solutions-grid" aria-hidden="true">
+            {[1, 2, 3].map((n) => (
+              <div key={n} className="cc-solution-skeleton">
+                <div className="cc-skel-line cc-skel-short" />
+                <div className="cc-skel-line cc-skel-full" />
+                <div className="cc-skel-line cc-skel-med" />
+              </div>
+            ))}
+          </div>
         </div>
+      ) : null}
+
+      {researchFailed ? (
+        <p className="cc-item-notes" dir={dir}>
+          {ar
+            ? "تعذّر إكمال التحليل الآلي في المحاولة السابقة — يمكنك المحاولة مجدداً أو اختيار إجراء مباشر."
+            : "Automated research failed on the previous attempt — retry below or pick a quick action."}
+        </p>
       ) : null}
 
       {hasSolutions ? (
@@ -189,7 +262,7 @@ export function NeedsYouCard({
               <div className="cc-row-between">
                 <div className="cc-chip-row">
                   <span className="cc-meta-chip cc-ltr-num">#{sol.rank}</span>
-                  <strong className="cc-card-title">{sol.title}</strong>
+                  <strong className="cc-card-title" dir={dir}>{sol.title}</strong>
                 </div>
                 {sol.recommended ? (
                   <span className="cc-rec-badge">
@@ -197,15 +270,15 @@ export function NeedsYouCard({
                   </span>
                 ) : null}
               </div>
-              <p className="cc-item-notes">{sol.plainSummary}</p>
+              <p className="cc-item-notes" dir={dir}>{sol.plainSummary}</p>
               <div className="cc-chip-row">
                 {sol.pros ? (
-                  <span className="cc-meta-chip">
+                  <span className="cc-meta-chip" dir={dir}>
                     {ar ? "الميزة:" : "Pro:"} {sol.pros}
                   </span>
                 ) : null}
                 {sol.cons ? (
-                  <span className="cc-meta-chip">
+                  <span className="cc-meta-chip" dir={dir}>
                     {ar ? "المخاطرة:" : "Risk:"} {sol.cons}
                   </span>
                 ) : null}
@@ -223,41 +296,68 @@ export function NeedsYouCard({
           ))}
         </div>
       ) : escalation.choices.length > 0 ? (
-        <div className="cc-chip-row">
-          {escalation.choices.map((choice) => (
-            <button
-              key={choice}
-              type="button"
-              disabled={busy}
-              className={
-                choice === escalation.recommendedAction
-                  ? "cc-btn cc-btn-sm cc-btn-primary"
-                  : "cc-btn cc-btn-sm"
-              }
-              onClick={() => void applyChoice({ choice, label: choice })}
-            >
-              {choice}
-            </button>
-          ))}
+        <div className="cc-section-block">
+          {isResearching ? (
+            <span className="cc-label">
+              {ar
+                ? "أو اختر إجراءً سريعاً الآن دون انتظار البحث:"
+                : "Or choose a quick action right now without waiting:"}
+            </span>
+          ) : null}
+          <div className="cc-chip-row">
+            {escalation.choices.map((choice) => {
+              const displayChoice = humanizeTechnicalText(choice, ar).plain || choice;
+              return (
+                <button
+                  key={choice}
+                  type="button"
+                  disabled={busy}
+                  className={
+                    choice === escalation.recommendedAction
+                      ? "cc-btn cc-btn-sm cc-btn-primary"
+                      : "cc-btn cc-btn-sm"
+                  }
+                  onClick={() => void applyChoice({ choice, label: displayChoice })}
+                >
+                  {displayChoice}
+                </button>
+              );
+            })}
+          </div>
         </div>
       ) : null}
 
-      {/* Actions Row: Research Help + Optional Manual Toggle */}
+      {/* Actions Row: hide disabled research button while actively researching */}
       <div className="cc-needs-actions">
-        <button
-          type="button"
-          className={hasSolutions ? "cc-btn cc-btn-sm" : "cc-btn cc-btn-sm cc-btn-primary"}
-          disabled={researchBusy || escalation.researchStatus === "researching"}
-          onClick={() => void triggerResearch()}
-        >
-          {hasSolutions
-            ? ar
-              ? "تعميق البحث"
-              : "Deepen research"
-            : ar
-              ? "لا أملك خبرة — ابحث واقترح أفضل 3 حلول"
-              : "Not sure — research top 3 solutions"}
-        </button>
+        {!isResearching ? (
+          <button
+            type="button"
+            className={hasSolutions ? "cc-btn cc-btn-sm" : "cc-btn cc-btn-sm cc-btn-primary"}
+            disabled={researchBusy}
+            onClick={() => void triggerResearch()}
+          >
+            {hasSolutions
+              ? ar
+                ? "تعميق البحث"
+                : "Deepen research"
+              : researchFailed
+                ? ar
+                  ? "إعادة البحث واقتراح أفضل 3 حلول"
+                  : "Retry top 3 research"
+                : ar
+                  ? "لا أملك خبرة — ابحث واقترح أفضل 3 حلول"
+                  : "Not sure — research top 3 solutions"}
+          </button>
+        ) : elapsedSec >= 45 ? (
+          <button
+            type="button"
+            className="cc-btn cc-btn-sm"
+            disabled={researchBusy}
+            onClick={() => void triggerResearch()}
+          >
+            {ar ? "إعادة المحاولة" : "Retry research"}
+          </button>
+        ) : null}
         <button
           type="button"
           className="cc-btn cc-btn-sm"
@@ -281,6 +381,7 @@ export function NeedsYouCard({
           <input
             type="text"
             className="cc-input cc-grow"
+            dir="auto"
             placeholder={
               ar ? "اكتب قرارك أو توجيهك مباشرة..." : "Enter your decision directly..."
             }
@@ -323,7 +424,7 @@ export function NeedsYouCard({
             escalation.attempts.map((att, idx) => (
               <div key={idx} className="cc-feed-row">
                 <span className="cc-meta-chip">{att.level}</span>
-                <span className="cc-subtask-title">{att.summary}</span>
+                <span className="cc-subtask-title" dir={dir}>{att.summary}</span>
               </div>
             ))
           )}

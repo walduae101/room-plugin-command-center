@@ -1161,9 +1161,11 @@ describe("Command Center v2 frontend & compliance", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(slot.container.querySelector('[role="dialog"]')).toBeNull();
 
-    // 2. Plan (الخطة) displays project reference uploader before Autopilot even with empty goal
+    // 2. Plan (الخطة) displays universal project references toolbar before Autopilot even with empty goal
     fireEvent.click(await focusView.findByRole("tab", { name: "الخطة" }));
-    expect(await focusView.findByRole("button", { name: "+ إضافة صورة مرجعية" })).toBeTruthy();
+    expect(await focusView.findByRole("button", { name: "+ ملفات" })).toBeTruthy();
+    expect(await focusView.findByRole("button", { name: "+ رابط" })).toBeTruthy();
+    expect(await focusView.findByRole("button", { name: "+ ملاحظة" })).toBeTruthy();
 
     // 3. Settings (الإعدادات) does NOT show open questions, manual question composer, or human-only steps
     fireEvent.click(await focusView.findByRole("tab", { name: "الإعدادات" }));
@@ -2202,5 +2204,100 @@ describe("Command Center v2 frontend & compliance", () => {
     const bellBtn = within(rendered.container).getByRole("button", { name: /مركز الإشعارات/ });
     expect(bellBtn.textContent).toContain("1");
     rendered.unmount();
+  });
+
+  it("removes duplicate header language toggle, renders multiline goal enhancer, and keeps sibling project card menu", async () => {
+    setActiveTab("focus");
+    setPlanView("list");
+    setSelectedProjectId(null);
+    const app = await loadPluginApp(() => import("../app"));
+    const snap = emptyBoardSnapshot(100);
+    snap.locale = "ar";
+    snap.projects.push({
+      projectId: "proj_barq",
+      name: "Barq",
+      kind: "standard",
+      status: "active",
+      defaultPipelineTemplateId: "pipe_standard",
+      ultimateGoal: "",
+      sourcePath: "C:/demo/barq",
+      gitRemoteUrl: null,
+      hidden: false,
+      gmMode: "auto",
+      gmProviderId: null,
+      gmModel: null,
+      gmReasoningLevel: null,
+      gmPermissionMode: null,
+      gmThreadId: null,
+      autoAdvancePipeline: true,
+      autopilotEnabled: true,
+      useSwarmByDefault: true,
+      designAutopilot: true,
+      hasDesignReference: false,
+      intakeStatus: "idle",
+      autonomyMode: "supervised",
+      autoApproveMaxRisk: "medium",
+      maxConcurrentSwarms: 3,
+      maxAutoRevisions: 2,
+      pausedByOwner: false,
+      autoPublishSiteOnMilestone: false,
+      projectGmOpsThreadId: null,
+      autoResearchBeforeHuman: true,
+      updatedAt: 100,
+    });
+    applySnapshot(snap);
+    const slot = renderSlot(
+      app.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          getBoardSnapshot: () => ({ snapshot: snap }),
+          getLiveDeskSnapshot: () => ({
+            activeSwarms: [],
+            providerHealth: [],
+            latestBrief: null,
+            lastWatchdogRunAt: null,
+          }),
+          getSitesHostingStatus: () => ({ installed: false, enabled: false, status: "disabled" }),
+          enhanceProjectGoal: () => ({
+            enhancedGoal: "Enhanced Barq goal with clear milestones",
+            usedAi: true,
+            highlights: [],
+          }),
+          listHiddenCloudroomProjects: () => ({ projects: [] }),
+          listProjectHosts: () => ({ hosts: [] }),
+          focusGmProject: (input: unknown) => ({
+            snapshot: {
+              ...snap,
+              focusedProjectId: (input as { projectId?: string | null })?.projectId ?? null,
+            },
+          }),
+        },
+      },
+    );
+
+    // 1. Header must NOT render duplicate top language toggle
+    expect(slot.container.querySelector(".cc-lang-toggle")).toBeNull();
+
+    // 2. Projects tab exposes + مشروع جديد and sibling menu button (nestedBtns: 0)
+    fireEvent.click(await slot.findByRole("tab", { name: "المشاريع" }));
+    expect(await slot.findByRole("button", { name: "+ مشروع جديد" })).toBeTruthy();
+    const barqBtns = await slot.findAllByRole("button", { name: /Barq/i });
+    const cardBtn = barqBtns.find((el) => el.classList.contains("cc-idle-project-chip")) ?? null;
+    expect(cardBtn).toBeTruthy();
+    expect(cardBtn!.querySelector("button")).toBeNull();
+    expect(slot.container.querySelector(".cc-project-card-menu-btn")).toBeTruthy();
+
+    // 3. Plan tab exposes multiline textarea with enhance + revert
+    fireEvent.click(cardBtn!);
+    const goalArea = (await slot.findByLabelText("الهدف النهائي للمشروع")) as HTMLTextAreaElement;
+    expect(goalArea.tagName).toBe("TEXTAREA");
+    fireEvent.change(goalArea, { target: { value: "line 1\nline 2" } });
+    fireEvent.click(await slot.findByRole("button", { name: "تحسين الآن" }));
+    expect(await slot.findByDisplayValue("Enhanced Barq goal with clear milestones")).toBeTruthy();
+    fireEvent.click(await slot.findByRole("button", { name: "تراجع للأصل" }));
+    expect(goalArea.value).toBe("line 1\nline 2");
+
+    slot.lifecycle.unmount();
   });
 });

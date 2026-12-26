@@ -278,12 +278,17 @@ export function humanizeTechnicalText(
   const jargonPatterns = [
     /XcodeBuildMCP/gi,
     /spawn\s+xcrun\s+ENOENT/gi,
+    /\bhq_[a-z0-9_]+\b/gi,
+    /Executive GM did not resolve within\s+\d+m\.?/gi,
+    /\b\d{1,2}:\d{2}Z\b/gi,
     /\b(?:esc|task|sub|ev|dec|ms|seat)_[a-z0-9_]+\b/gi,
     /\b[0-9a-f]{7,40}\b/gi,
     /\.gm\/[^\s،,.;)]+/gi,
     /symlinks\/capacitor-ios/gi,
     /(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|apk|aab|dll)/gi,
     /\b[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|dll)\b/gi,
+    /\.\s*\}\.?|\.(?:md|json|log)\.\}\.?/gi,
+    /\bmanifest\/REPORT\b|\bREPORT\b/g,
     /\b(?:MemoryDb|trapServices|getDoc|core\.autocrlf=true|no-llm-wasm|Windows junction|cap:sync:ios|TypeScript\s+checkproject|Firebase\s+iOS|AASA\s+404|TAP|DTO|ENOENT|xcrun|DEX|JVM|BOM|FCM|SHA-256|SwiftPM|Capacitor|EPERM)\b/gi,
     /\b\d+\/\d+\s*(?:حالات|بند)?\s*(?:في\s+)?(?:trapServices|MemoryDb)/gi,
   ];
@@ -313,19 +318,37 @@ export function humanizeTechnicalText(
     };
   }
 
+  const execTimeoutMatch = text.match(/Executive GM did not resolve within\s+(\d+)m\.?/i);
+  if (execTimeoutMatch) {
+    const mins = execTimeoutMatch[1] ?? "6";
+    const replacement = ar
+      ? `تعذّر على المدير التنفيذي حسم النقطة تلقائياً خلال ${mins} دقيقة فحوّلها لقرارك.`
+      : `Executive GM could not resolve this automatically within ${mins}m and escalated it for your call.`;
+    text = text.replace(/\.?\s*Executive GM did not resolve within\s+\d+m\.?/gi, replacement);
+    if (text.trim() === replacement) {
+      return { plain: replacement, hadJargon: true };
+    }
+  }
+
   text = text
+    .replace(/\bhq_[a-z0-9_]+\b/gi, "")
     .replace(/\b(?:esc|task|sub|ev|dec|ms|seat)_[a-z0-9_]+\b/gi, "")
     .replace(/\.gm\/[^\s،,.;)]+/gi, "")
     .replace(/symlinks\/capacitor-ios/gi, "")
     .replace(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|apk|aab|dll)/gi, "")
     .replace(/\b[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|dll)\b/gi, "")
+    .replace(/\.\s*\}\.?|\.(?:md|json|log)\.\}\.?/gi, "")
+    .replace(/\b\d{1,2}:\d{2}Z\b/gi, "")
+    .replace(/\bmanifest\/REPORT\b|\bREPORT\b/g, "")
     .replace(/\b[0-9a-f]{7,40}\b/gi, "")
     .replace(/XcodeBuildMCP|spawn\s+xcrun\s+ENOENT|core\.autocrlf=true|no-llm-wasm|Windows junction|cap:sync:ios|TypeScript\s+checkproject|Firebase\s+iOS|AASA\s+404/gi, "")
     .replace(/\b(?:MemoryDb|trapServices|getDoc|TAP|ENOENT|xcrun|DEX|JVM|BOM|SHA-256|SwiftPM|Capacitor|EPERM|FCM)\b/gi, "")
-    .replace(/(?:دليل|بصمة|متابعة|المرجع)\s*[:.]?\s*(?=[.،,]|$)/g, "")
+    .replace(/(?:دليل|بصمة|متابعة|المرجع|في|عند|بلا)\s*[:.,؛)]?\s*(?=[.،,)]|$)/g, "")
+    .replace(/\(\s*\)/g, "")
     .replace(/\s{2,}/g, " ")
     .replace(/\s+([.،,؛:])/g, "$1")
-    .replace(/^[\s.،,؛:-]+|[\s.،,؛:-]+$/g, "")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[\s.،,؛:}-]+|[\s.،,؛:{-]+$/g, "")
     .trim();
 
   if (!text) {
@@ -564,5 +587,188 @@ export function classifyExecutiveReviewResolution(input: {
           ? "مهمة تقنية بانتظار حسم GM أو إرجاعها للوكلاء لإصلاح العيوب."
           : "Technical task awaiting GM resolution or revision by agents."),
     canAutoRevise: !gate.requiresOwner && !hasPhysicalBlocker,
+  };
+}
+
+export type AutonomousDeadlockKind =
+  | "none"
+  | "auto_advance_disabled"
+  | "backlog_stalled"
+  | "dependency_deadlock";
+
+export type AutonomousDeadlockStatus = {
+  deadlocked: boolean;
+  kind: AutonomousDeadlockKind;
+  unfinishedCount: number;
+  backlogAgentIds: string[];
+  dependencyHoldIds: string[];
+  reason: string;
+};
+
+/**
+ * Pure check for silent starvation / deadlocks in autonomous projects:
+ * active, unpaused `autopilot_gated` / `full_autonomous` projects that still have
+ * unfinished tasks yet zero running tasks, zero reviews, zero open escalations,
+ * zero open blocking requirements decisions, and zero open human-owned tasks/subtasks.
+ */
+export function detectAutonomousProjectDeadlock(input: {
+  project:
+    | {
+        projectId: string;
+        status: string;
+        autonomyMode: string;
+        autoAdvancePipeline: boolean;
+        pausedByOwner: boolean;
+      }
+    | null
+    | undefined;
+  tasks: readonly {
+    id: string;
+    projectId: string;
+    stage: string;
+    ownerKind: string;
+    lastError: string | null;
+    blockedKind?: BlockedKind;
+  }[];
+  escalations: readonly { projectId: string; level: string }[];
+  decisions: readonly {
+    projectId: string | null;
+    status: string;
+    blocking: boolean;
+    category: string;
+  }[];
+  subtasks: readonly { taskId: string; ownerKind: string; status: string }[];
+  ar?: boolean;
+}): AutonomousDeadlockStatus {
+  const ar = input.ar !== false;
+  const empty: AutonomousDeadlockStatus = {
+    deadlocked: false,
+    kind: "none",
+    unfinishedCount: 0,
+    backlogAgentIds: [],
+    dependencyHoldIds: [],
+    reason: "",
+  };
+  const project = input.project;
+  if (
+    !project ||
+    project.status !== "active" ||
+    project.pausedByOwner ||
+    (project.autonomyMode !== "autopilot_gated" &&
+      project.autonomyMode !== "full_autonomous")
+  ) {
+    return empty;
+  }
+
+  const pid = project.projectId;
+  const unfinished = input.tasks.filter(
+    (t) => t.projectId === pid && t.stage !== "done",
+  );
+  if (unfinished.length === 0) return empty;
+
+  const unfinishedIds = new Set(unfinished.map((t) => t.id));
+  const hasDoing = unfinished.some((t) => t.stage === "doing");
+  const hasReview = unfinished.some((t) => t.stage === "review");
+  const hasOpenEsc = input.escalations.some(
+    (e) => e.projectId === pid && e.level !== "resolved",
+  );
+  const hasOpenBlockingDec = input.decisions.some(
+    (d) =>
+      d.projectId === pid &&
+      d.status === "open" &&
+      d.blocking &&
+      d.category === "requirements",
+  );
+  const hasOpenHumanTask = unfinished.some((t) => t.ownerKind === "human");
+  const hasOpenHumanSubtask = input.subtasks.some(
+    (s) =>
+      unfinishedIds.has(s.taskId) &&
+      s.ownerKind === "human" &&
+      s.status !== "done",
+  );
+
+  if (
+    hasDoing ||
+    hasReview ||
+    hasOpenEsc ||
+    hasOpenBlockingDec ||
+    hasOpenHumanTask ||
+    hasOpenHumanSubtask
+  ) {
+    return {
+      deadlocked: false,
+      kind: "none",
+      unfinishedCount: unfinished.length,
+      backlogAgentIds: [],
+      dependencyHoldIds: [],
+      reason: "",
+    };
+  }
+
+  const backlogAgentIds = unfinished
+    .filter((t) => t.stage === "backlog" && t.ownerKind === "agent")
+    .map((t) => t.id);
+  const dependencyHoldIds = unfinished
+    .filter(
+      (t) =>
+        t.stage === "blocked" &&
+        t.ownerKind === "agent" &&
+        classifyBlockedTaskHandling({
+          task: t,
+          project,
+          subtasks: input.subtasks,
+        }) === "gm_waiting_hold",
+    )
+    .map((t) => t.id);
+
+  if (
+    !project.autoAdvancePipeline &&
+    (backlogAgentIds.length > 0 || dependencyHoldIds.length > 0)
+  ) {
+    return {
+      deadlocked: true,
+      kind: "auto_advance_disabled",
+      unfinishedCount: unfinished.length,
+      backlogAgentIds,
+      dependencyHoldIds,
+      reason: ar
+        ? "تم إيقاف التقدّم التلقائي للمراحل مع وجود مهام متبقية دون عمل جارٍ."
+        : "Pipeline auto-advance is disabled while unfinished tasks have no active work.",
+    };
+  }
+
+  if (backlogAgentIds.length > 0) {
+    return {
+      deadlocked: true,
+      kind: "backlog_stalled",
+      unfinishedCount: unfinished.length,
+      backlogAgentIds,
+      dependencyHoldIds,
+      reason: ar
+        ? `توقفت ${backlogAgentIds.length} مهمة في الانتظار دون تشغيل فعلي.`
+        : `${backlogAgentIds.length} queued task(s) are stalled with no active work.`,
+    };
+  }
+
+  if (dependencyHoldIds.length > 0) {
+    return {
+      deadlocked: true,
+      kind: "dependency_deadlock",
+      unfinishedCount: unfinished.length,
+      backlogAgentIds,
+      dependencyHoldIds,
+      reason: ar
+        ? `جميع المهام المتبقية (${dependencyHoldIds.length}) في حالة انتظار تبعيات دون أي مهمة نشطة تفكّها.`
+        : `All ${dependencyHoldIds.length} remaining task(s) are parked on dependencies with zero active work to unblock them.`,
+    };
+  }
+
+  return {
+    deadlocked: false,
+    kind: "none",
+    unfinishedCount: unfinished.length,
+    backlogAgentIds: [],
+    dependencyHoldIds: [],
+    reason: "",
   };
 }

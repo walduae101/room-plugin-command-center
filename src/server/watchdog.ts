@@ -1,6 +1,7 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { CommandCenterDb } from "./db";
 import {
+  breakAutonomousProjectDeadlock,
   checkGmWaitingHoldsForProject,
   dispatchTaskStep,
   ensureExecutiveGmThread,
@@ -9,6 +10,7 @@ import {
   kickAutoSwarmQueue,
   publishSnapshot,
   resolveStaleExecutiveReviews,
+  rotateStaleGmThreadsIfIdle,
 } from "./orchestrator";
 import { raiseWorkerObstacle, sweepTimedOutEscalations } from "./escalations";
 import { classifyBlockedTaskHandling } from "../shared/model";
@@ -111,7 +113,7 @@ export async function checkAndCloseCompletedMilestones(
         `Milestone completed: ${ms.title} (${tasks.length} tasks done).`,
         project.ultimateGoal ? `Ultimate goal: ${project.ultimateGoal}` : "",
         remainingMs.length > 0
-          ? `Remaining milestones: ${remainingMs.map((m) => m.title).join(", ")}. Verify deliverables and advance queued work.`
+          ? `Remaining milestones: ${remainingMs.map((m) => m.title).join(", ")}. Verify deliverables, dynamically refine remaining backlog tasks/subtasks via hq_replan_project_scope if needed (never alter done tasks), and advance queued work.`
           : "All milestones appear complete. Verify the ultimate goal against factual evidence and prepare Final Owner Sign-Off (never mark critical/external launches done without owner confirmation).",
       ]
         .filter(Boolean)
@@ -176,10 +178,15 @@ export async function runWatchdogSweep(
   escalatedToL2: string[];
   escalatedToHuman: string[];
   autoResolvedReviews: string[];
+  deadlockBrokenProjects: string[];
+  rotatedGmThreads: string[];
 }> {
   const now = opts?.now ?? Date.now();
   const staleMs = opts?.staleThresholdMs ?? STALE_WORKER_MS;
   db.setLastWatchdogRunAt(now);
+
+  // 0. Rotate any idle GM threads whose registered tool-manifest fingerprint is outdated.
+  const rotatedGmThreads = await rotateStaleGmThreadsIfIdle(room, db);
 
   const snap = db.getSnapshot();
   const recoveredTasks: string[] = [];
@@ -187,6 +194,8 @@ export async function runWatchdogSweep(
   const auditedMilestones: string[] = [];
   const retiredSeats: string[] = [];
   const autoResolvedReviews: string[] = [];
+  const deadlockBrokenProjects: string[] = [];
+  const deadlockEscalatedToHuman: string[] = [];
 
   for (const project of snap.projects) {
     if (project.status !== "active" || project.pausedByOwner) continue;
@@ -410,6 +419,25 @@ export async function runWatchdogSweep(
           `Autonomous review resolution failed for ${project.projectId}: ${String(err)}`,
         );
       }
+
+      try {
+        const dl = await breakAutonomousProjectDeadlock(room, db, project.projectId, {
+          now,
+        });
+        if (
+          dl.action === "restored_and_kicked" ||
+          dl.action === "woke_executive_gm" ||
+          dl.action === "escalated_human_fallback"
+        ) {
+          deadlockBrokenProjects.push(project.projectId);
+        }
+        if (dl.startedIds.length > 0) kickedTasks.push(...dl.startedIds);
+        if (dl.escalatedTaskId) deadlockEscalatedToHuman.push(dl.escalatedTaskId);
+      } catch (err) {
+        room.log.warn(
+          `Autonomous deadlock breaker failed for ${project.projectId}: ${String(err)}`,
+        );
+      }
     }
 
     // 6. Auto-retire idle dynamic GM-hired project seats (never owner-created seats)
@@ -452,7 +480,9 @@ export async function runWatchdogSweep(
     auditedMilestones,
     retiredSeats,
     escalatedToL2: escSweep.escalatedToL2,
-    escalatedToHuman: escSweep.escalatedToHuman,
+    escalatedToHuman: [...escSweep.escalatedToHuman, ...deadlockEscalatedToHuman],
     autoResolvedReviews,
+    deadlockBrokenProjects,
+    rotatedGmThreads,
   };
 }

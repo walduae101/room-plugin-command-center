@@ -219,7 +219,7 @@ describe("Executive GM & pipeline orchestrator", () => {
         pluginMetadata: { boardRole: "gm", version: 2 },
       }),
     );
-    expect(GM_TOOL_NAMES.length).toBe(17);
+    expect(GM_TOOL_NAMES.length).toBe(18);
     expect(gmCfg.tools.map((t) => t.name).sort()).toEqual([...GM_TOOL_NAMES].sort());
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_audit_human_tasks");
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_publish_board_site");
@@ -229,6 +229,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_hire_project_agent");
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_retire_project_agent");
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_gm_review_task");
+    expect(gmCfg.tools.map((t) => t.name)).toContain("hq_replan_project_scope");
     expect(gmCfg.instructions ?? "").toContain("NEVER emit /api/v1/plugins/thread-pages/http/page");
     expect((gmCfg.instructions ?? "").length).toBeLessThanOrEqual(3500);
 
@@ -237,13 +238,14 @@ describe("Executive GM & pipeline orchestrator", () => {
         pluginMetadata: { boardRole: "project_gm", projectId: "proj_alpha", version: 4 },
       }),
     );
-    expect(PROJECT_GM_TOOL_NAMES.length).toBe(11);
+    expect(PROJECT_GM_TOOL_NAMES.length).toBe(12);
     expect(projectGmCfg.tools.map((t) => t.name).sort()).toEqual(
       [...PROJECT_GM_TOOL_NAMES].sort(),
     );
     expect(projectGmCfg.tools.map((t) => t.name)).toContain("hq_hire_project_agent");
     expect(projectGmCfg.tools.map((t) => t.name)).toContain("hq_retire_project_agent");
     expect(projectGmCfg.tools.map((t) => t.name)).toContain("hq_gm_review_task");
+    expect(projectGmCfg.tools.map((t) => t.name)).toContain("hq_replan_project_scope");
     expect(projectGmCfg.tools.map((t) => t.name)).not.toContain("hq_ask_owner_decision");
     expect(projectGmCfg.tools.map((t) => t.name)).not.toContain("hq_escalate_to_human");
     expect((projectGmCfg.instructions ?? "").length).toBeLessThanOrEqual(3500);
@@ -361,7 +363,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     })) as { resumedProjects: string[]; snapshot: { projects: Array<{ intakeStatus: string }> } };
     expect(full.resumedProjects).toEqual(["proj_alpha"]);
     expect(full.snapshot.projects[0]?.intakeStatus).toBe("running");
-    expect(JSON.stringify(sent[1])).toContain("[AUTOPILOT OWNER ANSWERS]");
+    expect(JSON.stringify(sent[1])).toContain("[AUTOPILOT OWNER ANSWERS & DYNAMIC PLAN SYNC]");
     expect(JSON.stringify(sent[1])).toContain("SAR later");
 
     // ModelPool fallback: first model throws quota exceeded, second succeeds

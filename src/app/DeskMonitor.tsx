@@ -160,6 +160,7 @@ export function DeskMonitor({
   const [blockedTriageBusy, setBlockedTriageBusy] = useState(false);
   const [onboardingGmBusy, setOnboardingGmBusy] = useState(false);
   const [delegatingId, setDelegatingId] = useState<string | null>(null);
+  const [autoAdvanceBusy, setAutoAdvanceBusy] = useState(false);
 
   const scopeId = selectedProject?.projectId ?? null;
 
@@ -292,15 +293,22 @@ export function DeskMonitor({
     (humanAudit?.subtaskFindings ?? []).map((f) => [f.subtask.id, f.evaluation]),
   );
 
-  const autoApprovedTasks = scopedTasks
-    .filter(
-      (t) =>
-        t.stage === "done" &&
-        (t.approvalSource === "auto_critic" ||
-          t.approvalSource === "gm_project" ||
-          t.approvalSource === "gm_executive"),
-    )
-    .slice(0, 10);
+  const allAutoApprovedTasks = scopedTasks.filter(
+    (t) =>
+      t.stage === "done" &&
+      (t.approvalSource === "auto_critic" ||
+        t.approvalSource === "gm_project" ||
+        t.approvalSource === "gm_executive"),
+  );
+  const autoApprovedTasks = allAutoApprovedTasks.slice(0, 10);
+  const autoApprovedTotal = allAutoApprovedTasks.length;
+  const latestScopedTaskUpdatedAt = scopedTasks.reduce(
+    (max, t) => Math.max(max, t.updatedAt),
+    0,
+  );
+  const briefIsStale = Boolean(
+    latestBrief && latestScopedTaskUpdatedAt > latestBrief.createdAt,
+  );
   const recentActivity = snapshot.activity
     .filter((a) => !scopeId || a.projectId === scopeId)
     .slice(0, 10);
@@ -936,6 +944,30 @@ export function DeskMonitor({
     runningCount === 0 &&
     !projectPaused &&
     idleBacklogAgentTasks.length > 0;
+
+  const showAutoAdvanceDisabledBanner = Boolean(
+    selectedProject &&
+      selectedProject.autonomyMode !== "supervised" &&
+      !selectedProject.pausedByOwner &&
+      !selectedProject.autoAdvancePipeline,
+  );
+
+  const showDeadlockedBlockedBanner =
+    needsYouCount === 0 &&
+    runningCount === 0 &&
+    !projectPaused &&
+    idleBacklogAgentTasks.length === 0 &&
+    gmManagedBlockedTasks.length > 0 &&
+    Boolean(selectedProject && selectedProject.autonomyMode !== "supervised");
+
+  const briefScopeLabel = selectedProject
+    ? selectedProject.name
+    : ar
+      ? `جميع المشاريع (${snapshot.projects.length})`
+      : `All projects (${snapshot.projects.length})`;
+  const liveBriefSummary = ar
+    ? `${briefScopeLabel}: ${runningCount} قيد التنفيذ، ${needsYouCount} بانتظار اعتمادك${gmReviewTasks.length > 0 ? `، ${gmReviewTasks.length} مراجعة GM` : ""}، ${blockedTotal} متوقفة${idleBacklogAgentTasks.length > 0 ? `، ${idleBacklogAgentTasks.length} في الانتظار` : ""}، ${autoApprovedTotal} معتمدة آلياً.`
+    : `${briefScopeLabel}: ${runningCount} running, ${needsYouCount} awaiting you${gmReviewTasks.length > 0 ? `, ${gmReviewTasks.length} GM review` : ""}, ${blockedTotal} blocked${idleBacklogAgentTasks.length > 0 ? `, ${idleBacklogAgentTasks.length} queued` : ""}, ${autoApprovedTotal} auto-approved.`;
 
   const selectedAccent = selectedProject ? projectAccentHex(selectedProject.name) : undefined;
 
@@ -1573,6 +1605,43 @@ export function DeskMonitor({
               </div>
             </div>
 
+            {showAutoAdvanceDisabledBanner && selectedProject ? (
+              <div className="cc-calm-empty">
+                <span className="cc-item-title">
+                  {ar
+                    ? "التقدّم التلقائي للمراحل متوقّف حالياً على هذا المشروع"
+                    : "Pipeline auto-advance is currently disabled on this project"}
+                </span>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm cc-btn-primary"
+                  disabled={autoAdvanceBusy}
+                  onClick={() => {
+                    setAutoAdvanceBusy(true);
+                    void rpc
+                      .call("updateProjectProfile", {
+                        projectId: selectedProject.projectId,
+                        autoAdvancePipeline: true,
+                      })
+                      .then((res) => {
+                        applySnapshot(res.snapshot);
+                        toast.success(
+                          ar
+                            ? "تمت إعادة تفعيل التقدّم التلقائي"
+                            : "Auto-advance re-enabled",
+                        );
+                      })
+                      .catch((err) => toast.error(String(err).slice(0, 100)))
+                      .finally(() => setAutoAdvanceBusy(false));
+                  }}
+                >
+                  {autoAdvanceBusy
+                    ? ar ? "جاري التفعيل..." : "Enabling..."
+                    : ar ? "إعادة تفعيل التقدّم التلقائي" : "Re-enable auto-advance"}
+                </button>
+              </div>
+            ) : null}
+
             {showIdleQueueBanner ? (
               <div className="cc-calm-empty">
                 <span className="cc-item-title">
@@ -1587,6 +1656,44 @@ export function DeskMonitor({
                   onClick={() => void handleKickQueue()}
                 >
                   {kickBusy ? (ar ? "يُشغّل..." : "Starting...") : ar ? "تشغيل المتبقي" : "Start queued"}
+                </button>
+              </div>
+            ) : showDeadlockedBlockedBanner ? (
+              <div className="cc-calm-empty">
+                <span className="cc-item-title" dir={ar ? "rtl" : "ltr"}>
+                  {ar ? (
+                    <>
+                      لا توجد مهام تعمل حالياً —{" "}
+                      <span className="cc-ltr-num">{gmManagedBlockedTasks.length}</span>{" "}
+                      مهمة متوقفة بانتظار فكّ الجمود عبر <bdi>Executive GM</bdi>
+                    </>
+                  ) : (
+                    `No tasks running right now — ${gmManagedBlockedTasks.length} task(s) parked awaiting Executive GM unblock`
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm cc-btn-primary"
+                  disabled={blockedTriageBusy}
+                  onClick={() => {
+                    setBlockedTriageBusy(true);
+                    void rpc
+                      .call("requestGmBlockedTriage", { projectId: scopeId })
+                      .then((res) => {
+                        applySnapshot(res.snapshot);
+                        toast.success(
+                          ar
+                            ? `تم تنبيه GM لفكّ الجمود (${res.notifiedProjects.length})`
+                            : `Notified GM to unblock (${res.notifiedProjects.length})`,
+                        );
+                      })
+                      .catch((err) => toast.error(String(err).slice(0, 100)))
+                      .finally(() => setBlockedTriageBusy(false));
+                  }}
+                >
+                  {blockedTriageBusy
+                    ? ar ? "جاري التنبيه..." : "Notifying..."
+                    : ar ? "فكّ الجمود عبر GM الآن" : "Unblock via GM now"}
                 </button>
               </div>
             ) : needsYouCount === 0 ? (
@@ -1816,12 +1923,29 @@ export function DeskMonitor({
         </details>
       ) : null}
 
-      {/* 3. Optional On-Demand AI Executive Brief */}
+      {/* 3. Live Non-Contradicting Executive Brief + On-Demand AI Summary */}
       <div className="cc-brief-card">
         <div className="cc-row-between">
-          <h3 className="cc-section-title">
-            {ar ? "الموجز التنفيذي" : "Executive Brief"}
-          </h3>
+          <div className="cc-chip-row">
+            <h3 className="cc-section-title">
+              {ar ? "الموجز التنفيذي" : "Executive Brief"}
+            </h3>
+            {!latestBrief || briefIsStale ? (
+              <span className="cc-meta-chip">{ar ? "محدّث حيّاً" : "Live"}</span>
+            ) : null}
+            {latestBrief && briefIsStale ? (
+              <span className="cc-meta-chip" dir={ar ? "rtl" : "ltr"}>
+                {ar ? (
+                  <>
+                    آخر ملخّص <bdi>AI</bdi>:{" "}
+                    <span className="cc-ltr-num">{formatAgo(latestBrief.createdAt, ar)}</span>
+                  </>
+                ) : (
+                  `AI summary: ${formatAgo(latestBrief.createdAt, ar)}`
+                )}
+              </span>
+            ) : null}
+          </div>
           <button
             type="button"
             className="cc-btn cc-btn-sm"
@@ -1831,31 +1955,55 @@ export function DeskMonitor({
             {briefBusy ? (ar ? "يُلخّص..." : "Summarizing...") : ar ? "تحديث الموجز" : "Refresh brief"}
           </button>
         </div>
-        {latestBrief ? (
-          <>
-            <p className="cc-hero-goal-text" dir="auto">{latestBrief.summary}</p>
-            {latestBrief.highlights.length > 0 ? (
-              <details className="cc-calm-details">
-                <summary className="cc-calm-summary">
-                  {ar ? `تفاصيل الموجز (${latestBrief.highlights.length})` : `Brief details (${latestBrief.highlights.length})`}
-                </summary>
-                <div className="cc-calm-details-body">
-                  <ul className="cc-brief-list">
-                    {latestBrief.highlights.map((h, i) => (
-                      <li key={i} dir="auto">{h}</li>
-                    ))}
-                  </ul>
-                </div>
-              </details>
-            ) : null}
-          </>
-        ) : (
-          <p className="cc-empty-inline">
-            {ar
-              ? "اضغط «تحديث الموجز» لتلخيص هذا النطاق بالذكاء الاصطناعي."
-              : "Click Refresh brief for an AI summary of this scope."}
-          </p>
-        )}
+        <p
+          className="cc-hero-goal-text"
+          dir={
+            !latestBrief || briefIsStale
+              ? ar ? "rtl" : "ltr"
+              : resolveTextDir(latestBrief.summary, locale)
+          }
+        >
+          {!latestBrief || briefIsStale ? (
+            ar ? (
+              <>
+                <bdi>{briefScopeLabel}</bdi>:{" "}
+                <span className="cc-ltr-num">{runningCount}</span> قيد التنفيذ،{" "}
+                <span className="cc-ltr-num">{needsYouCount}</span> بانتظار اعتمادك
+                {gmReviewTasks.length > 0 ? (
+                  <>
+                    ، <span className="cc-ltr-num">{gmReviewTasks.length}</span> مراجعة{" "}
+                    <bdi>GM</bdi>
+                  </>
+                ) : null}
+                ، <span className="cc-ltr-num">{blockedTotal}</span> متوقفة
+                {idleBacklogAgentTasks.length > 0 ? (
+                  <>
+                    ، <span className="cc-ltr-num">{idleBacklogAgentTasks.length}</span> في الانتظار
+                  </>
+                ) : null}
+                ، <span className="cc-ltr-num">{autoApprovedTotal}</span> معتمدة آلياً.
+              </>
+            ) : (
+              liveBriefSummary
+            )
+          ) : (
+            latestBrief.summary
+          )}
+        </p>
+        {latestBrief && latestBrief.highlights.length > 0 ? (
+          <details className="cc-calm-details">
+            <summary className="cc-calm-summary">
+              {ar ? `تفاصيل الموجز (${latestBrief.highlights.length})` : `Brief details (${latestBrief.highlights.length})`}
+            </summary>
+            <div className="cc-calm-details-body">
+              <ul className="cc-brief-list">
+                {latestBrief.highlights.map((h, i) => (
+                  <li key={i} dir="auto">{h}</li>
+                ))}
+              </ul>
+            </div>
+          </details>
+        ) : null}
       </div>
 
       {/* 4. Secondary Telemetry Collapsed by Default */}
