@@ -321,8 +321,8 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
     await plugin(bb);
     await harness.behavior.callRpc("syncCloudroomProjects", null);
 
-    expect(GM_TOOL_NAMES.length).toBe(22);
-    expect(PROJECT_GM_TOOL_NAMES.length).toBe(16);
+    expect(GM_TOOL_NAMES.length).toBe(23);
+    expect(PROJECT_GM_TOOL_NAMES.length).toBe(17);
     expect(SEAT_AGENT_TOOL_NAMES.length).toBe(10);
     expect(WORKER_TOOL_NAMES.length).toBe(8);
 

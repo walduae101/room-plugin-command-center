@@ -8072,11 +8072,99 @@
 .cc-harness-priority-strip {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  border-radius: 10px;
+  gap: 16px;
+  padding: 16px;
+  border-radius: 8px;
   border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
   background-color: color-mix(in srgb, var(--background) 60%, var(--card) 40%);
+}
+
+.cc-harness-controller-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--primary, #3b82f6) 28%, var(--border));
+  background-color: color-mix(in srgb, var(--background) 78%, var(--primary, #3b82f6) 6%);
+}
+
+.cc-harness-priority-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cc-harness-priority-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background-color: var(--background);
+  cursor: grab;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.cc-harness-priority-row:active {
+  cursor: grabbing;
+}
+
+.cc-harness-priority-row-over {
+  border-color: var(--primary, #3b82f6);
+  background-color: color-mix(in srgb, var(--primary, #3b82f6) 10%, var(--background));
+}
+
+.cc-harness-rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding-inline: 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--foreground);
+  background-color: color-mix(in srgb, var(--primary, #3b82f6) 16%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--primary, #3b82f6) 35%, transparent);
+}
+
+.cc-harness-reorder-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cc-harness-reorder-btn {
+  min-width: 48px;
+  min-height: 48px;
+  padding-inline: 8px;
+  font-size: 12px;
+}
+
+.cc-harness-credits-box {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  background-color: color-mix(in srgb, var(--background) 70%, var(--card) 30%);
+}
+
+.cc-harness-credits-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 16px;
 }
 
 .cc-harness-head {
@@ -8317,7 +8405,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .cc-harness-bar-fill {
+  .cc-harness-bar-fill,
+  .cc-harness-priority-row {
     transition: none;
   }
 }

@@ -12,6 +12,10 @@ import type {
 import { BoundedMap } from "./bounded-map";
 import type { CommandCenterDb } from "./db";
 import { redactSensitiveText } from "./redaction";
+import {
+  extractCloudroomProviderConfig,
+  syncUnifiedModelController,
+} from "./unified-model-controller";
 
 export const MULTI_ACCOUNT_PROVIDERS = [
   "codex",
@@ -145,8 +149,10 @@ export function hasAnyBlockedProviderOrBucket(
   ) {
     return true;
   }
+  const ctrlSynced = db.getUnifiedModelControllerState().cloudroomConfigSynced;
   for (const h of db.listProviderHealth()) {
     if (h.ready === false) continue;
+    if (ctrlSynced && h.enabledInCloudroom === false) continue;
     if (h.status === "blocked" || h.pacingRegime === "blocked") return true;
     if (
       (h.accounts ?? []).some(
@@ -1342,7 +1348,19 @@ export async function refreshProviderTelemetry(
   const run = (async (): Promise<ProviderTelemetrySnapshot> => {
     const policy = db.getSmartHarnessPolicy();
     const preExistingById = new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
-    const readyMap = new Map<string, { displayName: string; ready: boolean }>();
+    const systemConfig =
+      typeof room.sdk?.system?.config === "function"
+        ? await room.sdk.system.config().catch(() => null)
+        : null;
+    const cloudroomCfg = extractCloudroomProviderConfig(systemConfig);
+    const hasCloudroomCfg = cloudroomCfg.generalSettings !== null;
+    const hiddenInCloudroomSet = new Set(cloudroomCfg.hiddenProviderIds);
+    const pickerOrderMap = new Map<string, number>();
+    cloudroomCfg.pickerOrderIds.forEach((pid, idx) => pickerOrderMap.set(pid, idx));
+    const readyMap = new Map<
+      string,
+      { displayName: string; ready: boolean; unknownStatus?: boolean }
+    >();
     const usageByProvider = new Map<
       string,
       {
@@ -1362,10 +1380,17 @@ export async function refreshProviderTelemetry(
       for (const p of providers) {
         if (!p?.providerId) continue;
         const st = String((p as { status?: string }).status ?? "").toLowerCase();
-        const ready = st === "ready" || st === "connected" || st === "ok" || st === "available" || st === "healthy";
+        const isReady =
+          st === "ready" ||
+          st === "connected" ||
+          st === "ok" ||
+          st === "available" ||
+          st === "healthy";
+        const isUnknown = st === "unknown" || st === "";
         readyMap.set(p.providerId, {
           displayName: String(p.displayName ?? p.providerId),
-          ready,
+          ready: isReady,
+          ...(isUnknown ? { unknownStatus: true } : {}),
         });
       }
     } catch {
@@ -1701,6 +1726,16 @@ export async function refreshProviderTelemetry(
 
       const wasBlocked =
         existing?.status === "blocked" || existing?.pacingRegime === "blocked";
+      const hasLiveEvidence =
+        Boolean(usage && (usage.windows.length > 0 || usage.creditsRemaining !== null)) ||
+        accounts.some((a) => a.usable);
+      const effectiveReady = readyMeta
+        ? readyMeta.unknownStatus
+          ? hasLiveEvidence
+            ? true
+            : existing?.ready ?? false
+          : readyMeta.ready
+        : existing?.ready ?? true;
       const saved = db.upsertProviderHealth({
         providerId: pid,
         status: pacing.effectiveStatus,
@@ -1713,7 +1748,17 @@ export async function refreshProviderTelemetry(
         creditsRemaining: usage?.creditsRemaining ?? existing?.creditsRemaining ?? null,
         creditsLimit: usage?.creditsLimit ?? existing?.creditsLimit ?? null,
         displayName: readyMeta?.displayName ?? existing?.displayName ?? pid,
-        ready: readyMeta ? readyMeta.ready : existing?.ready ?? true,
+        ready: effectiveReady,
+        enabledInCloudroom: hasCloudroomCfg
+          ? !hiddenInCloudroomSet.has(pid)
+          : existing?.enabledInCloudroom ?? true,
+        pickerOrder: hasCloudroomCfg
+          ? pickerOrderMap.has(pid)
+            ? pickerOrderMap.get(pid)!
+            : hiddenInCloudroomSet.has(pid)
+              ? null
+              : existing?.pickerOrder ?? null
+          : existing?.pickerOrder ?? null,
         source: accountsByProvider.has(pid) ? "accounts+usage" : usage?.source ?? existing?.source ?? "",
         accounts,
       });
@@ -1760,9 +1805,9 @@ export async function refreshProviderTelemetry(
 
     db.setProviderTelemetryUpdatedAt(now);
 
-    const readyProviderIds = [...readyMap.entries()]
-      .filter(([, meta]) => meta.ready)
-      .map(([id]) => id);
+    const readyProviderIds = updatedEntries
+      .filter((e) => e.ready !== false)
+      .map((e) => e.providerId);
     const snapshot: ProviderTelemetrySnapshot = {
       updatedAt: now,
       providers: updatedEntries,
@@ -1771,6 +1816,10 @@ export async function refreshProviderTelemetry(
       recoveredProviderIds,
     };
     cachedTelemetry = snapshot;
+    await syncUnifiedModelController(room, db, {
+      now,
+      ...(hasCloudroomCfg ? { preloadedConfig: systemConfig } : {}),
+    }).catch(() => undefined);
     return snapshot;
   })();
 

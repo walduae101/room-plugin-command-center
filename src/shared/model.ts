@@ -521,6 +521,8 @@ export const providerHealthSchema = z
     creditsLimit: z.number().finite().nullable().optional().default(null),
     displayName: z.string().max(80).optional(),
     ready: z.boolean().optional().default(true),
+    enabledInCloudroom: z.boolean().optional().default(true),
+    pickerOrder: z.number().int().nullable().optional().default(null),
     source: z.string().max(60).optional(),
     accounts: z.array(providerAccountQuotaSchema).optional().default([]),
     activeAccountId: z.string().max(120).nullable().optional().default(null),
@@ -545,6 +547,34 @@ export const smartHarnessPolicySchema = z
     allowCloudCreditsForStandardTasks: z
       .boolean()
       .default(DEFAULT_SMART_HARNESS_POLICY.allowCloudCreditsForStandardTasks),
+    allowCloudCreditsForUncensored: z
+      .boolean()
+      .default(DEFAULT_SMART_HARNESS_POLICY.allowCloudCreditsForUncensored),
+    syncCloudroomDefaultProvider: z
+      .boolean()
+      .default(DEFAULT_SMART_HARNESS_POLICY.syncCloudroomDefaultProvider),
+    priorityOrder: z
+      .array(z.string().min(1).max(64))
+      .max(20)
+      .default([]),
+  })
+  .strict();
+
+export const unifiedModelControllerSchema = z
+  .object({
+    cloudroomConfigSynced: z.boolean().default(false),
+    activeCloudroomProviderIds: z.array(z.string().max(80)).max(40).default([]),
+    hiddenCloudroomProviderIds: z.array(z.string().max(80)).max(40).default([]),
+    plannedPrimaryProviderId: z.string().max(80).nullable().default(null),
+    cloudroomDefaultProviderId: z.string().max(80).nullable().default(null),
+    effectiveProviderId: z.string().max(80).nullable().default(null),
+    effectiveSlotId: z.string().max(80).nullable().default(null),
+    effectiveModel: z.string().max(120).nullable().default(null),
+    fallbackActive: z.boolean().default(false),
+    fallbackReason: z.string().max(240).default(""),
+    managedCloudroomDefault: z.boolean().default(false),
+    lastSyncedAt: z.number().finite().nullable().default(null),
+    lastCloudroomDefaultSyncAt: z.number().finite().nullable().default(null),
   })
   .strict();
 
@@ -1481,6 +1511,7 @@ export const boardSnapshotSchema = z
     providerHealth: z.array(providerHealthSchema).default([]),
     smartHarnessPolicy: smartHarnessPolicySchema.optional(),
     smartHarnessStats: smartHarnessStatsSchema.optional(),
+    unifiedModelController: unifiedModelControllerSchema.optional(),
     allProjectsGmDefault: allProjectsGmDefaultSchema.optional(),
     providerTelemetryUpdatedAt: z.number().finite().nullable().optional().default(null),
     executiveBriefs: z.array(executiveBriefSchema).default([]),
@@ -1580,6 +1611,7 @@ export function formatGmInstructions(
   snapshot: BoardSnapshot,
   scopedProjectId?: string | null,
   capabilityDigest?: string,
+  modelControllerDigest?: string,
 ): string {
   const effectiveFocusId = scopedProjectId ?? snapshot.focusedProjectId;
   const focus = effectiveFocusId
@@ -1689,7 +1721,8 @@ export function formatGmInstructions(
     openDecisions.length > 0
       ? `Open decisions (${openDecisions.length}):\n${decisionLines.join("\n")}`
       : "Open decisions: 0.",
-    "Tools: hq_portfolio_overview, hq_read_project_history, hq_set_project_goal, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_replan_project_scope, hq_audit_human_tasks, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_human, hq_ask_owner_decision, hq_propose_design_options, hq_manage_agent_seats, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task, hq_publish_board_site, hq_team_status, hq_read_agent_chat, hq_message_agent.",
+    "Tools: hq_portfolio_overview, hq_read_project_history, hq_set_project_goal, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_replan_project_scope, hq_audit_human_tasks, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_human, hq_ask_owner_decision, hq_propose_design_options, hq_manage_agent_seats, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task, hq_publish_board_site, hq_team_status, hq_read_agent_chat, hq_message_agent, hq_model_controller.",
+    modelControllerDigest?.trim() ? modelControllerDigest.trim() : "",
     capabilityDigest?.trim() ? capabilityDigest.trim() : "",
   ];
 
@@ -1776,6 +1809,7 @@ export function formatProjectGmInstructions(
   snapshot: BoardSnapshot,
   project: ProjectProfile | null,
   capabilityDigest?: string,
+  modelControllerDigest?: string,
 ): string {
   const memory = project
     ? (snapshot.projectMemories ?? []).find((m) => m.projectId === project.projectId) ?? null
@@ -1801,7 +1835,8 @@ export function formatProjectGmInstructions(
       ? `Open L1 obstacles:\n${openEscs.join("\n")}`
       : "Open L1 obstacles: 0.",
     "Dynamic team: hire/retire seats (use allowMultipleOfRole=true for parallel numbered roles). Coordinate via hq_team_status, hq_read_agent_chat, hq_message_agent; keep all roles occupied without overlapping ownedPaths.",
-    "Tools: hq_portfolio_overview, hq_read_project_history, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_replan_project_scope, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_executive, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task, hq_team_status, hq_read_agent_chat, hq_message_agent.",
+    "Tools: hq_portfolio_overview, hq_read_project_history, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_replan_project_scope, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_executive, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task, hq_team_status, hq_read_agent_chat, hq_message_agent, hq_model_controller.",
+    modelControllerDigest?.trim() ? modelControllerDigest.trim() : "",
     capabilityDigest?.trim() ? capabilityDigest.trim() : "",
   ];
   const out = parts.filter(Boolean).join("\n\n");

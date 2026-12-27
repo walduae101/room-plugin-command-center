@@ -1,12 +1,27 @@
-import type { ProviderHealthEntry, SmartHarnessStats } from "../shared/ui-model";
+import type {
+  ProviderHealthEntry,
+  SmartHarnessStats,
+  UnifiedModelControllerState,
+} from "../shared/ui-model";
 
 type SmartHarnessRadarPillProps = {
   enabled: boolean;
   stats?: SmartHarnessStats;
   providerHealth: readonly ProviderHealthEntry[];
+  unifiedModelController?: UnifiedModelControllerState;
   locale: "ar" | "en";
   onOpenSettings: () => void;
 };
+
+function filterActivatedProviders(
+  providerHealth: readonly ProviderHealthEntry[],
+  unifiedModelController?: UnifiedModelControllerState,
+): ProviderHealthEntry[] {
+  const synced = Boolean(unifiedModelController?.cloudroomConfigSynced);
+  return providerHealth.filter(
+    (p) => p.ready !== false && (!synced || p.enabledInCloudroom !== false),
+  );
+}
 
 /**
  * Compact live telemetry pill in Command Center header fed strictly by real DB metrics
@@ -16,11 +31,12 @@ export function SmartHarnessRadarPill({
   enabled,
   stats,
   providerHealth,
+  unifiedModelController,
   locale,
   onOpenSettings,
 }: SmartHarnessRadarPillProps) {
   const ar = locale === "ar";
-  const readyProviders = providerHealth.filter((p) => p.ready !== false);
+  const readyProviders = filterActivatedProviders(providerHealth, unifiedModelController);
   const healthyCount =
     stats?.healthyProviders ??
     readyProviders.filter((p) => p.status !== "blocked").length;
@@ -40,8 +56,8 @@ export function SmartHarnessRadarPill({
         : "cc-radar-healthy";
 
   const titleText = ar
-    ? `رادار الأرصدة: ${healthyCount}/${totalCount} مزوّد جاهز · توفير ${conserveCount} · فائض ${redeemCount} · تبديل حسابات ${rotateCount}`
-    : `Quota radar: ${healthyCount}/${totalCount} ready · conserve ${conserveCount} · redeem ${redeemCount} · rotations ${rotateCount}`;
+    ? `رادار الأرصدة: ${healthyCount}/${totalCount} مزوّد مفعّل جاهز، توفير ${conserveCount}، فائض ${redeemCount}، تبديل حسابات ${rotateCount}`
+    : `Quota radar: ${healthyCount}/${totalCount} active ready, conserve ${conserveCount}, redeem ${redeemCount}, rotations ${rotateCount}`;
 
   return (
     <button
@@ -75,6 +91,7 @@ export function SmartHarnessRadarPill({
 type SmartHarnessKpiStripProps = {
   stats?: SmartHarnessStats;
   providerHealth: readonly ProviderHealthEntry[];
+  unifiedModelController?: UnifiedModelControllerState;
   locale: "ar" | "en";
 };
 
@@ -84,10 +101,11 @@ type SmartHarnessKpiStripProps = {
 export function SmartHarnessKpiStrip({
   stats,
   providerHealth,
+  unifiedModelController,
   locale,
 }: SmartHarnessKpiStripProps) {
   const ar = locale === "ar";
-  const readyProviders = providerHealth.filter((p) => p.ready !== false);
+  const readyProviders = filterActivatedProviders(providerHealth, unifiedModelController);
   const healthyCount =
     stats?.healthyProviders ??
     readyProviders.filter((p) => p.status !== "blocked").length;
@@ -95,7 +113,7 @@ export function SmartHarnessKpiStrip({
 
   const cards = [
     {
-      label: ar ? "مزوّدون جاهزون" : "Healthy providers",
+      label: ar ? "مزوّدون مفعّلون جاهزون" : "Active providers ready",
       value: `${healthyCount}/${totalCount}`,
       tone: healthyCount === totalCount && totalCount > 0 ? "good" : healthyCount > 0 ? "warn" : "danger",
     },

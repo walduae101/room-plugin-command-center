@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, waitFor } from "@testing-library/react";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { CommandCenterDb } from "../src/server/db";
@@ -36,10 +36,19 @@ import {
   ensureProjectGmThread,
   handleThreadEvent,
   migrateLegacyDependencyHolds,
+  reconcileActiveWorkersWithModelController,
   rotateStaleGmThreadsIfIdle,
   spawnGmThreadWithFailover,
   spawnWithSmartFailover,
+  switchAgentModelMidWork,
 } from "../src/server/orchestrator";
+import {
+  buildSafeGeneralSettingsUpdate,
+  formatUnifiedModelControllerForPrompt,
+  resolveEffectivePrioritySlots,
+  syncUnifiedModelController,
+} from "../src/server/unified-model-controller";
+import { formatGmInstructions } from "../src/shared/model";
 import {
   DEFAULT_ALL_PROJECTS_GM_DEFAULT,
   DEFAULT_SMART_HARNESS_POLICY,
@@ -1602,5 +1611,464 @@ describe("v1.0.7 — Healthy-first custom pool, GM-hired auto mode, spawn gate &
     expect(spawned).toHaveLength(1);
     expect(spawned[0]?.providerId).toBe("claude-code");
     expect(db.getAgentSeatThread(hired.seat.id, "proj_seat_fail")?.threadId).toBe("thr_rotated_claude");
+  });
+});
+
+describe("v1.0.8 — Unified Model Controller, Cloudroom active agents, editable priority & dual Cloudroom Credits toggles", () => {
+  beforeEach(() => {
+    cleanup();
+  });
+  afterEach(() => {
+    cleanup();
+    clearAccountTelemetryStateForTest();
+    clearProviderHealthRotationCooldowns();
+    vi.restoreAllMocks();
+  });
+
+  function makeLiveConfig(overrides?: {
+    defaultProviderId?: string | null;
+    hiddenProviderIds?: string[];
+    customProviderOrder?: string[];
+  }) {
+    return {
+      generalSettings: {
+        showKeyboardHints: true,
+        steerActiveThreadOnEnter: false,
+        showDiagnosticEvents: false,
+        defaultProviderId: overrides?.defaultProviderId ?? "codex",
+        collapseFinishedTurns: true,
+        streamerMode: false,
+        telemetryEnabled: true,
+        commandGuardEnabled: false,
+        systemPromptEnabled: true,
+        bugReportsEnabled: true,
+        macCommandReviewEnabled: false,
+        agentQuestionsEnabled: true,
+        stripAiCoAuthorsEnabled: true,
+        autoSaveUploadsToCloud: true,
+        cloudroomInferenceEnabled: true,
+        liteMode: false,
+        codexContextWindow: null,
+        neverStopEnabled: true,
+        neverStopModel: "cloudroom/gemini-4-neon",
+        neverStopAutoReturn: true,
+        providerAutoUpdate: ["codex", "claude-code", "acp-antigravity", "uncensored"],
+        hiddenProviderIds: overrides?.hiddenProviderIds ?? [
+          "pi",
+          "acp-opencode",
+          "cloudroom-agent",
+          "acp-cline",
+          "acp-agent-zero",
+        ],
+        customProviderOrder: overrides?.customProviderOrder ?? [
+          "codex",
+          "claude-code",
+          "acp-antigravity",
+          "uncensored",
+          "cloudroom-agent",
+          "pi",
+          "acp-opencode",
+          "acp-cline",
+          "acp-agent-zero",
+        ],
+        managedBranchPrefix: "room/",
+        machineServerUrl: null,
+        machineGitCredentialsEnabled: true,
+        defaultMachineAccess: null,
+        providerCompletedTurnDisplay: {},
+        providerOrder: [],
+        showUnhandledProviderEvents: false,
+      },
+    };
+  }
+
+  it("shows ONLY activated Cloudroom agents in exact order and counts stats strictly over active agents", async () => {
+    const db = createTestDb();
+    const now = Date.now();
+    db.upsertProviderHealth({ providerId: "codex", displayName: "Codex", status: "blocked", usedPercent: 100, resetsAtMs: now + 86_400_000, ready: true });
+    db.upsertProviderHealth({ providerId: "claude-code", displayName: "Claude Code", status: "allowed", usedPercent: 2, ready: true });
+    db.upsertProviderHealth({ providerId: "acp-antigravity", displayName: "Antigravity", status: "allowed", usedPercent: 40, ready: true });
+    db.upsertProviderHealth({ providerId: "uncensored", displayName: "Uncensored", status: "allowed", usedPercent: 0, creditsRemaining: 178600, creditsLimit: 178600, ready: true });
+    db.upsertProviderHealth({ providerId: "pi", displayName: "Pi", status: "allowed", ready: true });
+    db.upsertProviderHealth({ providerId: "acp-opencode", displayName: "opencode", status: "allowed", ready: true });
+    db.upsertProviderHealth({ providerId: "cloudroom-agent", displayName: "Cloudroom", status: "allowed", creditsRemaining: 178600, creditsLimit: 178600, ready: true });
+
+    const { room } = makeFakeRoom();
+    (room.sdk.system as unknown as { config: () => Promise<unknown> }).config = vi.fn(async () =>
+      makeLiveConfig(),
+    );
+    (room.sdk.system as unknown as { updateGeneralSettings: () => Promise<unknown> }).updateGeneralSettings = vi.fn(async () => ({}));
+
+    const ctrl = await syncUnifiedModelController(room, db, { now });
+    expect(ctrl.cloudroomConfigSynced).toBe(true);
+    expect(ctrl.activeCloudroomProviderIds).toEqual([
+      "codex",
+      "claude-code",
+      "acp-antigravity",
+      "uncensored",
+    ]);
+    const stats = db.getSmartHarnessStats();
+    expect(stats.totalProviders).toBe(4);
+    expect(stats.healthyProviders).toBe(3);
+
+    const view = renderSlot(
+      {
+        component: () => (
+          <SmartHarnessPanel
+            policy={db.getSmartHarnessPolicy()}
+            stats={stats}
+            providerHealth={db.listProviderHealth()}
+            unifiedModelController={ctrl}
+            locale="ar"
+          />
+        ),
+      },
+      {},
+      { rpc: { updateSmartHarnessPolicy: vi.fn(), refreshProviderTelemetry: vi.fn(), switchProviderAccount: vi.fn() } },
+    );
+
+    const cards = Array.from(
+      view.container.querySelectorAll(".cc-harness-provider-pill .cc-item-title"),
+    ).map((el) => el.textContent?.trim());
+    expect(cards).toEqual(["Codex", "Claude Code", "Antigravity", "Uncensored"]);
+    expect(view.container.textContent).not.toContain("opencode");
+    expect(view.container.textContent).not.toContain("Agent Zero");
+    view.unmount();
+  });
+
+  it("supports user-editable priorityOrder across router, critic, and UI Move Up/Down buttons", async () => {
+    const db = createTestDb();
+    const now = Date.now();
+    db.upsertProviderHealth({ providerId: "codex", displayName: "Codex", status: "allowed", usedPercent: 5, ready: true });
+    db.upsertProviderHealth({ providerId: "claude-code", displayName: "Claude Code", status: "allowed", usedPercent: 5, ready: true });
+    db.upsertProviderHealth({
+      providerId: "acp-antigravity",
+      displayName: "Antigravity",
+      status: "allowed",
+      usedPercent: 10,
+      ready: true,
+      windows: normalizeQuotaWindows(
+        [
+          { label: "Weekly limit", usedPercent: 10, resetsAt: now + 86_400_000 },
+          { label: "Weekly · 3P", usedPercent: 5, resetsAt: now + 86_400_000 },
+        ],
+        now,
+      ),
+    });
+
+    db.setSmartHarnessPolicy({
+      priorityOrder: ["acp-antigravity:3p", "claude-code", "codex"],
+    });
+
+    const pick = selectAdaptiveModelCandidates(db, {
+      seatId: "seat_builder",
+      projectId: "proj_prio",
+      riskLevel: "high",
+      attemptIndex: 0,
+    });
+    expect(pick.candidates[0]?.providerId).toBe("acp-antigravity");
+    expect(pick.candidates[0]?.model).toMatch(/opus/i);
+
+    const criticCands = buildAiServiceModelCandidates(db);
+    expect(criticCands[0]?.fullModel).toBe("acp-antigravity/claude-opus-5-5");
+
+    const updateSmartHarnessPolicy = vi.fn(async (raw: unknown) => {
+      const { policy } = raw as { policy: Record<string, unknown> };
+      const next = db.setSmartHarnessPolicy(policy);
+      return { policy: next, snapshot: { ...emptyBoardSnapshot(), smartHarnessPolicy: next } };
+    });
+
+    const view = renderSlot(
+      {
+        component: () => (
+          <SmartHarnessPanel
+            policy={db.getSmartHarnessPolicy()}
+            providerHealth={db.listProviderHealth()}
+            unifiedModelController={{
+              cloudroomConfigSynced: true,
+              activeCloudroomProviderIds: ["codex", "claude-code", "acp-antigravity", "uncensored"],
+              hiddenCloudroomProviderIds: ["acp-opencode"],
+              plannedPrimaryProviderId: "acp-antigravity",
+              cloudroomDefaultProviderId: "acp-antigravity",
+              effectiveProviderId: "acp-antigravity",
+              effectiveSlotId: "acp-antigravity:3p",
+              effectiveModel: "claude-opus-5-5",
+              fallbackActive: false,
+              fallbackReason: "",
+              managedCloudroomDefault: true,
+              lastSyncedAt: now,
+              lastCloudroomDefaultSyncAt: now,
+            }}
+            locale="en"
+          />
+        ),
+      },
+      {},
+      { rpc: { updateSmartHarnessPolicy, refreshProviderTelemetry: vi.fn(), switchProviderAccount: vi.fn() } },
+    );
+
+    const moveUpClaude = view.getByRole("button", { name: /Move Claude \(Claude Code\) up/i });
+    fireEvent.click(moveUpClaude);
+    await waitFor(() => {
+      expect(updateSmartHarnessPolicy).toHaveBeenCalledWith({
+        policy: { priorityOrder: ["claude-code", "acp-antigravity:3p", "codex"] },
+      });
+    });
+    view.unmount();
+  });
+
+  it("enforces separate Cloudroom Credits toggles for Cloud agents and Uncensored agents", async () => {
+    const db = createTestDb();
+    const now = Date.now();
+    db.syncProjects([{ id: "proj_dual_credits", name: "DualCredits", kind: "standard" }]);
+    db.upsertProviderHealth({ providerId: "codex", status: "blocked", usedPercent: 100, resetsAtMs: now + 86_400_000, ready: true });
+    db.upsertProviderHealth({ providerId: "cloudroom-agent", displayName: "Cloudroom", status: "allowed", creditsRemaining: 100000, creditsLimit: 100000, ready: true, enabledInCloudroom: false });
+    db.upsertProviderHealth({ providerId: "uncensored", displayName: "Uncensored", status: "allowed", creditsRemaining: 100000, creditsLimit: 100000, ready: true, enabledInCloudroom: true });
+
+    // Default: Cloud agents OFF, Uncensored ON
+    expect(resolveEffectivePrioritySlots(db).some((s) => s.providerId === "cloudroom-agent")).toBe(false);
+    expect(resolveEffectivePrioritySlots(db, { requireUncensored: true }).map((s) => s.providerId)).toEqual(["uncensored"]);
+
+    // Turn Uncensored OFF -> blocked from safety refusal escalation
+    db.setSmartHarnessPolicy({ allowCloudCreditsForUncensored: false });
+    expect(resolveEffectivePrioritySlots(db, { requireUncensored: true })).toEqual([]);
+
+    // Turn Cloud agents ON -> permitted as fallback even if hidden in Cloudroom Harness
+    db.setSmartHarnessPolicy({ allowCloudCreditsForStandardTasks: true });
+    expect(resolveEffectivePrioritySlots(db).some((s) => s.providerId === "cloudroom-agent")).toBe(true);
+
+    const updateSmartHarnessPolicy = vi.fn(async (raw: unknown) => {
+      const { policy } = raw as { policy: Record<string, unknown> };
+      const next = db.setSmartHarnessPolicy(policy);
+      return { policy: next, snapshot: { ...emptyBoardSnapshot(), smartHarnessPolicy: next } };
+    });
+
+    const view = renderSlot(
+      {
+        component: () => (
+          <SmartHarnessPanel
+            policy={db.getSmartHarnessPolicy()}
+            providerHealth={db.listProviderHealth()}
+            locale="ar"
+          />
+        ),
+      },
+      {},
+      { rpc: { updateSmartHarnessPolicy, refreshProviderTelemetry: vi.fn(), switchProviderAccount: vi.fn() } },
+    );
+    expect(view.container.querySelectorAll('[role="switch"]').length).toBeGreaterThanOrEqual(4);
+
+    const cloudToggle = view.getByRole("switch", { name: /السماح برصيد Cloudroom للوكلاء السحابيين/i });
+    const uncToggle = view.getByRole("switch", { name: /السماح برصيد Cloudroom للوكلاء غير الخاضعين للرقابة/i });
+    fireEvent.click(cloudToggle);
+    fireEvent.click(uncToggle);
+    await waitFor(() => {
+      expect(updateSmartHarnessPolicy).toHaveBeenCalledWith({
+        policy: { allowCloudCreditsForStandardTasks: false },
+      });
+      expect(updateSmartHarnessPolicy).toHaveBeenCalledWith({
+        policy: { allowCloudCreditsForUncensored: true },
+      });
+    });
+    view.unmount();
+  });
+
+  it("syncs Cloudroom global defaultProviderId for + New Thread (stripping liteMode) and restores primary on recovery", async () => {
+    const db = createTestDb();
+    const now = Date.now();
+    db.upsertProviderHealth({ providerId: "codex", status: "blocked", usedPercent: 100, resetsAtMs: now + 86_400_000, ready: true });
+    db.upsertProviderHealth({ providerId: "claude-code", status: "allowed", usedPercent: 2, ready: true });
+    db.upsertProviderHealth({ providerId: "acp-antigravity", status: "allowed", usedPercent: 30, ready: true });
+    db.upsertProviderHealth({ providerId: "uncensored", status: "allowed", usedPercent: 0, ready: true });
+
+    const savedPayloads: Array<Record<string, unknown>> = [];
+    const { room } = makeFakeRoom();
+    let currentDefault = "codex";
+    (room.sdk.system as unknown as { config: () => Promise<unknown> }).config = vi.fn(async () =>
+      makeLiveConfig({ defaultProviderId: currentDefault }),
+    );
+    (room.sdk.system as unknown as { updateGeneralSettings: (p: Record<string, unknown>) => Promise<unknown> }).updateGeneralSettings = vi.fn(
+      async (p: Record<string, unknown>) => {
+        savedPayloads.push(p);
+        currentDefault = String(p.defaultProviderId ?? "");
+        return p;
+      },
+    );
+
+    const safePayload = buildSafeGeneralSettingsUpdate(
+      makeLiveConfig({ defaultProviderId: "codex" }).generalSettings,
+      { defaultProviderId: "claude-code" },
+    );
+    expect(safePayload).not.toBeNull();
+    expect("liteMode" in safePayload!).toBe(false);
+
+    // Codex exhausted -> Cloudroom + New Thread immediately switches to claude-code
+    const s1 = await syncUnifiedModelController(room, db, { now });
+    expect(s1.fallbackActive).toBe(true);
+    expect(s1.effectiveProviderId).toBe("claude-code");
+    expect(savedPayloads).toHaveLength(1);
+    expect(savedPayloads[0]?.defaultProviderId).toBe("claude-code");
+    expect("liteMode" in savedPayloads[0]!).toBe(false);
+
+    // Codex recovers -> Cloudroom + New Thread automatically returns to codex
+    db.upsertProviderHealth({ providerId: "codex", status: "allowed", usedPercent: 0, resetsAtMs: null, ready: true });
+    const s2 = await syncUnifiedModelController(room, db, { now: now + 60_000 });
+    expect(s2.fallbackActive).toBe(false);
+    expect(s2.effectiveProviderId).toBe("codex");
+    expect(savedPayloads).toHaveLength(2);
+    expect(savedPayloads[1]?.defaultProviderId).toBe("codex");
+  });
+
+  it("exposes live Model Controller digest to GM, fails over doing workers immediately, and switches models in-place or cross-provider", async () => {
+    const db = createTestDb();
+    const now = Date.now();
+    db.syncProjects([{ id: "proj_ctrl_gm", name: "CtrlProj", kind: "standard" }]);
+    db.updateProjectProfile({
+      projectId: "proj_ctrl_gm",
+      autonomyMode: "full_autonomous",
+      status: "active",
+    });
+    db.upsertProviderHealth({ providerId: "codex", status: "blocked", usedPercent: 100, resetsAtMs: now + 86_400_000, ready: true });
+    db.upsertProviderHealth({ providerId: "claude-code", status: "allowed", usedPercent: 5, ready: true });
+    db.setUnifiedModelControllerState({
+      cloudroomConfigSynced: true,
+      activeCloudroomProviderIds: ["codex", "claude-code"],
+      plannedPrimaryProviderId: "codex",
+      effectiveProviderId: "claude-code",
+      effectiveSlotId: "claude-code",
+      effectiveModel: "claude-opus-5-5[1m]",
+      fallbackActive: true,
+    });
+
+    const digest = formatUnifiedModelControllerForPrompt(db);
+    expect(digest).toContain("Model Controller:");
+    expect(digest).toContain("claude-code");
+    expect(digest).toContain("hq_model_controller");
+    const gmPrompt = formatGmInstructions(db.getSnapshot(), "proj_ctrl_gm", "", digest);
+    expect(gmPrompt).toContain("hq_model_controller");
+    expect(gmPrompt).toContain("claude-code");
+
+    const task = db.createTask({
+      projectId: "proj_ctrl_gm",
+      title: "Fix live checkout flow",
+      assignedSeatId: "seat_builder",
+    });
+    db.updateTask(task.id, {
+      stage: "doing",
+      activeThreadId: "thr_dead_codex",
+      lastHeartbeatAt: now - 5_000, // Recent heartbeat — must NOT wait 15 min!
+    });
+
+    const spawned: Array<{ providerId?: string }> = [];
+    const updatedCalls: Array<Record<string, unknown>> = [];
+    const room = {
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      realtime: { publish: vi.fn() },
+      sdk: {
+        projects: { list: vi.fn(async () => [{ id: "proj_ctrl_gm", name: "CtrlProj", kind: "standard" }]) },
+        threads: {
+          get: vi.fn(async ({ threadId }: { threadId: string }) => {
+            if (threadId === "thr_dead_codex") {
+              return { id: threadId, status: "idle", providerId: "codex", lastTurnModel: "gpt-6.3-astra", archivedAt: null, deletedAt: null };
+            }
+            return { id: threadId, status: "idle", providerId: "claude-code", lastTurnModel: "claude-sonnet-5", archivedAt: null, deletedAt: null };
+          }),
+          spawn: vi.fn(async (args: { providerId?: string }) => {
+            spawned.push(args);
+            return { id: `thr_switched_${spawned.length}`, environmentId: "env_1" };
+          }),
+          update: vi.fn(async (args: Record<string, unknown>) => {
+            updatedCalls.push(args);
+            return args;
+          }),
+          archive: vi.fn(async () => undefined),
+          stop: vi.fn(async () => undefined),
+          send: vi.fn(async () => undefined),
+          output: vi.fn(async () => ({ output: "" })),
+          interactions: { list: vi.fn(async () => []) },
+        },
+        plugins: { callRpc: vi.fn(async () => null) },
+        system: {
+          providerStates: vi.fn(async () => ({ providers: [] })),
+          usageLimits: vi.fn(async () => ({})),
+          config: vi.fn(async () => makeLiveConfig()),
+          updateGeneralSettings: vi.fn(async () => ({})),
+        },
+        providers: { models: vi.fn(async () => ({})), list: vi.fn(async () => []) },
+        cloudroom: { status: vi.fn(async () => ({ ready: true, planUsage: null })) },
+      },
+    } as unknown as RoomPluginApi;
+
+    const switched = await reconcileActiveWorkersWithModelController(room, db, now);
+    expect(switched).toEqual([task.id]);
+    expect(spawned[0]?.providerId).toBe("claude-code");
+
+    // In-place switch when staying on claude-code
+    const inPlace = await switchAgentModelMidWork(room, db, {
+      projectId: "proj_ctrl_gm",
+      taskId: task.id,
+      providerId: "claude-code",
+      model: "claude-opus-5-5[1m]",
+      reasoningLevel: "high",
+      mode: "specific",
+    });
+    expect(inPlace.ok).toBe(true);
+    expect(inPlace.method).toBe("in_place_update");
+    expect(updatedCalls).toHaveLength(1);
+    expect(updatedCalls[0]?.model).toBe("claude-opus-5-5[1m]");
+
+    // Cross-provider switch on seat thread
+    db.upsertProviderHealth({ providerId: "acp-antigravity", status: "allowed", usedPercent: 10, ready: true });
+    db.setAgentSeatThread("seat_qa", "proj_ctrl_gm", "thr_dead_codex", null);
+    const rotated = await switchAgentModelMidWork(room, db, {
+      projectId: "proj_ctrl_gm",
+      seatId: "seat_qa",
+      providerId: "acp-antigravity",
+      model: "claude-opus-5-5",
+      mode: "specific",
+    });
+    expect(rotated.ok).toBe(true);
+    expect(rotated.method).toBe("provider_rotation");
+    expect(rotated.threadId).toMatch(/^thr_switched_/);
+  });
+
+  it("keeps provider ready=true when providerStates temporarily reports unknown alongside live quota/account evidence", async () => {
+    const db = createTestDb();
+    const now = Date.now();
+    const savedDefaults: string[] = [];
+    const { room } = makeFakeRoom({
+      providerStates: vi.fn(async () => ({
+        providers: [
+          { providerId: "codex", displayName: "Codex", status: "ready" },
+          { providerId: "claude-code", displayName: "Claude Code", status: "unknown" },
+        ],
+      })),
+      usageLimits: vi.fn(async () => ({
+        codex: {
+          status: "ok",
+          windows: [{ label: "Weekly limit", usedPercent: 100, resetsAt: now + 86_400_000 }],
+        },
+        "claude-code": {
+          status: "ok",
+          windows: [{ label: "Weekly limit", usedPercent: 3, resetsAt: now + 26 * 3_600_000 }],
+        },
+      })),
+    });
+    (room.sdk.system as unknown as { config: () => Promise<unknown> }).config = vi.fn(async () =>
+      makeLiveConfig({ defaultProviderId: "codex" }),
+    );
+    (room.sdk.system as unknown as { updateGeneralSettings: (p: Record<string, unknown>) => Promise<unknown> }).updateGeneralSettings = vi.fn(
+      async (p: Record<string, unknown>) => {
+        savedDefaults.push(String(p.defaultProviderId ?? ""));
+        return p;
+      },
+    );
+
+    const tel = await refreshProviderTelemetry(room, db, { force: true, now });
+    const cc = db.listProviderHealth().find((h) => h.providerId === "claude-code")!;
+    expect(cc.ready).toBe(true);
+    expect(tel.readyProviderIds).toContain("claude-code");
+    expect(db.getUnifiedModelControllerState().effectiveProviderId).toBe("claude-code");
+    expect(savedDefaults).toEqual(["claude-code"]);
   });
 });

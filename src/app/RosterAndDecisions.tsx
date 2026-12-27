@@ -22,6 +22,7 @@ import {
   type SmartHarnessPolicy,
   type SmartHarnessStats,
   type TastePreference,
+  type UnifiedModelControllerState,
 } from "../shared/ui-model";
 import {
   CC_SOUND_SAMPLES,
@@ -46,6 +47,7 @@ type RosterAndDecisionsProps = {
   providerHealth?: readonly ProviderHealthEntry[];
   smartHarnessPolicy?: SmartHarnessPolicy;
   smartHarnessStats?: SmartHarnessStats;
+  unifiedModelController?: UnifiedModelControllerState;
   allProjectsGmDefault?: AllProjectsGmDefaultConfig;
   providerTelemetryUpdatedAt?: number | null;
   locale: "ar" | "en";
@@ -94,6 +96,7 @@ export function RosterAndDecisions({
   providerHealth = [],
   smartHarnessPolicy,
   smartHarnessStats,
+  unifiedModelController,
   allProjectsGmDefault,
   providerTelemetryUpdatedAt = null,
   locale,
@@ -390,6 +393,7 @@ export function RosterAndDecisions({
             policy={smartHarnessPolicy}
             stats={smartHarnessStats}
             providerHealth={providerHealth}
+            unifiedModelController={unifiedModelController}
             updatedAt={providerTelemetryUpdatedAt}
             locale={locale}
           />

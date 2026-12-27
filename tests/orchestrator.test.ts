@@ -220,7 +220,7 @@ describe("Executive GM & pipeline orchestrator", () => {
         pluginMetadata: { boardRole: "gm", version: 2 },
       }),
     );
-    expect(GM_TOOL_NAMES.length).toBe(22);
+    expect(GM_TOOL_NAMES.length).toBe(23);
     expect(gmCfg.tools.map((t) => t.name).sort()).toEqual([...GM_TOOL_NAMES].sort());
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_team_status");
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_read_agent_chat");
@@ -243,7 +243,7 @@ describe("Executive GM & pipeline orchestrator", () => {
         pluginMetadata: { boardRole: "project_gm", projectId: "proj_alpha", version: 4 },
       }),
     );
-    expect(PROJECT_GM_TOOL_NAMES.length).toBe(16);
+    expect(PROJECT_GM_TOOL_NAMES.length).toBe(17);
     expect(projectGmCfg.tools.map((t) => t.name).sort()).toEqual(
       [...PROJECT_GM_TOOL_NAMES].sort(),
     );

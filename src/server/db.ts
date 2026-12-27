@@ -11,6 +11,7 @@ import {
   DEFAULT_PIPELINE_TEMPLATES,
   DEFAULT_PROJECT_BUDGET_POLICY,
   DEFAULT_SMART_HARNESS_POLICY,
+  DEFAULT_UNIFIED_MODEL_CONTROLLER_STATE,
   MAX_ACTIVE_PROJECT_SEATS,
   clampPct,
   classifyTaskRisk,
@@ -108,6 +109,7 @@ import {
   type TaskTournamentState,
   type TastePreference,
   type ThreadVisibility,
+  type UnifiedModelControllerState,
 } from "../shared/model";
 
 const LEGACY_KV_KEY = "state:v1";
@@ -680,6 +682,8 @@ export class CommandCenterDb {
     this.ensureColumn("provider_health", "ready", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("provider_health", "source", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("provider_health", "accounts_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("provider_health", "enabled_in_cloudroom", "INTEGER NOT NULL DEFAULT 1");
+    this.ensureColumn("provider_health", "picker_order", "INTEGER");
 
     // Idempotent cleanup: ensure already-done tasks never keep stale unfinished subtasks.
     this.db.exec(`
@@ -3540,6 +3544,91 @@ export class CommandCenterDb {
     return next;
   }
 
+  getUnifiedModelControllerState(): UnifiedModelControllerState {
+    const row = this.db
+      .prepare("SELECT value FROM board_meta WHERE key = 'unified_model_controller_state' LIMIT 1")
+      .get() as { value: string } | undefined;
+    if (!row?.value) {
+      return {
+        ...DEFAULT_UNIFIED_MODEL_CONTROLLER_STATE,
+        activeCloudroomProviderIds: [],
+        hiddenCloudroomProviderIds: [],
+      };
+    }
+    try {
+      const parsed = JSON.parse(row.value) as Partial<UnifiedModelControllerState>;
+      return {
+        cloudroomConfigSynced: Boolean(parsed.cloudroomConfigSynced),
+        activeCloudroomProviderIds: Array.isArray(parsed.activeCloudroomProviderIds)
+          ? parsed.activeCloudroomProviderIds.filter((x): x is string => typeof x === "string")
+          : [],
+        hiddenCloudroomProviderIds: Array.isArray(parsed.hiddenCloudroomProviderIds)
+          ? parsed.hiddenCloudroomProviderIds.filter((x): x is string => typeof x === "string")
+          : [],
+        plannedPrimaryProviderId:
+          typeof parsed.plannedPrimaryProviderId === "string"
+            ? parsed.plannedPrimaryProviderId
+            : null,
+        cloudroomDefaultProviderId:
+          typeof parsed.cloudroomDefaultProviderId === "string"
+            ? parsed.cloudroomDefaultProviderId
+            : null,
+        effectiveProviderId:
+          typeof parsed.effectiveProviderId === "string" ? parsed.effectiveProviderId : null,
+        effectiveSlotId:
+          typeof parsed.effectiveSlotId === "string" ? parsed.effectiveSlotId : null,
+        effectiveModel:
+          typeof parsed.effectiveModel === "string" ? parsed.effectiveModel : null,
+        fallbackActive: Boolean(parsed.fallbackActive),
+        fallbackReason: typeof parsed.fallbackReason === "string" ? parsed.fallbackReason.slice(0, 240) : "",
+        managedCloudroomDefault: Boolean(parsed.managedCloudroomDefault),
+        lastSyncedAt:
+          typeof parsed.lastSyncedAt === "number" && Number.isFinite(parsed.lastSyncedAt)
+            ? parsed.lastSyncedAt
+            : null,
+        lastCloudroomDefaultSyncAt:
+          typeof parsed.lastCloudroomDefaultSyncAt === "number" &&
+          Number.isFinite(parsed.lastCloudroomDefaultSyncAt)
+            ? parsed.lastCloudroomDefaultSyncAt
+            : null,
+      };
+    } catch {
+      return {
+        ...DEFAULT_UNIFIED_MODEL_CONTROLLER_STATE,
+        activeCloudroomProviderIds: [],
+        hiddenCloudroomProviderIds: [],
+      };
+    }
+  }
+
+  setUnifiedModelControllerState(
+    patch: Partial<UnifiedModelControllerState>,
+  ): UnifiedModelControllerState {
+    const current = this.getUnifiedModelControllerState();
+    const next: UnifiedModelControllerState = {
+      ...current,
+      ...patch,
+      activeCloudroomProviderIds:
+        patch.activeCloudroomProviderIds !== undefined
+          ? [...new Set(patch.activeCloudroomProviderIds.filter((x) => typeof x === "string" && x.trim()))].slice(0, 40)
+          : current.activeCloudroomProviderIds,
+      hiddenCloudroomProviderIds:
+        patch.hiddenCloudroomProviderIds !== undefined
+          ? [...new Set(patch.hiddenCloudroomProviderIds.filter((x) => typeof x === "string" && x.trim()))].slice(0, 40)
+          : current.hiddenCloudroomProviderIds,
+      fallbackReason:
+        patch.fallbackReason !== undefined
+          ? patch.fallbackReason.slice(0, 240)
+          : current.fallbackReason,
+    };
+    this.db
+      .prepare(
+        "INSERT INTO board_meta (key, value) VALUES ('unified_model_controller_state', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(JSON.stringify(next));
+    return next;
+  }
+
   getProviderTelemetryUpdatedAt(): number | null {
     const row = this.db
       .prepare("SELECT value FROM board_meta WHERE key = 'provider_telemetry_updated_at' LIMIT 1")
@@ -3720,6 +3809,8 @@ export class CommandCenterDb {
     creditsLimit?: number | null;
     displayName?: string;
     ready?: boolean;
+    enabledInCloudroom?: boolean;
+    pickerOrder?: number | null;
     source?: string;
     accounts?: ProviderAccountQuota[];
   }): ProviderHealthEntry {
@@ -3787,6 +3878,20 @@ export class CommandCenterDb {
         : prevRow?.ready !== undefined
           ? Number(prevRow.ready) !== 0
           : true;
+    const enabledInCloudroom =
+      input.enabledInCloudroom !== undefined
+        ? input.enabledInCloudroom
+        : prevRow?.enabled_in_cloudroom !== undefined && prevRow?.enabled_in_cloudroom !== null
+          ? Number(prevRow.enabled_in_cloudroom) !== 0
+          : true;
+    const pickerOrder =
+      input.pickerOrder !== undefined
+        ? input.pickerOrder !== null && Number.isFinite(input.pickerOrder)
+          ? Math.round(input.pickerOrder)
+          : null
+        : prevRow?.picker_order !== undefined && prevRow?.picker_order !== null
+          ? Number(prevRow.picker_order)
+          : null;
     const source =
       input.source !== undefined
         ? input.source.slice(0, 60)
@@ -3809,8 +3914,8 @@ export class CommandCenterDb {
       .prepare(
         `INSERT INTO provider_health
           (provider_id, status, used_percent, resets_at_ms, reason, updated_at,
-           windows_json, pacing_regime, credits_remaining, credits_limit, display_name, ready, source, accounts_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           windows_json, pacing_regime, credits_remaining, credits_limit, display_name, ready, source, accounts_json, enabled_in_cloudroom, picker_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(provider_id) DO UPDATE SET
            status = excluded.status,
            used_percent = excluded.used_percent,
@@ -3824,7 +3929,9 @@ export class CommandCenterDb {
            display_name = excluded.display_name,
            ready = excluded.ready,
            source = excluded.source,
-           accounts_json = excluded.accounts_json`,
+           accounts_json = excluded.accounts_json,
+           enabled_in_cloudroom = excluded.enabled_in_cloudroom,
+           picker_order = excluded.picker_order`,
       )
       .run(
         providerId,
@@ -3841,6 +3948,8 @@ export class CommandCenterDb {
         ready ? 1 : 0,
         source,
         JSON.stringify(accounts),
+        enabledInCloudroom ? 1 : 0,
+        pickerOrder,
       );
     const now = Date.now();
     const hoursLeft =
@@ -3862,6 +3971,8 @@ export class CommandCenterDb {
       creditsLimit,
       ...(displayName ? { displayName } : {}),
       ready,
+      enabledInCloudroom,
+      pickerOrder,
       ...(source ? { source } : {}),
       accounts,
       activeAccountId: activeAcc?.id ?? null,
@@ -3872,7 +3983,9 @@ export class CommandCenterDb {
   listProviderHealth(): ProviderHealthEntry[] {
     const now = Date.now();
     const rows = this.db
-      .prepare("SELECT * FROM provider_health ORDER BY provider_id ASC")
+      .prepare(
+        "SELECT * FROM provider_health ORDER BY CASE WHEN picker_order IS NULL THEN 9999 ELSE picker_order END ASC, provider_id ASC",
+      )
       .all() as Record<string, unknown>[];
     return rows.map((r) => {
       const usedPercent =
@@ -3994,6 +4107,14 @@ export class CommandCenterDb {
             : Number(r.credits_limit),
         ...(displayName ? { displayName } : {}),
         ready: r.ready === undefined ? true : Number(r.ready) !== 0,
+        enabledInCloudroom:
+          r.enabled_in_cloudroom === undefined || r.enabled_in_cloudroom === null
+            ? true
+            : Number(r.enabled_in_cloudroom) !== 0,
+        pickerOrder:
+          r.picker_order === undefined || r.picker_order === null
+            ? null
+            : Number(r.picker_order),
         ...(source ? { source } : {}),
         accounts,
         activeAccountId: activeAcc?.id ?? null,
@@ -4709,8 +4830,9 @@ export class CommandCenterDb {
       )
       .get(since24h) as { cnt?: number } | undefined;
 
+    const ctrlSynced = this.getUnifiedModelControllerState().cloudroomConfigSynced;
     const providers = (providerHealthList ?? this.listProviderHealth()).filter(
-      (p) => p.ready !== false,
+      (p) => p.ready !== false && (!ctrlSynced || p.enabledInCloudroom !== false),
     );
     const healthyProviders = providers.filter((p) => p.status !== "blocked").length;
     const conserveDowngrades =
@@ -5353,6 +5475,7 @@ export class CommandCenterDb {
       providerHealth,
       smartHarnessPolicy: this.getSmartHarnessPolicy(),
       smartHarnessStats: this.getSmartHarnessStats(providerHealth),
+      unifiedModelController: this.getUnifiedModelControllerState(),
       allProjectsGmDefault: this.getAllProjectsGmDefault(),
       providerTelemetryUpdatedAt: this.getProviderTelemetryUpdatedAt(),
       executiveBriefs,

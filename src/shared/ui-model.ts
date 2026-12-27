@@ -713,10 +713,44 @@ export type ProviderHealthEntry = {
   creditsLimit?: number | null;
   displayName?: string;
   ready?: boolean;
+  enabledInCloudroom?: boolean;
+  pickerOrder?: number | null;
   source?: string;
   accounts?: ProviderAccountQuota[];
   activeAccountId?: string | null;
   activeAccountLabel?: string | null;
+};
+
+export type UnifiedModelControllerState = {
+  cloudroomConfigSynced: boolean;
+  activeCloudroomProviderIds: string[];
+  hiddenCloudroomProviderIds: string[];
+  plannedPrimaryProviderId: string | null;
+  cloudroomDefaultProviderId: string | null;
+  effectiveProviderId: string | null;
+  effectiveSlotId: string | null;
+  effectiveModel: string | null;
+  fallbackActive: boolean;
+  fallbackReason: string;
+  managedCloudroomDefault: boolean;
+  lastSyncedAt: number | null;
+  lastCloudroomDefaultSyncAt: number | null;
+};
+
+export const DEFAULT_UNIFIED_MODEL_CONTROLLER_STATE: UnifiedModelControllerState = {
+  cloudroomConfigSynced: false,
+  activeCloudroomProviderIds: [],
+  hiddenCloudroomProviderIds: [],
+  plannedPrimaryProviderId: null,
+  cloudroomDefaultProviderId: null,
+  effectiveProviderId: null,
+  effectiveSlotId: null,
+  effectiveModel: null,
+  fallbackActive: false,
+  fallbackReason: "",
+  managedCloudroomDefault: false,
+  lastSyncedAt: null,
+  lastCloudroomDefaultSyncAt: null,
 };
 
 export type SmartHarnessPrioritySlot = {
@@ -753,6 +787,9 @@ export type SmartHarnessPolicy = {
   uncensoredAfterStandardRefusals: number;
   notifyOnUncensoredAndRedeem: boolean;
   allowCloudCreditsForStandardTasks: boolean;
+  allowCloudCreditsForUncensored: boolean;
+  syncCloudroomDefaultProvider: boolean;
+  priorityOrder: string[];
 };
 
 export const DEFAULT_SMART_HARNESS_POLICY: SmartHarnessPolicy = {
@@ -769,7 +806,162 @@ export const DEFAULT_SMART_HARNESS_POLICY: SmartHarnessPolicy = {
   uncensoredAfterStandardRefusals: 2,
   notifyOnUncensoredAndRedeem: true,
   allowCloudCreditsForStandardTasks: false,
+  allowCloudCreditsForUncensored: true,
+  syncCloudroomDefaultProvider: true,
+  priorityOrder: [],
 };
+
+const PRIORITY_SLOT_ALIASES: Record<string, string> = {
+  chatgpt: "codex",
+  claude: "claude-code",
+  antigravity: "acp-antigravity:1p",
+  antigravity_opus: "acp-antigravity:3p",
+  unlimited_free: "acp-opencode",
+  cloudroom_credits: "cloudroom-agent",
+};
+
+export function normalizePrioritySlotId(raw: string): string {
+  const clean = raw.trim();
+  return PRIORITY_SLOT_ALIASES[clean] ?? clean;
+}
+
+export function prioritySlotProviderId(slotId: string): string {
+  const norm = normalizePrioritySlotId(slotId);
+  const colon = norm.indexOf(":");
+  return colon > 0 ? norm.slice(0, colon) : norm;
+}
+
+export function sanitizePriorityOrderList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const norm = normalizePrioritySlotId(item).slice(0, 64);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export function formatPrioritySlotLabel(
+  slotId: string,
+  providerHealth: readonly ProviderHealthEntry[],
+  ar: boolean,
+): string {
+  const norm = normalizePrioritySlotId(slotId);
+  if (norm === "codex") return "ChatGPT (Codex)";
+  if (norm === "claude-code") return "Claude (Claude Code)";
+  if (norm === "acp-antigravity:1p") return "Antigravity (Gemini 1P)";
+  if (norm === "acp-antigravity:3p") return "Antigravity / Opus (3P)";
+  if (norm === "acp-opencode") {
+    return ar ? "opencode (مجاني غير محدود)" : "opencode (Unlimited Free)";
+  }
+  if (norm === "cloudroom-agent") return "Cloudroom";
+  if (norm === "uncensored") return "Uncensored";
+  const pid = prioritySlotProviderId(norm);
+  const found = providerHealth.find((p) => p.providerId === pid);
+  return found?.displayName?.trim() || pid;
+}
+
+function expandProviderToPrioritySlots(providerId: string): string[] {
+  if (providerId === "acp-antigravity") {
+    return ["acp-antigravity:1p", "acp-antigravity:3p"];
+  }
+  return [providerId];
+}
+
+export function resolveDisplayPriorityOrder(
+  policy: Pick<SmartHarnessPolicy, "priorityOrder" | "allowCloudCreditsForStandardTasks">,
+  controller: Pick<
+    UnifiedModelControllerState,
+    "cloudroomConfigSynced" | "activeCloudroomProviderIds"
+  > | null | undefined,
+  providerHealth: readonly ProviderHealthEntry[],
+): string[] {
+  const healthMap = new Map(providerHealth.map((h) => [h.providerId, h]));
+  const synced = Boolean(controller?.cloudroomConfigSynced);
+  const activeSet = new Set(controller?.activeCloudroomProviderIds ?? []);
+
+  const isAllowedInStandard = (slotId: string): boolean => {
+    const pid = prioritySlotProviderId(slotId);
+    if (pid === "uncensored") return false;
+    if (pid === "cloudroom-agent" && !policy.allowCloudCreditsForStandardTasks) {
+      return false;
+    }
+    const h = healthMap.get(pid);
+    if (h?.ready === false) return false;
+    if (pid === "cloudroom-agent" && policy.allowCloudCreditsForStandardTasks) {
+      return true;
+    }
+    if (synced) {
+      if (activeSet.size > 0) return activeSet.has(pid);
+      return h ? h.enabledInCloudroom !== false : true;
+    }
+    return h ? h.enabledInCloudroom !== false : true;
+  };
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushIfValid = (rawSlot: string) => {
+    const slot = normalizePrioritySlotId(rawSlot);
+    if (!slot || seen.has(slot) || !isAllowedInStandard(slot)) return;
+    seen.add(slot);
+    out.push(slot);
+  };
+
+  if (policy.priorityOrder.length > 0) {
+    for (const raw of policy.priorityOrder) {
+      const norm = normalizePrioritySlotId(raw);
+      if (norm === "acp-antigravity") {
+        pushIfValid("acp-antigravity:1p");
+        pushIfValid("acp-antigravity:3p");
+      } else {
+        pushIfValid(norm);
+      }
+    }
+    if (synced && (controller?.activeCloudroomProviderIds.length ?? 0) > 0) {
+      for (const pid of controller!.activeCloudroomProviderIds) {
+        if (pid === "uncensored") continue;
+        if (pid === "cloudroom-agent" && !policy.allowCloudCreditsForStandardTasks) continue;
+        for (const s of expandProviderToPrioritySlots(pid)) {
+          if (s.startsWith("acp-antigravity:") && out.some((x) => x.startsWith("acp-antigravity:"))) {
+            continue;
+          }
+          pushIfValid(s);
+        }
+      }
+    }
+  } else if (synced && (controller?.activeCloudroomProviderIds.length ?? 0) > 0) {
+    for (const pid of controller!.activeCloudroomProviderIds) {
+      if (pid === "uncensored") continue;
+      if (pid === "cloudroom-agent" && !policy.allowCloudCreditsForStandardTasks) continue;
+      for (const s of expandProviderToPrioritySlots(pid)) {
+        pushIfValid(s);
+      }
+    }
+  } else {
+    for (const s of [
+      "codex",
+      "claude-code",
+      "acp-antigravity:1p",
+      "acp-antigravity:3p",
+      "acp-opencode",
+    ]) {
+      pushIfValid(s);
+    }
+  }
+
+  if (policy.allowCloudCreditsForStandardTasks && !seen.has("cloudroom-agent")) {
+    const crHealth = healthMap.get("cloudroom-agent");
+    if (crHealth?.ready !== false) {
+      out.push("cloudroom-agent");
+    }
+  }
+  return out;
+}
 
 export function sanitizeSmartHarnessPolicy(
   raw: unknown,
@@ -838,6 +1030,18 @@ export function sanitizeSmartHarnessPolicy(
       typeof obj.allowCloudCreditsForStandardTasks === "boolean"
         ? obj.allowCloudCreditsForStandardTasks
         : base.allowCloudCreditsForStandardTasks,
+    allowCloudCreditsForUncensored:
+      typeof obj.allowCloudCreditsForUncensored === "boolean"
+        ? obj.allowCloudCreditsForUncensored
+        : base.allowCloudCreditsForUncensored,
+    syncCloudroomDefaultProvider:
+      typeof obj.syncCloudroomDefaultProvider === "boolean"
+        ? obj.syncCloudroomDefaultProvider
+        : base.syncCloudroomDefaultProvider,
+    priorityOrder:
+      obj.priorityOrder !== undefined
+        ? sanitizePriorityOrderList(obj.priorityOrder)
+        : [...base.priorityOrder],
   };
 }
 
@@ -1345,6 +1549,7 @@ export type BoardSnapshot = {
   providerHealth: ProviderHealthEntry[];
   smartHarnessPolicy?: SmartHarnessPolicy;
   smartHarnessStats?: SmartHarnessStats;
+  unifiedModelController?: UnifiedModelControllerState;
   allProjectsGmDefault?: AllProjectsGmDefaultConfig;
   providerTelemetryUpdatedAt?: number | null;
   executiveBriefs: ExecutiveBrief[];
@@ -1642,6 +1847,11 @@ export function emptyBoardSnapshot(now = Date.now()): BoardSnapshot {
     },
     tasteProfile: [],
     providerHealth: [],
+    unifiedModelController: {
+      ...DEFAULT_UNIFIED_MODEL_CONTROLLER_STATE,
+      activeCloudroomProviderIds: [],
+      hiddenCloudroomProviderIds: [],
+    },
     executiveBriefs: [],
     escalations: [],
     lastWatchdogRunAt: null,

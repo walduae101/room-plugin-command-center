@@ -3003,6 +3003,7 @@ function CommandCenterPanel() {
             enabled={snapshot.smartHarnessPolicy?.enabled !== false}
             stats={snapshot.smartHarnessStats}
             providerHealth={snapshot.providerHealth}
+            unifiedModelController={snapshot.unifiedModelController}
             locale={locale}
             onOpenSettings={() => setActiveTab("settings")}
           />

@@ -10,10 +10,12 @@ import {
   healFullAutonomousProjects,
   kickAutoSwarmQueue,
   publishSnapshot,
+  reconcileActiveWorkersWithModelController,
   resolveStaleExecutiveReviews,
   rotateStaleGmThreadsIfIdle,
   verifyGoalCompletionOrContinue,
 } from "./orchestrator";
+import { syncUnifiedModelController } from "./unified-model-controller";
 import { raiseWorkerObstacle, sweepTimedOutEscalations } from "./escalations";
 import { maybeCompactThreadContext } from "./context-hygiene";
 import { checkSilentStall, handleLoopGuardIntervention } from "./loop-guard";
@@ -274,8 +276,12 @@ export async function runWatchdogSweep(
     }
   }
 
+  // 0b2. Keep Cloudroom + New Thread default provider & active worker models synced with Unified Model Controller.
+  await syncUnifiedModelController(room, db, { now }).catch(() => undefined);
+  await reconcileActiveWorkersWithModelController(room, db, now).catch(() => []);
+
   // 0c. Rotate any idle GM/Ops/seat threads whose tool fingerprint is outdated, provider is unhealthy,
-  //     or a higher-priority provider has recovered and can resume planned priority.
+  //     or a higher-priority provider has recovered / been reordered by the owner.
   const rotatedGmThreads = await rotateStaleGmThreadsIfIdle(room, db);
   if (isDisposed()) {
     return {

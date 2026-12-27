@@ -7,9 +7,7 @@ import type {
 import { getCachedCapabilities } from "./capability-registry";
 import type { CommandCenterDb } from "./db";
 import {
-  STANDARD_PROVIDER_FALLBACK_ORDER,
   computeAntigravityBucketPacing,
-  getCachedTelemetry,
   getCatalogModelsForProvider,
   isAntigravity3pModel,
   isAntigravity3pWindow,
@@ -18,6 +16,7 @@ import {
   type CatalogModelInfo,
   type ModelTier,
 } from "./provider-telemetry";
+import { resolveEffectivePrioritySlots } from "./unified-model-controller";
 
 const REASONING_LADDER = ["low", "medium", "high", "xhigh", "max"] as const;
 
@@ -242,22 +241,6 @@ function pickBestFreeUnlimitedModels(
   return [...free].sort((a, b) => rankModel(b) - rankModel(a)).slice(0, maxCount);
 }
 
-function isProviderReadyInTelemetry(
-  pid: string,
-  healthMap: Map<string, ProviderHealthEntry>,
-): boolean {
-  const h = healthMap.get(pid);
-  if (h?.ready === false) return false;
-  const telemetry = getCachedTelemetry();
-  if (telemetry && telemetry.readyProviderIds.length > 0) {
-    if (telemetry.readyProviderIds.includes(pid)) return true;
-    // Allow providers explicitly seeded as ready/healthy in DB (e.g. unit tests) only if not marked ready=false.
-    if (h) return true;
-    return false;
-  }
-  return true;
-}
-
 type PrioritySlotDef = {
   slotId: string;
   providerId: string;
@@ -268,29 +251,17 @@ type PrioritySlotDef = {
 };
 
 function resolvePrioritySlots(
-  healthMap: Map<string, ProviderHealthEntry>,
+  db: CommandCenterDb,
   requireUncensored: boolean,
-  allowCloudCreditsForStandardTasks: boolean,
 ): PrioritySlotDef[] {
-  if (requireUncensored) {
-    return [{ slotId: "uncensored", providerId: "uncensored", slotBase: 1000 }];
-  }
-  const slots: PrioritySlotDef[] = [
-    { slotId: "chatgpt", providerId: "codex", slotBase: 1000 },
-    { slotId: "claude", providerId: "claude-code", slotBase: 900 },
-    { slotId: "antigravity:1p", providerId: "acp-antigravity", slotBase: 800, bucket: "1p" },
-    { slotId: "antigravity:3p", providerId: "acp-antigravity", slotBase: 700, bucket: "3p" },
-    { slotId: "unlimited_free", providerId: "acp-opencode", slotBase: 200, freeOnly: true },
-  ];
-  if (allowCloudCreditsForStandardTasks) {
-    slots.push({
-      slotId: "cloudroom_credits",
-      providerId: "cloudroom-agent",
-      slotBase: 100,
-      cloudCreditsFallback: true,
-    });
-  }
-  return slots.filter((s) => isProviderReadyInTelemetry(s.providerId, healthMap));
+  return resolveEffectivePrioritySlots(db, { requireUncensored }).map((slot) => ({
+    slotId: slot.slotId,
+    providerId: slot.providerId,
+    slotBase: Math.max(100, 1100 - slot.rank * 100),
+    ...(slot.bucket ? { bucket: slot.bucket } : {}),
+    ...(slot.freeOnly ? { freeOnly: true } : {}),
+    ...(slot.cloudCreditsFallback ? { cloudCreditsFallback: true } : {}),
+  }));
 }
 
 export type SmartHarnessSelection = {
@@ -374,11 +345,7 @@ export function buildSmartHarnessCandidates(
       : 1
     : 0;
 
-  const slots = resolvePrioritySlots(
-    healthMap,
-    Boolean(args.requireUncensored),
-    Boolean(policy.allowCloudCreditsForStandardTasks),
-  );
+  const slots = resolvePrioritySlots(db, Boolean(args.requireUncensored));
   const scored: Array<{
     slotId: string;
     providerId: string;
@@ -955,12 +922,14 @@ export function selectCrossProviderCriticHint(
   const now = Date.now();
   const policy = db.getSmartHarnessPolicy();
   const allowCredits = Boolean(policy.allowCloudCreditsForStandardTasks);
+  const ctrlSynced = db.getUnifiedModelControllerState().cloudroomConfigSynced;
   const candidates = db
     .listProviderHealth()
     .filter((h) => {
       if (h.providerId === "uncensored") return false;
       if (!allowCredits && h.providerId === "cloudroom-agent") return false;
       if (h.ready === false) return false;
+      if (ctrlSynced && h.enabledInCloudroom === false) return false;
       if (h.providerId === builderProviderId) return false;
       if (!db.isProviderHealthy(h.providerId, now)) return false;
       if (

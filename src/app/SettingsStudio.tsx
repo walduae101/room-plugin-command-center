@@ -477,6 +477,7 @@ export function SettingsStudio({
                   providerHealth={snapshot.providerHealth}
                   smartHarnessPolicy={snapshot.smartHarnessPolicy}
                   smartHarnessStats={snapshot.smartHarnessStats}
+                  unifiedModelController={snapshot.unifiedModelController}
                   allProjectsGmDefault={snapshot.allProjectsGmDefault}
                   providerTelemetryUpdatedAt={snapshot.providerTelemetryUpdatedAt}
                   locale={locale}
@@ -507,6 +508,7 @@ export function SettingsStudio({
                 providerHealth={snapshot.providerHealth}
                 smartHarnessPolicy={snapshot.smartHarnessPolicy}
                 smartHarnessStats={snapshot.smartHarnessStats}
+                unifiedModelController={snapshot.unifiedModelController}
                 allProjectsGmDefault={snapshot.allProjectsGmDefault}
                 providerTelemetryUpdatedAt={snapshot.providerTelemetryUpdatedAt}
                 locale={locale}
@@ -545,6 +547,7 @@ export function SettingsStudio({
                 providerHealth={snapshot.providerHealth}
                 smartHarnessPolicy={snapshot.smartHarnessPolicy}
                 smartHarnessStats={snapshot.smartHarnessStats}
+                unifiedModelController={snapshot.unifiedModelController}
                 allProjectsGmDefault={snapshot.allProjectsGmDefault}
                 providerTelemetryUpdatedAt={snapshot.providerTelemetryUpdatedAt}
                 locale={locale}

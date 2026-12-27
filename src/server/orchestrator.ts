@@ -60,6 +60,10 @@ import {
   tryRotateProviderAccount,
 } from "./provider-telemetry";
 import {
+  computeDynamicPriorityRank,
+  syncUnifiedModelController,
+} from "./unified-model-controller";
+import {
   discoverHostCapabilities,
   formatCapabilitiesForPrompt,
   getCachedCapabilities,
@@ -135,6 +139,7 @@ export const GM_TOOL_NAMES = [
   "hq_team_status",
   "hq_read_agent_chat",
   "hq_message_agent",
+  "hq_model_controller",
 ] as const;
 
 export const EXECUTIVE_OPS_TOOL_NAMES = [
@@ -145,6 +150,7 @@ export const EXECUTIVE_OPS_TOOL_NAMES = [
   "hq_read_project_history",
   "hq_team_status",
   "hq_read_agent_chat",
+  "hq_model_controller",
 ] as const;
 
 export const PROJECT_GM_TOOL_NAMES = [
@@ -164,6 +170,7 @@ export const PROJECT_GM_TOOL_NAMES = [
   "hq_team_status",
   "hq_read_agent_chat",
   "hq_message_agent",
+  "hq_model_controller",
 ] as const;
 
 export const RESEARCH_ADVISOR_TOOL_NAMES = [
@@ -299,15 +306,12 @@ export function clearProviderHealthRotationCooldowns(): void {
   providerHealthRotationCooldown.clear();
 }
 
-function priorityRankForProviderModel(providerId: string, model: string): number {
-  if (providerId === "codex") return 1;
-  if (providerId === "claude-code") return 2;
-  if (providerId === "acp-antigravity") {
-    return isAntigravity3pModel(model) ? 4 : 3;
-  }
-  if (providerId === "acp-opencode") return 5;
-  if (providerId === "cloudroom-agent") return 6;
-  return 99;
+function priorityRankForProviderModel(
+  db: CommandCenterDb,
+  providerId: string,
+  model: string,
+): number {
+  return computeDynamicPriorityRank(db, providerId, model);
 }
 
 function inspectThreadProviderHealthForRotation(
@@ -334,9 +338,38 @@ function inspectThreadProviderHealthForRotation(
   const pid = (t.providerId ?? "").trim();
   const model = (t.lastTurnModel ?? t.modelOverride ?? "").trim();
   const policy = db.getSmartHarnessPolicy();
+  const ctrl = db.getUnifiedModelControllerState();
 
   if (pid === "cloudroom-agent" && !policy.allowCloudCreditsForStandardTasks) {
-    return "Migrating off Cloudroom Credits to the default zero-credit priority chain.";
+    return "Migrating off Cloudroom Credits to the configured priority chain.";
+  }
+  if (
+    ctrl.cloudroomConfigSynced &&
+    pid &&
+    !(pid === "cloudroom-agent" && policy.allowCloudCreditsForStandardTasks)
+  ) {
+    const ph = db.listProviderHealth().find((x) => x.providerId === pid);
+    if (ph?.enabledInCloudroom === false) {
+      let hasExplicitCustom = false;
+      if (targetCtx) {
+        if (targetCtx.isGm) {
+          const gmSpec = db.resolveGmExecutionSpec(
+            targetCtx.gmScope ?? "executive",
+            targetCtx.projectId ?? null,
+          );
+          hasExplicitCustom = gmSpec.choices.some((c) => c.providerId === pid);
+        } else {
+          const sSpec = db.resolveSeatExecutionSpec(
+            targetCtx.seatId,
+            targetCtx.projectId ?? null,
+          );
+          hasExplicitCustom = sSpec.choices.some((c) => c.providerId === pid);
+        }
+      }
+      if (!hasExplicitCustom) {
+        return `Provider ${pid} is disabled/hidden in Cloudroom Harness; rotating to active priority provider.`;
+      }
+    }
   }
   if (pid && !db.isProviderHealthy(pid, now)) {
     return `Provider ${pid} is currently exhausted or unavailable; rotating to next priority provider.`;
@@ -356,7 +389,7 @@ function inspectThreadProviderHealthForRotation(
     return "Previous session is in error state; rotating to a healthy priority provider.";
   }
   // Automatically return idle fallback threads back UP to the planned higher-priority provider
-  // (e.g. back to Codex Priority #1 when credits reset early or on schedule).
+  // (e.g. back to Codex Priority #1 when credits reset, or when user reorders priorityOrder).
   if (targetCtx && pid) {
     const planned = selectAdaptiveModelCandidates(db, {
       seatId: targetCtx.seatId,
@@ -367,7 +400,7 @@ function inspectThreadProviderHealthForRotation(
       gmScope: targetCtx.gmScope,
     });
     const top = planned.candidates[0];
-    const currentRank = priorityRankForProviderModel(pid, model);
+    const currentRank = priorityRankForProviderModel(db, pid, model);
     const topHealth = top
       ? db.listProviderHealth().find((x) => x.providerId === top.providerId)
       : undefined;
@@ -376,7 +409,7 @@ function inspectThreadProviderHealthForRotation(
       topHealth &&
       topHealth.ready !== false &&
       db.isProviderHealthy(top.providerId, now) &&
-      currentRank <= 6
+      currentRank < 99
     ) {
       let topHealthy = true;
       if (top.providerId === "acp-antigravity") {
@@ -394,7 +427,7 @@ function inspectThreadProviderHealthForRotation(
           if (bp.effectiveStatus === "blocked") topHealthy = false;
         }
       }
-      if (topHealthy && priorityRankForProviderModel(top.providerId, top.model) < currentRank) {
+      if (topHealthy && priorityRankForProviderModel(db, top.providerId, top.model) < currentRank) {
         return `Higher-priority provider ${top.providerId}/${top.model} is available again; returning session to planned priority.`;
       }
     }
@@ -748,6 +781,7 @@ export async function spawnWithSmartFailover(params: {
               null,
               10 * 60_000,
             );
+            void syncUnifiedModelController(room, db).catch(() => undefined);
           } else {
             // Try rotating to a healthy sibling account on the SAME provider BEFORE failing over to another provider!
             if (rotationsForChoice < 2) {
@@ -769,6 +803,7 @@ export async function spawnWithSmartFailover(params: {
               }
             }
             recordProviderCooldown(db, choice.providerId, failureKind, errStr);
+            void syncUnifiedModelController(room, db).catch(() => undefined);
           }
         } else if (failureKind === "policy_refusal") {
           // Do NOT rotate accounts on the same provider or block globally on a safety refusal.
@@ -797,6 +832,7 @@ export async function spawnWithSmartFailover(params: {
     refusedHere.size > 0 &&
     policy.safetyRefusalFallback &&
     policy.uncensoredEscalationEnabled &&
+    policy.allowCloudCreditsForUncensored &&
     (refusedHere.size >= policy.uncensoredAfterStandardRefusals || !hasHealthyStandardLeft) &&
     !candidates.some((c) => c.providerId === "uncensored")
   ) {
@@ -900,6 +936,7 @@ async function handleTaskSafetyRefusal(
   if (
     refusingProviderId !== "uncensored" &&
     policy.uncensoredEscalationEnabled &&
+    policy.allowCloudCreditsForUncensored &&
     !uncensoredEscalatedTasks.has(task.id)
   ) {
     uncensoredEscalatedTasks.set(task.id, true);
@@ -2309,6 +2346,275 @@ export async function rotateStaleGmThreadsIfIdle(
   }
 
   return rotated;
+}
+
+/**
+ * Proactive mid-work guard: immediately fails over active `doing` tasks whose
+ * provider became blocked, hidden in Cloudroom Harness, or disallowed — instead
+ * of waiting 15 minutes for `STALE_WORKER_MS`.
+ */
+export async function reconcileActiveWorkersWithModelController(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  now = Date.now(),
+): Promise<string[]> {
+  const switchedTasks: string[] = [];
+  const policy = db.getSmartHarnessPolicy();
+  const ctrl = db.getUnifiedModelControllerState();
+  const healthMap = new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
+  const snap = db.getSnapshot();
+
+  for (const project of snap.projects) {
+    if (project.pausedByOwner || project.status !== "active" || project.autonomyMode === "supervised") {
+      continue;
+    }
+    const doing = snap.tasks.filter(
+      (t) =>
+        t.projectId === project.projectId &&
+        t.stage === "doing" &&
+        t.ownerKind === "agent" &&
+        t.activeThreadId !== null,
+    );
+    for (const task of doing) {
+      if (db.findOpenTakeoverByTask(task.id) || !task.activeThreadId) continue;
+      type ReconcileThreadShape = {
+        providerId?: string | null;
+        lastTurnModel?: string | null;
+        modelOverride?: string | null;
+        status?: string | null;
+        archivedAt?: number | null;
+        deletedAt?: number | null;
+      };
+      let th: ReconcileThreadShape | null = null;
+      try {
+        th = (await room.sdk.threads.get({
+          threadId: task.activeThreadId,
+        })) as unknown as ReconcileThreadShape | null;
+      } catch {
+        continue;
+      }
+      if (!th || th.archivedAt != null || th.deletedAt != null) continue;
+      const pid = (th.providerId ?? "").trim();
+      if (!pid) continue;
+      const model = (th.lastTurnModel ?? th.modelOverride ?? "").trim();
+      const status = String(th.status ?? "").toLowerCase();
+      // Never kill an actively streaming turn unless it already errored.
+      if (status !== "error" && status !== "stopped" && status !== "idle") continue;
+
+      const h = healthMap.get(pid);
+      const hiddenInCloudroom =
+        ctrl.cloudroomConfigSynced &&
+        h?.enabledInCloudroom === false &&
+        !(pid === "cloudroom-agent" && policy.allowCloudCreditsForStandardTasks);
+      const disallowedCredits =
+        pid === "cloudroom-agent" && !policy.allowCloudCreditsForStandardTasks;
+      let bucketBlocked = false;
+      if (pid === "acp-antigravity" && (h?.windows ?? []).some((w) => isAntigravity3pWindow(w.label))) {
+        const bp = computeAntigravityBucketPacing(
+          h?.windows ?? [],
+          h?.status ?? "unknown",
+          h?.status === "blocked" ? h.resetsAtMs : null,
+          policy,
+          isAntigravity3pModel(model) ? "3p" : "1p",
+          now,
+        );
+        bucketBlocked = bp.effectiveStatus === "blocked";
+      }
+      const unhealthy =
+        !db.isProviderHealthy(pid, now) || hiddenInCloudroom || disallowedCredits || bucketBlocked;
+      if (!unhealthy) continue;
+
+      try {
+        await dispatchTaskStep(room, db, task.id, {
+          force: true,
+          excludeProviderId: pid,
+          feedback:
+            "[UNIFIED MODEL CONTROLLER] Active agent's provider became unavailable mid-work; seamlessly continuing on the next healthy priority model.",
+        });
+        db.logActivity({
+          projectId: task.projectId,
+          taskId: task.id,
+          actorSeatId: task.assignedSeatId,
+          kind: "provider_auto_failover",
+          summary: `Unified Model Controller switched active task "${task.title.slice(0, 60)}" off unavailable provider ${pid}.`,
+        });
+        switchedTasks.push(task.id);
+      } catch (err) {
+        room.log.warn(
+          `Model Controller mid-work failover failed for ${task.id}: ${redactSensitiveText(String(err)).slice(0, 180)}`,
+        );
+      }
+    }
+  }
+  if (switchedTasks.length > 0) {
+    publishSnapshot(room, db);
+  }
+  return switchedTasks;
+}
+
+/**
+ * Allows Executive GM / Project GM / Executive Ops to switch an active agent,
+ * task worker, or GM thread's model mid-work (in-place via `threads.update`
+ * when staying on the same provider, or seamless rotation across providers).
+ */
+export async function switchAgentModelMidWork(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  input: {
+    projectId?: string | null;
+    seatId?: string | null;
+    taskId?: string | null;
+    providerId?: string | null;
+    model?: string | null;
+    reasoningLevel?: string | null;
+    mode?: "auto" | "specific";
+  },
+): Promise<{
+  ok: boolean;
+  method?: "in_place_update" | "provider_rotation";
+  providerId?: string;
+  model?: string | null;
+  threadId?: string | null;
+  error?: string;
+}> {
+  const now = Date.now();
+  const task = input.taskId ? db.getTask(input.taskId) : null;
+  const effectiveProjectId = input.projectId ?? task?.projectId ?? null;
+  const seatId = input.seatId ?? task?.assignedSeatId ?? "seat_builder";
+
+  let threadId: string | null = null;
+  if (task?.activeThreadId) {
+    threadId = task.activeThreadId;
+  } else if (seatId === "seat_gm") {
+    threadId = effectiveProjectId
+      ? db.getProject(effectiveProjectId)?.gmThreadId ?? null
+      : db.getGmThreadId();
+  } else if (seatId) {
+    threadId = db.getAgentSeatThread(seatId, effectiveProjectId)?.threadId ?? null;
+  }
+
+  type SwitchThreadShape = {
+    providerId?: string | null;
+    lastTurnModel?: string | null;
+    modelOverride?: string | null;
+  };
+  let currentThread: SwitchThreadShape | null = null;
+  if (threadId && typeof room.sdk?.threads?.get === "function") {
+    try {
+      currentThread = (await room.sdk.threads.get({
+        threadId,
+      })) as unknown as SwitchThreadShape | null;
+    } catch {
+      currentThread = null;
+    }
+  }
+
+  let target: ModelChoiceEntry | null = null;
+  if (input.mode === "specific" && input.providerId) {
+    const candidate: ModelChoiceEntry = {
+      providerId: input.providerId.trim(),
+      model: (input.model ?? "").trim(),
+      reasoningLevel: (input.reasoningLevel ?? "high").trim(),
+      permissionMode: null,
+    };
+    if (!isCandidateHealthyForSpawn(db, candidate, now)) {
+      return {
+        ok: false,
+        error: `PROVIDER_UNAVAILABLE: ${candidate.providerId}${candidate.model ? `/${candidate.model}` : ""} is currently blocked or disabled.`,
+      };
+    }
+    target = candidate;
+  } else {
+    const selection = selectAdaptiveModelCandidates(db, {
+      seatId,
+      projectId: effectiveProjectId ?? "",
+      riskLevel: task?.riskLevel ?? (seatId === "seat_gm" ? "critical" : "medium"),
+      attemptIndex: 0,
+      isGm: seatId === "seat_gm",
+      gmScope: seatId === "seat_gm" ? (effectiveProjectId ? "project" : "executive") : undefined,
+      excludeProviderId:
+        input.mode === "auto" && currentThread?.providerId && !db.isProviderHealthy(currentThread.providerId, now)
+          ? currentThread.providerId
+          : null,
+    });
+    target = selection.candidates[0] ?? null;
+  }
+
+  if (!target) {
+    return { ok: false, error: "NO_HEALTHY_MODEL_AVAILABLE" };
+  }
+
+  const currentPid = (currentThread?.providerId ?? "").trim();
+  if (threadId && currentPid && currentPid === target.providerId && target.model) {
+    await room.sdk.threads.update({
+      threadId,
+      model: target.model,
+      ...(target.reasoningLevel
+        ? { reasoningLevel: target.reasoningLevel as PluginProviderReasoningLevel }
+        : {}),
+    });
+    db.logActivity({
+      projectId: effectiveProjectId,
+      taskId: task?.id ?? null,
+      actorSeatId: seatId,
+      kind: "gm_model_switched",
+      summary: `GM updated active model in-place on ${threadId}: ${target.providerId}/${target.model}${target.reasoningLevel ? ` (${target.reasoningLevel})` : ""}.`,
+    });
+    publishSnapshot(room, db);
+    return {
+      ok: true,
+      method: "in_place_update",
+      providerId: target.providerId,
+      model: target.model,
+      threadId,
+    };
+  }
+
+  // Cross-provider rotation
+  let newThreadId: string | null = threadId;
+  if (task) {
+    const updated = await dispatchTaskStep(room, db, task.id, {
+      force: true,
+      excludeProviderId: currentPid || null,
+      feedback: `[GM MODEL SWITCH] Switching to ${target.providerId}${target.model ? `/${target.model}` : ""} via Unified Model Controller; continue cleanly from current workspace state.`,
+    });
+    newThreadId = updated.activeThreadId;
+  } else if (seatId === "seat_gm") {
+    const res = effectiveProjectId
+      ? await ensureProjectGmThread(room, db, effectiveProjectId, {
+          forceRecreate: true,
+          reason: `GM switched model via Unified Model Controller -> ${target.providerId}/${target.model}.`,
+        })
+      : await ensureExecutiveGmThread(room, db, {
+          forceRecreate: true,
+          reason: `GM switched model via Unified Model Controller -> ${target.providerId}/${target.model}.`,
+        });
+    newThreadId = res.threadId;
+  } else {
+    const res = await ensureAgentSeatThread(room, db, {
+      seatId,
+      projectId: effectiveProjectId,
+      forceRecreate: true,
+      reason: `GM switched agent model via Unified Model Controller -> ${target.providerId}/${target.model}.`,
+    });
+    newThreadId = res.threadId;
+  }
+
+  db.logActivity({
+    projectId: effectiveProjectId,
+    taskId: task?.id ?? null,
+    actorSeatId: seatId,
+    kind: "gm_model_switched",
+    summary: `GM rotated ${task ? `task ${task.id}` : seatId} across providers (${currentPid || "unknown"} -> ${target.providerId}${target.model ? `/${target.model}` : ""}).`,
+  });
+  publishSnapshot(room, db);
+  return {
+    ok: true,
+    method: "provider_rotation",
+    providerId: target.providerId,
+    model: target.model || null,
+    threadId: newThreadId,
+  };
 }
 
 /**
@@ -4056,6 +4362,7 @@ export async function handleThreadEvent(
               errorInfo?.resetsAtMs ?? null,
             );
           }
+          void syncUnifiedModelController(room, db).catch(() => undefined);
         }
 
         const now = Date.now();
@@ -4300,6 +4607,7 @@ export async function handleThreadEvent(
             errMsg,
             errorInfo?.resetsAtMs ?? null,
           );
+          void syncUnifiedModelController(room, db).catch(() => undefined);
         }
       }
 

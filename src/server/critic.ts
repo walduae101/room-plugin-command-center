@@ -13,6 +13,7 @@ import {
   isAntigravity3pWindow,
   markAntigravityBucketCooldown,
 } from "./provider-telemetry";
+import { resolveEffectivePrioritySlots } from "./unified-model-controller";
 import { buildTaskExecutionReceipt } from "./verification-harness";
 
 export type AiServiceCandidate = {
@@ -27,62 +28,90 @@ export function buildAiServiceModelCandidates(db: CommandCenterDb): AiServiceCan
   const policy = db.getSmartHarnessPolicy();
   const healthMap = new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
   const hasAnyTelemetry = healthMap.size > 0;
+  const slots = resolveEffectivePrioritySlots(db);
   const out: AiServiceCandidate[] = [];
+  const seen = new Set<string>();
 
-  // Priority 1: ChatGPT (codex)
-  if (!hasAnyTelemetry || db.isProviderHealthy("codex", now)) {
-    out.push({
-      serviceId: "codex",
-      model: "gpt-6.2-sol",
-      fullModel: "codex/gpt-6.2-sol",
-    });
-  }
-
-  // Priority 2: Claude (claude-code) — requires ready !== false (0)
-  const ccHealth = healthMap.get("claude-code");
-  if ((!hasAnyTelemetry || db.isProviderHealthy("claude-code", now)) && ccHealth?.ready !== false) {
-    out.push({
-      serviceId: "claude-code",
-      model: "claude-sonnet-5-5",
-      fullModel: "claude-code/claude-sonnet-5-5",
-    });
-  }
-
-  // Priority 3: Antigravity 1P (Gemini) & Priority 4: Antigravity 3P (Opus / Sonnet)
-  const agHealth = healthMap.get("acp-antigravity");
-  const agReady = agHealth?.ready !== false;
-  if (agReady) {
-    const agWindows = agHealth?.windows ?? [];
-    const has3p = agWindows.some((w) => isAntigravity3pWindow(w.label));
-    const p1 = has3p
-      ? computeAntigravityBucketPacing(agWindows, agHealth?.status ?? "unknown", null, policy, "1p", now)
-      : null;
-    const p3 = has3p
-      ? computeAntigravityBucketPacing(agWindows, agHealth?.status ?? "unknown", null, policy, "3p", now)
-      : null;
-    const agBaseHealthy = !hasAnyTelemetry || db.isProviderHealthy("acp-antigravity", now);
-
-    if (p1 ? p1.effectiveStatus !== "blocked" : agBaseHealthy) {
-      out.push({
-        serviceId: "acp-antigravity",
-        model: "gemini-4-carbon",
-        fullModel: "acp-antigravity/gemini-4-carbon",
-        antigravityBucket: "1p",
-      });
+  for (const slot of slots) {
+    if (
+      slot.providerId !== "codex" &&
+      slot.providerId !== "claude-code" &&
+      slot.providerId !== "acp-antigravity"
+    ) {
+      continue;
     }
-    if (p3 ? p3.effectiveStatus !== "blocked" : agBaseHealthy) {
-      out.push({
-        serviceId: "acp-antigravity",
-        model: "claude-opus-5-5",
-        fullModel: "acp-antigravity/claude-opus-5-5",
-        antigravityBucket: "3p",
-      });
-      out.push({
-        serviceId: "acp-antigravity",
-        model: "claude-sonnet-5-5",
-        fullModel: "acp-antigravity/claude-sonnet-5-5",
-        antigravityBucket: "3p",
-      });
+    const h = healthMap.get(slot.providerId);
+    if (h?.ready === false) continue;
+
+    if (slot.providerId === "codex") {
+      if (!hasAnyTelemetry || db.isProviderHealthy("codex", now)) {
+        const key = "codex/gpt-6.2-sol";
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({
+            serviceId: "codex",
+            model: "gpt-6.2-sol",
+            fullModel: key,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (slot.providerId === "claude-code") {
+      if (!hasAnyTelemetry || db.isProviderHealthy("claude-code", now)) {
+        const key = "claude-code/claude-sonnet-5-5";
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({
+            serviceId: "claude-code",
+            model: "claude-sonnet-5-5",
+            fullModel: key,
+          });
+        }
+      }
+      continue;
+    }
+
+    // acp-antigravity (respect separate 1P vs 3P buckets)
+    const agWindows = h?.windows ?? [];
+    const has3p = agWindows.some((w) => isAntigravity3pWindow(w.label));
+    const agBaseHealthy = !hasAnyTelemetry || db.isProviderHealthy("acp-antigravity", now);
+    if (slot.bucket === "1p" || !slot.bucket) {
+      const p1 = has3p
+        ? computeAntigravityBucketPacing(agWindows, h?.status ?? "unknown", null, policy, "1p", now)
+        : null;
+      if (p1 ? p1.effectiveStatus !== "blocked" : agBaseHealthy) {
+        const key = "acp-antigravity/gemini-4-carbon";
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({
+            serviceId: "acp-antigravity",
+            model: "gemini-4-carbon",
+            fullModel: key,
+            antigravityBucket: "1p",
+          });
+        }
+      }
+    }
+    if (slot.bucket === "3p" || !slot.bucket) {
+      const p3 = has3p
+        ? computeAntigravityBucketPacing(agWindows, h?.status ?? "unknown", null, policy, "3p", now)
+        : null;
+      if (p3 ? p3.effectiveStatus !== "blocked" : agBaseHealthy) {
+        for (const model of ["claude-opus-5-5", "claude-sonnet-5-5"] as const) {
+          const key = `acp-antigravity/${model}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            out.push({
+              serviceId: "acp-antigravity",
+              model,
+              fullModel: key,
+              antigravityBucket: "3p",
+            });
+          }
+        }
+      }
     }
   }
   return out;

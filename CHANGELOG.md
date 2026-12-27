@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.8 — 2026-12-27
+
+- **Unified Model Controller Across Cloudroom & Command Center:**
+  - Added `src/server/unified-model-controller.ts` syncing live Cloudroom `generalSettings.hiddenProviderIds` and `customProviderOrder` via `room.sdk.system.config()` and automatically keeping Cloudroom's global `generalSettings.defaultProviderId` (for `+ New Thread`) pointed at the top healthy activated standard provider (returning automatically to the planned primary when credits recover).
+  - Injected live Unified Model Controller digests into Executive GM, Project GM, and Executive Ops instructions, enhanced `hq_hire_project_agent` to report the assigned model and routing reason, and added GM tool `hq_model_controller` (`status`, `recommend_for_task`, `switch_agent_model`, `sync_all_models`) supporting both in-place `threads.update` and cross-provider rotation mid-work.
+  - Added proactive `reconcileActiveWorkersWithModelController()` inside `watchdog.ts` so active `doing` tasks whose provider becomes blocked, hidden, or disallowed fail over immediately without waiting `15` minutes.
+- **Activated Cloudroom Agents Filtering & Exact Order:**
+  - Filtered `SmartHarnessPanel`, `SmartHarnessRadarPill`, `db.getSmartHarnessStats()`, routing, and AI Critic to show and use **only** activated (non-hidden, ready) Cloudroom agents in exact user/Cloudroom order.
+- **User-Editable Priority Order & Dual Cloudroom Credits Toggles:**
+  - Added `priorityOrder: string[]`, `allowCloudCreditsForUncensored: boolean` (default `true`), and `syncCloudroomDefaultProvider: boolean` (default `true`) to `SmartHarnessPolicy`.
+  - Replaced the static priority chips with a drag-and-drop and accessible `48px` Move Up / Move Down reorderable priority list (with `Reset to Cloudroom order`), plus a dedicated **Cloudroom Credits** section containing separate toggle switches for **Cloud agents** (`allowCloudCreditsForStandardTasks`, default `false`) and **Uncensored agents** (`allowCloudCreditsForUncensored`, default `true`).
+
 ## 1.0.7 — 2026-12-27
 
 - **Healthy-First Routing & Custom-Pool Ordering Fix:**
