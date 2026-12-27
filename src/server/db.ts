@@ -70,6 +70,8 @@ import {
   type ModelOutcomeStat,
   type MorningHandoverReport,
   type OvernightMissionState,
+  type OwnerDirective,
+  type OwnerDirectiveActionKind,
   type OwnerKind,
   type PhonePushSettings,
   type PipelineTemplate,
@@ -457,6 +459,22 @@ export class CommandCenterDb {
       CREATE INDEX IF NOT EXISTS idx_escalations_project ON escalations(project_id, level);
       CREATE INDEX IF NOT EXISTS idx_escalations_task ON escalations(task_id, level);
       CREATE INDEX IF NOT EXISTS idx_escalations_updated_at ON escalations(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS owner_directives (
+        id TEXT PRIMARY KEY,
+        project_id TEXT,
+        task_id TEXT,
+        source_kind TEXT NOT NULL,
+        source_id TEXT,
+        action_kind TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        details TEXT NOT NULL DEFAULT '',
+        supersedes_prior INTEGER NOT NULL DEFAULT 1,
+        undone INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_owner_directives_proj_ts ON owner_directives(project_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_owner_directives_task_ts ON owner_directives(task_id, created_at DESC);
     `);
     this.ensureColumn("escalations", "ui_spec_json", "TEXT");
     this.ensureColumn("escalations", "response_payload_json", "TEXT");
@@ -4878,6 +4896,145 @@ export class CommandCenterDb {
 
   deleteEscalation(id: string): void {
     this.db.prepare("DELETE FROM escalations WHERE id = ?").run(id);
+  }
+
+  recordOwnerDirective(input: {
+    projectId?: string | null;
+    taskId?: string | null;
+    sourceKind: string;
+    sourceId?: string | null;
+    actionKind: OwnerDirectiveActionKind;
+    summary: string;
+    details?: string;
+    supersedesPrior?: boolean;
+    createdAt?: number;
+  }): OwnerDirective {
+    const id = makeId("odir");
+    const createdAt = input.createdAt ?? Date.now();
+    const projectId = input.projectId ? input.projectId.slice(0, 160) : null;
+    const taskId = input.taskId ? input.taskId.slice(0, 120) : null;
+    const sourceKind = input.sourceKind.trim().slice(0, 60) || "ui";
+    const sourceId = input.sourceId ? input.sourceId.slice(0, 160) : null;
+    const summary = redactSensitiveText(input.summary).replace(/\s+/g, " ").trim().slice(0, 300);
+    const details = redactSensitiveText(input.details ?? "").trim().slice(0, 1200);
+    const supersedesPrior = input.supersedesPrior !== false;
+    this.db
+      .prepare(
+        `INSERT INTO owner_directives
+          (id, project_id, task_id, source_kind, source_id, action_kind, summary, details, supersedes_prior, undone, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        id,
+        projectId,
+        taskId,
+        sourceKind,
+        sourceId,
+        input.actionKind,
+        summary,
+        details,
+        supersedesPrior ? 1 : 0,
+        createdAt,
+      );
+    return {
+      id,
+      projectId,
+      taskId,
+      sourceKind,
+      sourceId,
+      actionKind: input.actionKind,
+      summary,
+      details,
+      supersedesPrior,
+      undone: false,
+      createdAt,
+    };
+  }
+
+  markOwnerDirectiveUndone(sourceKind: string, sourceId: string): number {
+    const res = this.db
+      .prepare(
+        "UPDATE owner_directives SET undone = 1 WHERE source_kind = ? AND source_id = ? AND undone = 0",
+      )
+      .run(sourceKind, sourceId);
+    return Number(res.changes ?? 0);
+  }
+
+  listOwnerDirectives(opts?: {
+    projectId?: string | null;
+    taskId?: string | null;
+    limit?: number;
+    includeUndone?: boolean;
+  }): OwnerDirective[] {
+    const limit = Math.max(1, Math.min(100, opts?.limit ?? 20));
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (!opts?.includeUndone) {
+      where.push("undone = 0");
+    }
+    if (opts?.taskId) {
+      where.push("task_id = ?");
+      params.push(opts.taskId);
+    } else if (opts?.projectId) {
+      where.push("project_id = ?");
+      params.push(opts.projectId);
+    }
+    const sql = `SELECT * FROM owner_directives${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC, rowid DESC LIMIT ?`;
+    params.push(limit);
+    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      projectId: r.project_id ? String(r.project_id) : null,
+      taskId: r.task_id ? String(r.task_id) : null,
+      sourceKind: String(r.source_kind),
+      sourceId: r.source_id ? String(r.source_id) : null,
+      actionKind: String(r.action_kind) as OwnerDirectiveActionKind,
+      summary: String(r.summary ?? ""),
+      details: String(r.details ?? ""),
+      supersedesPrior: Number(r.supersedes_prior ?? 1) !== 0,
+      undone: Number(r.undone ?? 0) !== 0,
+      createdAt: Number(r.created_at ?? 0),
+    }));
+  }
+
+  getLatestActiveOwnerDirectiveForTask(
+    taskId: string,
+    projectId?: string | null,
+  ): OwnerDirective | null {
+    const row = (
+      projectId
+        ? this.db
+            .prepare(
+              `SELECT * FROM owner_directives
+               WHERE undone = 0
+                 AND (task_id = ? OR (task_id IS NULL AND project_id = ? AND action_kind IN ('pause_project', 'resume_project')))
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT 1`,
+            )
+            .get(taskId, projectId)
+        : this.db
+            .prepare(
+              `SELECT * FROM owner_directives
+               WHERE undone = 0 AND task_id = ?
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT 1`,
+            )
+            .get(taskId)
+    ) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      projectId: row.project_id ? String(row.project_id) : null,
+      taskId: row.task_id ? String(row.task_id) : null,
+      sourceKind: String(row.source_kind),
+      sourceId: row.source_id ? String(row.source_id) : null,
+      actionKind: String(row.action_kind) as OwnerDirectiveActionKind,
+      summary: String(row.summary ?? ""),
+      details: String(row.details ?? ""),
+      supersedesPrior: Number(row.supersedes_prior ?? 1) !== 0,
+      undone: Number(row.undone ?? 0) !== 0,
+      createdAt: Number(row.created_at ?? 0),
+    };
   }
 
   listTastePreferences(): TastePreference[] {

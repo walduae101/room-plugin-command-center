@@ -23,6 +23,7 @@ import { BoundedMap } from "./bounded-map";
 import { redactSensitiveText } from "./redaction";
 import { wrapUntrustedData } from "./prompt-guard";
 import { sendPhonePushAlert } from "./phone-push";
+import { recordAndSyncOwnerDirective } from "./owner-directives";
 import {
   PROJECT_GM_TOOLS_FINGERPRINT,
   dispatchBestOfTwoTournament,
@@ -1269,8 +1270,42 @@ export async function applyHumanEscalationChoice(
   });
 
   if (task && task.stage !== "done") {
-    db.updateTask(task.id, { stage: "doing", lastError: null }, "owner");
+    db.updateTask(
+      task.id,
+      {
+        stage: "doing",
+        blockedKind: "none",
+        blockedReason: "",
+        reviewLane: "owner",
+        lastError: null,
+      },
+      "owner",
+    );
   }
+
+  // Close any OTHER open escalations for this same task as superseded by this latest owner click.
+  const otherOpen = db
+    .listEscalations({ projectId: esc.projectId, openOnly: true })
+    .filter((other) => other.taskId === esc.taskId && other.id !== esc.id);
+  for (const other of otherOpen) {
+    clearResearchFallbackTimer(other.id);
+    db.updateEscalation(other.id, {
+      level: "resolved",
+      resolvedBy: "owner",
+      resolutionSummary: `Superseded by owner choice on ${esc.id}`,
+      levelEnteredAt: Date.now(),
+    });
+  }
+
+  const directive = await recordAndSyncOwnerDirective(room, db, {
+    projectId: esc.projectId,
+    taskId: esc.taskId,
+    sourceKind: "escalation",
+    sourceId: esc.id,
+    actionKind: "escalation_choice",
+    summary: chosenLabel,
+    details: executionPlan,
+  });
 
   db.logActivity({
     projectId: esc.projectId,
@@ -1292,7 +1327,7 @@ export async function applyHumanEscalationChoice(
     try {
       await dispatchTaskStep(room, db, freshTask.id, {
         force: true,
-        feedback: `[OWNER DECISION: ${chosenLabel}] ${executionPlan}`,
+        feedback: `[OWNER DIRECTIVE ${directive.id} — SUPERSEDES EARLIER PAUSES/HOLDS] [OWNER DECISION: ${chosenLabel}] ${executionPlan}`,
       });
     } catch (err) {
       room.log.warn(`Post-decision dispatch failed for ${freshTask.id}: ${String(err)}`);
@@ -1357,6 +1392,16 @@ export async function undoEscalationChoice(
       "owner",
     );
   }
+
+  db.markOwnerDirectiveUndone("escalation", esc.id);
+  await recordAndSyncOwnerDirective(room, db, {
+    projectId: esc.projectId,
+    taskId: esc.taskId,
+    sourceKind: "escalation_undo",
+    sourceId: esc.id,
+    actionKind: "undo_decision",
+    summary: `Owner undid escalation choice ${esc.id}`,
+  });
 
   db.logActivity({
     projectId: esc.projectId,

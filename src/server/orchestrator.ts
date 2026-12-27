@@ -63,6 +63,7 @@ import {
   computeDynamicPriorityRank,
   syncUnifiedModelController,
 } from "./unified-model-controller";
+import { recordAndSyncOwnerDirective } from "./owner-directives";
 import {
   discoverHostCapabilities,
   formatCapabilitiesForPrompt,
@@ -2926,6 +2927,14 @@ export async function submitDecisionAnswersAndResume(
       db.updateDecisionResponsePayload(item.id, item.responsePayload);
     }
     db.recordTasteFromDecision(card, selected, manual);
+    await recordAndSyncOwnerDirective(room, db, {
+      projectId: card.projectId,
+      taskId: card.taskId,
+      sourceKind: "decision",
+      sourceId: card.id,
+      actionKind: "decision_answer",
+      summary,
+    });
 
     if (card.projectId && (card.category === "design" || !card.blocking)) {
       const changed =
@@ -3402,6 +3411,8 @@ export async function dispatchTaskStep(
       task.id,
       {
         stage: "doing",
+        blockedKind: "none",
+        blockedReason: "",
         assignedSeatId: seat?.id ?? task.assignedSeatId,
         currentStepIndex: stepIndex,
         activeThreadId: spawned.id,
@@ -3538,6 +3549,15 @@ export async function approveTask(
     { stage: "done", progressPct: 100, approvalSource: "owner", lastError: null },
     "owner",
   );
+  await recordAndSyncOwnerDirective(room, db, {
+    projectId: task.projectId,
+    taskId: task.id,
+    sourceKind: "approve",
+    sourceId: task.id,
+    actionKind: "approve_task",
+    summary: trimmedNote || `Owner approved task: ${task.title}`,
+    steerBusyGms: false,
+  });
   db.logActivity({
     projectId: task.projectId,
     taskId: task.id,
@@ -3594,6 +3614,14 @@ export async function pauseOrResumeProject(
         }
       }
     }
+    await recordAndSyncOwnerDirective(room, db, {
+      projectId: proj.projectId,
+      taskId: null,
+      sourceKind: "project_toggle",
+      sourceId: proj.projectId,
+      actionKind: paused ? "pause_project" : "resume_project",
+      summary: paused ? "Owner paused project" : "Owner resumed project",
+    });
     db.logActivity({
       projectId: proj.projectId,
       taskId: null,
@@ -3949,11 +3977,24 @@ export async function requestTaskChanges(
   db: CommandCenterDb,
   taskId: string,
   feedback: string,
+  opts?: { actor?: "owner" | "gm" },
 ): Promise<TaskItem> {
   const task = db.getTask(taskId);
   if (!task) throw new Error(`Task not found: ${taskId}`);
   const cleanFeedback = feedback.trim();
   if (!cleanFeedback) throw new Error("Revision feedback is required.");
+
+  if (opts?.actor !== "gm") {
+    await recordAndSyncOwnerDirective(room, db, {
+      projectId: task.projectId,
+      taskId: task.id,
+      sourceKind: "request_changes",
+      sourceId: task.id,
+      actionKind: "request_changes",
+      summary: cleanFeedback,
+      steerBusyGms: true,
+    });
+  }
 
   db.addEvidence({
     taskId: task.id,

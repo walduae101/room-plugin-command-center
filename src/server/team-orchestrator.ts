@@ -805,6 +805,7 @@ export function buildProjectTeamStatus(
     activeLocks: activeDoing,
     readyBacklog,
     recentMessages: messages,
+    recentOwnerDirectives: db.listOwnerDirectives({ projectId, limit: 10 }),
   };
 }
 

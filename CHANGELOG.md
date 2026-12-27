@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.9 — 2026-12-27
+
+- **Authoritative Owner Directives Ledger & Live GM Sync (`src/server/owner-directives.ts`):**
+  - Added `owner_directives` SQLite table recording every owner UI action (`escalation_choice`, `decision_answer`, `manual_dispatch`, `stop_agent`, `takeover_resume`, `pause_project`, `resume_project`, `approve_task`, `request_changes`, `undo_decision`) with clear superseding semantics (latest owner click always wins).
+  - Resuming owner actions (`applyHumanEscalationChoice`, `manual_dispatch`, `takeover_resume`, etc.) now immediately clear stale `blockedKind: "gm_dependency_hold"` / `blockedReason` flags, close superseded sibling escalations on the same task, and live-steer **only** currently busy GM threads (`exec_gm`, `exec_ops`, `proj_gm`) without waking idle threads.
+  - Surfaced `recentOwnerDirectives` in `formatGmInstructions`, `formatProjectGmInstructions`, `executive_ops` instructions, `hq_portfolio_overview`, `hq_team_status`, and `hq_read_project_history`.
+- **Hard Anti-Override Guard on GM Tools (`OWNER_DIRECTIVE_SUPERSEDES`):**
+  - Guarded `hq_steer_or_stop_agent("stop")`, `hq_gm_review_task("defer_waiting" | "escalate_owner_decision")`, `hq_resolve_escalation("defer_backlog")`, and `hq_escalate_to_human` so GMs cannot blindly stop, defer, or re-escalate a task the owner recently resumed unless a genuinely new post-directive blocker is acknowledged via `acknowledgedOwnerDirectiveId`.
+
 ## 1.0.8 — 2026-12-27
 
 - **Unified Model Controller Across Cloudroom & Command Center:**

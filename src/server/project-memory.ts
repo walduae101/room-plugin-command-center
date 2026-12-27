@@ -647,6 +647,10 @@ export async function readProjectChatHistoryForTool(
       gitBranch: memory.gitBranch,
       gitHeadSha: memory.gitHeadSha,
       checkpointRef: memory.checkpointRef,
+      recentOwnerDirectives: db.listOwnerDirectives({
+        projectId: input.projectId,
+        limit: 15,
+      }),
       priorThreads: memory.sourceThreads.map((t) => ({
         threadId: t.threadId,
         title: t.title,

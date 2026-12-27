@@ -31,6 +31,7 @@ import {
   MERGE_QUEUE_STATUSES,
   MILESTONE_STATUSES,
   MODEL_MODES,
+  OWNER_DIRECTIVE_ACTION_KINDS,
   OWNER_KINDS,
   PENDING_INTERACTION_CATEGORIES,
   POOL_STRATEGIES,
@@ -87,6 +88,22 @@ export const escalationAttemptSchema = z
     level: z.enum(["project_gm", "executive_gm", "research_advisor", "owner"]),
     summary: z.string().max(500),
     action: z.string().max(240).default(""),
+    createdAt: z.number().finite(),
+  })
+  .strict();
+
+export const ownerDirectiveSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    projectId: z.string().max(160).nullable().default(null),
+    taskId: z.string().max(120).nullable().default(null),
+    sourceKind: z.string().min(1).max(60),
+    sourceId: z.string().max(160).nullable().default(null),
+    actionKind: z.enum(OWNER_DIRECTIVE_ACTION_KINDS),
+    summary: z.string().max(300),
+    details: z.string().max(1200).default(""),
+    supersedesPrior: z.boolean().default(true),
+    undone: z.boolean().default(false),
     createdAt: z.number().finite(),
   })
   .strict();
@@ -1612,6 +1629,7 @@ export function formatGmInstructions(
   scopedProjectId?: string | null,
   capabilityDigest?: string,
   modelControllerDigest?: string,
+  ownerDirectivesDigest?: string,
 ): string {
   const effectiveFocusId = scopedProjectId ?? snapshot.focusedProjectId;
   const focus = effectiveFocusId
@@ -1708,6 +1726,8 @@ export function formatGmInstructions(
       ? ""
       : "Portfolio coaching mandate: Cover ALL projects (active, completed 100%, paused/dormant, AND goalless). Never tunnel-vision on one project. Proactively encourage the owner, ask clarifying questions to unlock dormant/goalless projects, suggest practical next goals (call hq_read_project_history / hq_portfolio_overview when inspecting a repo), and help imagine each project and the whole portfolio long-term (3-12 month vision, V2 expansions, synergies, focus/merge/archive). Respond warmly in plain Arabic (or owner's locale) using Western digits 0-9, ending with crisp actionable choices.",
     "Brownfield rule: NEVER overwrite achieved features or contradict prior chat preferences without explicit owner approval via hq_ask_owner_decision. Call hq_read_project_history for deeper context.",
+    "Owner Authority Rule: Latest owner UI click (escalation choice, Resume, Decision answer, Takeover resume, Run) ALWAYS supersedes earlier pauses/holds. Never stop/defer a recently owner-resumed worker or re-escalate a superseded pause.",
+    ownerDirectivesDigest?.trim() ? ownerDirectivesDigest.trim() : "",
     memoryLine,
     "Autopilot intake: inspect repo/goal briefly. If vague, call hq_ask_owner_decision (3-5 choices, recommendedChoices, allowManual=true, category='requirements') and wait. Design/UI options stay NON-BLOCKING.",
     focusRefs.length > 0
@@ -1810,6 +1830,7 @@ export function formatProjectGmInstructions(
   project: ProjectProfile | null,
   capabilityDigest?: string,
   modelControllerDigest?: string,
+  ownerDirectivesDigest?: string,
 ): string {
   const memory = project
     ? (snapshot.projectMemories ?? []).find((m) => m.projectId === project.projectId) ?? null
@@ -1827,6 +1848,8 @@ export function formatProjectGmInstructions(
   const parts = [
     `You are the L1 Project GM${project ? ` for "${cleanLine(project.name, 50)}" (${project.projectId})` : ""} in Cloudroom Command Center.`,
     "Brownfield rule: NEVER rewrite, delete, or overwrite already-achieved features or contradict prior chat preferences. Call hq_read_project_history when deeper context is needed.",
+    "Owner Authority Rule: Latest owner UI click (escalation choice, Resume, Decision answer, Takeover resume, Run) ALWAYS supersedes earlier pauses/holds. Never stop/defer a recently owner-resumed worker or re-escalate a superseded pause.",
+    ownerDirectivesDigest?.trim() ? ownerDirectivesDigest.trim() : "",
     memoryLine,
     "Shield the human owner from routine obstacles: investigate worker issues, inspect dependencies/subtasks, and solve them directly via hq_resolve_escalation (steer, redispatch, or defer_backlog).",
     "If you cannot solve an obstacle after trying, escalate it to Executive GM via hq_escalate_to_executive with a crisp summary of what you tried and why it needs higher authority.",

@@ -156,6 +156,35 @@ export type ApprovalPackage = {
 export const DECISION_STATUSES = ["open", "answered"] as const;
 export type DecisionStatus = (typeof DECISION_STATUSES)[number];
 
+export const OWNER_DIRECTIVE_ACTION_KINDS = [
+  "escalation_choice",
+  "resume_execution",
+  "decision_answer",
+  "takeover_resume",
+  "manual_dispatch",
+  "approve_task",
+  "request_changes",
+  "pause_project",
+  "resume_project",
+  "stop_agent",
+  "undo_decision",
+] as const;
+export type OwnerDirectiveActionKind = (typeof OWNER_DIRECTIVE_ACTION_KINDS)[number];
+
+export type OwnerDirective = {
+  id: string;
+  projectId: string | null;
+  taskId: string | null;
+  sourceKind: string;
+  sourceId: string | null;
+  actionKind: OwnerDirectiveActionKind;
+  summary: string;
+  details: string;
+  supersedesPrior: boolean;
+  undone: boolean;
+  createdAt: number;
+};
+
 export const MILESTONE_STATUSES = ["planned", "active", "done"] as const;
 export type MilestoneStatus = (typeof MILESTONE_STATUSES)[number];
 

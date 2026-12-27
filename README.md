@@ -1,4 +1,4 @@
-# Command Center (`room-plugin-command-center`) `v1.0.8`
+# Command Center (`room-plugin-command-center`) `v1.0.9`
 
 An autonomous Executive GM orchestration board for **Cloudroom** (`>=221.0`, Plugin SDK `>=0.6.65`). Coordinate every project through isolated GM and specialist chats, track honest evidence-backed progress, run Swarm pipelines with DAG dependency locks, and use full host capabilities with bidirectional Live Takeover.
 
