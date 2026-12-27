@@ -6,6 +6,7 @@ import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { CommandCenterDb } from "../src/server/db";
 import {
+  BLOCKED_PROVIDER_RECHECK_MS,
   clearAccountTelemetryStateForTest,
   computeAntigravityBucketPacing,
   computeEffectiveProviderPacing,
@@ -27,12 +28,15 @@ import {
 } from "../src/server/adaptive-router";
 import { buildAiServiceModelCandidates, evaluateTaskWithCritic } from "../src/server/critic";
 import {
+  MAX_SEAT_ROTATIONS_PER_SWEEP,
   classifyProviderFailure,
   clearAutonomousContinuationState,
+  clearProviderHealthRotationCooldowns,
   ensureExecutiveGmOpsThread,
   ensureProjectGmThread,
   handleThreadEvent,
   migrateLegacyDependencyHolds,
+  rotateStaleGmThreadsIfIdle,
   spawnGmThreadWithFailover,
   spawnWithSmartFailover,
 } from "../src/server/orchestrator";
@@ -1162,5 +1166,171 @@ describe("v1.0.5 Global 5-Tier Priority, Zero Cloudroom Credits & Live Failover"
     });
     expect(mig.migratedCount).toBe(0);
     expect(db.getTask(held.id)?.stage).toBe("blocked");
+  });
+});
+
+describe("v1.0.6 5-Min Early-Reset Recovery Probe, Priority Return & Host-504 Guard", () => {
+  it("re-probes blocked Codex with check=manual every 5 min, clears future resetsAtMs on early free reset, and restores Priority #1", async () => {
+    const db = createTestDb();
+    db.syncProjects([{ id: "proj_rec", name: "Recovery", kind: "standard" }]);
+    const t0 = Date.now();
+    // Seed codex blocked for 6.3 days (100% used).
+    db.upsertProviderHealth({
+      providerId: "codex",
+      status: "blocked",
+      pacingRegime: "blocked",
+      usedPercent: 100,
+      resetsAtMs: t0 + 6 * 86_400_000,
+      reason: "Weekly limit reached",
+      ready: true,
+      windows: normalizeQuotaWindows(
+        [{ label: "Weekly limit", usedPercent: 100, resetsAt: t0 + 6 * 86_400_000 }],
+        t0,
+      ),
+    });
+
+    const listChecks: string[] = [];
+    const callRpc = vi.fn(
+      async ({
+        pluginId,
+        method,
+        input,
+      }: {
+        pluginId: string;
+        method: string;
+        input: { provider?: string; check?: string };
+      }) => {
+        if (pluginId === "accounts" && method === "accounts.list" && input.provider === "codex") {
+          listChecks.push(input.check ?? "");
+          // Early free reset happened before scheduled 6-day due date!
+          return [
+            {
+              id: "acc_local",
+              name: "Main",
+              email: "dev@example.com",
+              plan: "pro",
+              inUse: true,
+              limitedUntil: null,
+              error: null,
+              credits: null,
+              windows: [{ label: "Weekly limit", usedPercent: 0, resetsAt: t0 + 7 * 86_400_000 }],
+              needsSignIn: false,
+              limitedLogin: false,
+              signedOut: false,
+              localSignedOut: false,
+            },
+          ];
+        }
+        return null;
+      },
+    );
+
+    const { room, publish } = makeFakeRoom({ callRpc });
+    const tel = await refreshProviderTelemetry(room, db, { now: t0 + BLOCKED_PROVIDER_RECHECK_MS + 1000 });
+    expect(listChecks).toContain("manual");
+    expect(tel.recoveredProviderIds).toContain("codex");
+    const codex = db.listProviderHealth().find((h) => h.providerId === "codex")!;
+    expect(codex.status).toBe("allowed");
+    expect(codex.remainingPct).toBe(100);
+    expect(codex.reason).toBe("");
+    expect(db.isProviderHealthy("codex", t0 + BLOCKED_PROVIDER_RECHECK_MS + 1000)).toBe(true);
+    expect(publish).toHaveBeenCalledWith(
+      "owner-attention",
+      expect.objectContaining({ kind: "harness" }),
+    );
+    // Router immediately picks Codex Priority #1 again!
+    const pick = selectAdaptiveModelCandidates(db, {
+      seatId: "seat_builder",
+      projectId: "proj_rec",
+      riskLevel: "high",
+      attemptIndex: 0,
+    });
+    expect(pick.candidates[0]?.providerId).toBe("codex");
+  });
+
+  it("promotes idle GM threads back up to recovered Codex and caps seat_agent rotations to 3 per sweep", async () => {
+    clearProviderHealthRotationCooldowns();
+    const db = createTestDb();
+    db.syncProjects([{ id: "proj_up", name: "PromoProj", kind: "standard" }]);
+    db.updateProjectProfile({
+      projectId: "proj_up",
+      gmThreadId: "thr_fallback_gm",
+      autonomyMode: "full_autonomous",
+    });
+    db.upsertProviderHealth({ providerId: "codex", status: "allowed", usedPercent: 0, ready: true });
+    db.upsertProviderHealth({ providerId: "claude-code", status: "allowed", usedPercent: 10, ready: true });
+    db.upsertProviderHealth({ providerId: "acp-antigravity", status: "allowed", usedPercent: 10, ready: true });
+
+    // Seed 5 idle seat_agent threads sitting on fallback provider acp-antigravity.
+    const seatIds = ["seat_architect", "seat_builder", "seat_qa", "seat_reviewer", "seat_researcher"];
+    for (let i = 0; i < seatIds.length; i++) {
+      db.setAgentSeatThread(seatIds[i]!, "proj_up", `thr_seat_${i}`, "stale_old_fp");
+    }
+
+    const spawned: Array<{ providerId?: string; title?: string }> = [];
+    const room = {
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      realtime: { publish: vi.fn() },
+      sdk: {
+        projects: { list: vi.fn(async () => [{ id: "proj_up", name: "PromoProj", kind: "standard" }]) },
+        threads: {
+          get: vi.fn(async ({ threadId }: { threadId: string }) => {
+            if (threadId === "thr_fallback_gm") {
+              return {
+                id: threadId,
+                status: "idle",
+                providerId: "claude-code",
+                lastTurnModel: "claude-opus-5-5[1m]",
+                archivedAt: null,
+                deletedAt: null,
+              };
+            }
+            return {
+              id: threadId,
+              status: "idle",
+              providerId: "acp-antigravity",
+              lastTurnModel: "claude-opus-5-5",
+              archivedAt: null,
+              deletedAt: null,
+            };
+          }),
+          spawn: vi.fn(async (args: { providerId?: string; title?: string }) => {
+            spawned.push(args);
+            return { id: `thr_promo_${spawned.length}`, environmentId: "env_1" };
+          }),
+          archive: vi.fn(async () => undefined),
+          update: vi.fn(async () => undefined),
+          send: vi.fn(async () => undefined),
+          output: vi.fn(async () => ({ output: "" })),
+        },
+        plugins: { callRpc: vi.fn(async () => null) },
+        system: { providerStates: vi.fn(async () => ({ providers: [] })), usageLimits: vi.fn(async () => ({})) },
+        providers: { models: vi.fn(async () => ({})), list: vi.fn(async () => []) },
+        cloudroom: { status: vi.fn(async () => ({ ready: true, planUsage: null })) },
+      },
+    } as unknown as RoomPluginApi;
+
+    const projRes = await ensureProjectGmThread(room, db, "proj_up");
+    expect(projRes.created).toBe(true);
+    expect(projRes.rotatedFromThreadId).toBe("thr_fallback_gm");
+    expect(spawned[0]?.providerId).toBe("codex");
+
+    // Seat rotations capped at MAX_SEAT_ROTATIONS_PER_SWEEP (3).
+    const beforeCount = spawned.length;
+    await rotateStaleGmThreadsIfIdle(room, db);
+    expect(spawned.length - beforeCount).toBe(MAX_SEAT_ROTATIONS_PER_SWEEP);
+  });
+
+  it("classifies host-daemon HTTP 504 step errors as workspace_or_env (never blocking healthy providers)", () => {
+    expect(
+      classifyProviderFailure(
+        "RoomHttpError: HTTP 504: Timed out waiting for command result (step: host.inspect_git_source)",
+      ),
+    ).toBe("workspace_or_env");
+    expect(
+      classifyProviderFailure(
+        "HTTP 504: Timed out waiting for command result (step: host.list_files)",
+      ),
+    ).toBe("workspace_or_env");
   });
 });

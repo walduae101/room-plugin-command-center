@@ -74,6 +74,8 @@ export function formatAccountLabel(acc: {
 const accountCooldownByKey = new BoundedMap<string, number>(300);
 const antigravityBucketCooldown = new BoundedMap<"1p" | "3p", number>(8);
 const lastAccountSwitchAtByProvider = new BoundedMap<string, number>(50);
+let lastBlockedRecheckAt = 0;
+export const BLOCKED_PROVIDER_RECHECK_MS = 5 * 60_000;
 const inFlightAccountSwitchByProvider = new Map<
   string,
   Promise<AccountRotationResult>
@@ -122,6 +124,48 @@ export function clearAccountTelemetryStateForTest(): void {
   inFlightAccountSwitchByProvider.clear();
   opaqueToRawAccountId.clear();
   rawToOpaqueAccountId.clear();
+  lastBlockedRecheckAt = 0;
+}
+
+export function clearAntigravityBucketCooldown(bucket?: "1p" | "3p"): void {
+  if (bucket) {
+    antigravityBucketCooldown.delete(bucket);
+  } else {
+    antigravityBucketCooldown.clear();
+  }
+}
+
+export function hasAnyBlockedProviderOrBucket(
+  db: CommandCenterDb,
+  now = Date.now(),
+): boolean {
+  if (
+    getActiveAntigravityBucketCooldown("1p", now) !== null ||
+    getActiveAntigravityBucketCooldown("3p", now) !== null
+  ) {
+    return true;
+  }
+  for (const h of db.listProviderHealth()) {
+    if (h.ready === false) continue;
+    if (h.status === "blocked" || h.pacingRegime === "blocked") return true;
+    if (
+      (h.accounts ?? []).some(
+        (a) =>
+          a.usable &&
+          (a.pacingRegime === "blocked" ||
+            (a.limitedUntilMs !== null && a.limitedUntilMs !== undefined && a.limitedUntilMs > now)),
+      )
+    ) {
+      return true;
+    }
+    if (
+      h.providerId === "acp-antigravity" &&
+      (h.windows ?? []).some((w) => w.usedPercent >= 98)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isAntigravity3pModel(model: string | null | undefined): boolean {
@@ -242,25 +286,35 @@ function normalizeAccountListEntries(
   rawList: readonly RawAccountsListEntry[],
   policy: SmartHarnessPolicy,
   now: number,
+  ignoreLocalCooldownIfFresh = false,
 ): ProviderAccountQuota[] {
   const out: ProviderAccountQuota[] = [];
   for (const a of rawList) {
     if (!a || typeof a.id !== "string" || !a.id.trim()) continue;
     const windows = normalizeQuotaWindows(a.windows, now);
     const publicId = toPublicAccountId(providerId, a.id);
-    const localCd = getActiveAccountCooldown(providerId, publicId, now);
     const remoteLimit =
       typeof a.limitedUntil === "number" && Number.isFinite(a.limitedUntil) && a.limitedUntil > now
         ? a.limitedUntil
         : null;
-    const effectiveLimit =
-      localCd && remoteLimit ? Math.max(localCd, remoteLimit) : localCd ?? remoteLimit;
     const usable =
       !a.needsSignIn &&
       !a.signedOut &&
       !a.localSignedOut &&
       !a.limitedLogin &&
       !a.error;
+    const freshWindowsOpen =
+      usable &&
+      !remoteLimit &&
+      windows.length > 0 &&
+      windows.every((w) => w.usedPercent < 98);
+    if (ignoreLocalCooldownIfFresh && freshWindowsOpen) {
+      accountCooldownByKey.delete(`${providerId}:${publicId}`);
+      accountCooldownByKey.delete(`${providerId}:${a.id}`);
+    }
+    const localCd = getActiveAccountCooldown(providerId, publicId, now);
+    const effectiveLimit =
+      localCd && remoteLimit ? Math.max(localCd, remoteLimit) : localCd ?? remoteLimit;
     const baseStatus: ProviderHealthStatus = effectiveLimit ? "blocked" : usable ? "allowed" : "blocked";
     const pacing = computeProviderPacing(windows, baseStatus, effectiveLimit, policy, now);
     out.push({
@@ -361,6 +415,7 @@ export type ProviderTelemetrySnapshot = {
   providers: ProviderHealthEntry[];
   catalogByProvider: Map<string, CatalogModelInfo[]>;
   readyProviderIds: string[];
+  recoveredProviderIds?: string[];
 };
 
 export const TELEMETRY_CACHE_TTL_MS = 45_000;
@@ -1261,18 +1316,32 @@ export function recomputeProviderPacingInDb(db: CommandCenterDb): void {
 export async function refreshProviderTelemetry(
   room: RoomPluginApi,
   db: CommandCenterDb,
-  opts?: { force?: boolean },
+  opts?: { force?: boolean; now?: number },
 ): Promise<ProviderTelemetrySnapshot> {
-  const now = Date.now();
-  if (!opts?.force && cachedTelemetry && now - cachedTelemetry.updatedAt < TELEMETRY_CACHE_TTL_MS) {
-    return cachedTelemetry;
+  const now = opts?.now ?? Date.now();
+  const hasBlocked = hasAnyBlockedProviderOrBucket(db, now);
+  const dueForBlockedRecheck =
+    hasBlocked &&
+    (lastBlockedRecheckAt === 0 || now - lastBlockedRecheckAt >= BLOCKED_PROVIDER_RECHECK_MS);
+  if (
+    !opts?.force &&
+    !dueForBlockedRecheck &&
+    cachedTelemetry &&
+    now - cachedTelemetry.updatedAt < TELEMETRY_CACHE_TTL_MS
+  ) {
+    return { ...cachedTelemetry, recoveredProviderIds: [] };
   }
-  if (inFlightRefresh && !opts?.force) {
+  if (inFlightRefresh && !opts?.force && !dueForBlockedRecheck) {
     return inFlightRefresh;
+  }
+  const activeBlockedProbe = Boolean(opts?.force || dueForBlockedRecheck);
+  if (activeBlockedProbe) {
+    lastBlockedRecheckAt = now;
   }
 
   const run = (async (): Promise<ProviderTelemetrySnapshot> => {
     const policy = db.getSmartHarnessPolicy();
+    const preExistingById = new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
     const readyMap = new Map<string, { displayName: string; ready: boolean }>();
     const usageByProvider = new Map<
       string,
@@ -1476,13 +1545,31 @@ export async function refreshProviderTelemetry(
     if (typeof room.sdk?.plugins?.callRpc === "function") {
       await Promise.all(
         MULTI_ACCOUNT_PROVIDERS.map(async (pid) => {
-          const rawAccs = await fetchProviderAccountsSafe(
-            room,
-            pid,
-            opts?.force ? "manual" : "stale",
-          );
+          const prevEntry = preExistingById.get(pid);
+          const provBlockedOrCooled =
+            prevEntry?.status === "blocked" ||
+            prevEntry?.pacingRegime === "blocked" ||
+            (prevEntry?.accounts ?? []).some(
+              (a) =>
+                a.usable &&
+                (a.pacingRegime === "blocked" ||
+                  (a.limitedUntilMs !== null && a.limitedUntilMs !== undefined && a.limitedUntilMs > now)),
+            ) ||
+            (pid === "acp-antigravity" &&
+              (getActiveAntigravityBucketCooldown("1p", now) !== null ||
+                getActiveAntigravityBucketCooldown("3p", now) !== null ||
+                (prevEntry?.windows ?? []).some((w) => w.usedPercent >= 98)));
+          const checkMode: "manual" | "stale" =
+            opts?.force || (dueForBlockedRecheck && provBlockedOrCooled) ? "manual" : "stale";
+          const rawAccs = await fetchProviderAccountsSafe(room, pid, checkMode);
           if (!rawAccs || rawAccs.length === 0) return;
-          const normalized = normalizeAccountListEntries(pid, rawAccs, policy, now);
+          const normalized = normalizeAccountListEntries(
+            pid,
+            rawAccs,
+            policy,
+            now,
+            activeBlockedProbe,
+          );
           if (normalized.length > 0) {
             accountsByProvider.set(pid, normalized);
           }
@@ -1499,22 +1586,59 @@ export async function refreshProviderTelemetry(
     ]);
 
     const updatedEntries: ProviderHealthEntry[] = [];
+    const recoveredProviderIds: string[] = [];
     for (const pid of allProviderIds) {
       const readyMeta = readyMap.get(pid);
       const usage = usageByProvider.get(pid);
       const existing = existingById.get(pid);
       const accounts = accountsByProvider.get(pid) ?? existing?.accounts ?? [];
       const activeAccount = accounts.find((a) => a.inUse) ?? accounts[0] ?? null;
+      const hasFreshAccounts = accountsByProvider.has(pid) && accounts.length > 0;
       const windows =
         activeAccount && activeAccount.windows.length > 0
           ? activeAccount.windows
           : usage?.windows ?? existing?.windows ?? [];
-      const baseStatus: ProviderHealthStatus =
-        existing?.status === "blocked" && existing.resetsAtMs && existing.resetsAtMs > now
+      const freshActiveAccountOpen = Boolean(
+        hasFreshAccounts &&
+          activeAccount &&
+          activeAccount.usable &&
+          activeAccount.windows.length > 0 &&
+          activeAccount.pacingRegime !== "blocked" &&
+          !(activeAccount.limitedUntilMs && activeAccount.limitedUntilMs > now),
+      );
+      const freshUsageOpen = Boolean(usage && usage.windows.length > 0 && usage.status !== "blocked");
+      let ag1pRecovered = false;
+      if (pid === "acp-antigravity" && (hasFreshAccounts || usage)) {
+        const freshWins =
+          hasFreshAccounts && activeAccount && activeAccount.windows.length > 0
+            ? activeAccount.windows
+            : usage?.windows ?? [];
+        const prev1pBlocked =
+          getActiveAntigravityBucketCooldown("1p", now) !== null ||
+          (existing?.windows ?? []).some(
+            (w) => !isAntigravity3pWindow(w.label) && w.usedPercent >= 98,
+          );
+        const w1p = freshWins.filter((w) => !isAntigravity3pWindow(w.label));
+        const w3p = freshWins.filter((w) => isAntigravity3pWindow(w.label));
+        if (w1p.length > 0 && w1p.every((w) => w.usedPercent < 98)) {
+          clearAntigravityBucketCooldown("1p");
+          if (prev1pBlocked) ag1pRecovered = true;
+        }
+        if (w3p.length > 0 && w3p.every((w) => w.usedPercent < 98)) {
+          clearAntigravityBucketCooldown("3p");
+        }
+      }
+      const freshClear = freshActiveAccountOpen || freshUsageOpen;
+      const baseStatus: ProviderHealthStatus = freshClear
+        ? usage?.status === "warning"
+          ? "warning"
+          : "allowed"
+        : existing?.status === "blocked" && existing.resetsAtMs && existing.resetsAtMs > now
           ? "blocked"
           : usage?.status ?? existing?.status ?? "unknown";
-      const cooldownReset =
-        existing?.status === "blocked" && existing.resetsAtMs && existing.resetsAtMs > now
+      const cooldownReset = freshClear
+        ? null
+        : existing?.status === "blocked" && existing.resetsAtMs && existing.resetsAtMs > now
           ? existing.resetsAtMs
           : null;
       let pacing = computeEffectiveProviderPacing(
@@ -1526,8 +1650,9 @@ export async function refreshProviderTelemetry(
         now,
       );
       let effectiveWindows = windows;
-      let effectiveReason =
-        existing?.status === "blocked" && cooldownReset
+      let effectiveReason = freshClear
+        ? ""
+        : existing?.status === "blocked" && cooldownReset
           ? existing.reason
           : usage?.reason ?? existing?.reason ?? "";
 
@@ -1574,6 +1699,8 @@ export async function refreshProviderTelemetry(
         }
       }
 
+      const wasBlocked =
+        existing?.status === "blocked" || existing?.pacingRegime === "blocked";
       const saved = db.upsertProviderHealth({
         providerId: pid,
         status: pacing.effectiveStatus,
@@ -1591,6 +1718,41 @@ export async function refreshProviderTelemetry(
         accounts,
       });
       updatedEntries.push(saved);
+      const nowBlocked =
+        saved.status === "blocked" || saved.pacingRegime === "blocked";
+      if ((wasBlocked && !nowBlocked && saved.ready !== false) || ag1pRecovered) {
+        recoveredProviderIds.push(pid);
+        const remText =
+          saved.remainingPct !== null && saved.remainingPct !== undefined
+            ? ` (${Math.round(saved.remainingPct)}% left)`
+            : "";
+        db.logActivity({
+          projectId: null,
+          taskId: null,
+          actorSeatId: "seat_gm",
+          kind: "provider_quota_recovered",
+          summary: `Provider ${saved.displayName || pid} quota recovered${remText} — returning models to planned priority.`,
+        });
+        if (policy.notifyOnUncensoredAndRedeem) {
+          const ar = db.getLocale() === "ar";
+          const label = saved.displayName || pid;
+          try {
+            room.realtime.publish("owner-attention", {
+              kind: "harness",
+              projectId: null,
+              projectName: "Command Center",
+              taskId: null,
+              title: ar ? `عودة رصيد المزوّد — ${label}` : `Provider quota recovered — ${label}`,
+              reason: ar
+                ? `عاد رصيد ${label}${saved.remainingPct !== null && saved.remainingPct !== undefined ? ` (${Math.round(saved.remainingPct)}% متبقٍ)` : ""} — جارٍ إعادة النماذج تلقائيًا للترتيب المخطط.`
+                : `${label} quota is back${remText} — automatically returning models to planned priority.`,
+              createdAt: now,
+            });
+          } catch {
+            // Optional realtime transport.
+          }
+        }
+      }
       if (saved.ready !== false) {
         emitRedeemSurplusBannerIfNeeded(room, db, saved);
       }
@@ -1606,6 +1768,7 @@ export async function refreshProviderTelemetry(
       providers: updatedEntries,
       catalogByProvider,
       readyProviderIds,
+      recoveredProviderIds,
     };
     cachedTelemetry = snapshot;
     return snapshot;

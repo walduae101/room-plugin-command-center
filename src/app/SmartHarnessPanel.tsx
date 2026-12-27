@@ -286,6 +286,11 @@ export function SmartHarnessPanel({
                 : "0 Cloudroom Credits for standard tasks (Uncensored only)"}
           </span>
         </div>
+        <span className="cc-item-notes">
+          {ar
+            ? "فحص تلقائي كل 5 دقائق للمزوّدين المتوقفين (يشمل التجديد المبكّر المجاني) وإعادة النماذج تلقائيًا للترتيب المخطط عند عودة الرصيد."
+            : "Auto-rechecks exhausted providers every 5 min (including early free resets) and returns models to planned priority once credit recovers."}
+        </span>
       </div>
 
       {/* Live Provider Quota & Multi-Account Strip */}

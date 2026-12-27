@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.6 — 2026-12-27
+
+- **Active 5-Minute Early-Reset Recovery Probe:**
+  - Whenever any provider, sibling account, or Antigravity bucket (`1P`/`3P`) is `blocked` or in cooldown, `refreshProviderTelemetry` now actively re-probes live quotas every **`5` minutes** (`BLOCKED_PROVIDER_RECHECK_MS`, using `check: "manual"` on `accounts.list`), catching early free resets before the scheduled `resetsAtMs` due date.
+  - Fresh live telemetry showing quota open (`usedPercent < 98` and no active remote limit) immediately clears stale local account/bucket/provider cooldowns (never masked by an old multi-day `resetsAtMs`), logs `provider_quota_recovered`, notifies the owner (when enabled), and returns `recoveredProviderIds`.
+- **Automatic Return to Planned Priority Models:**
+  - Idle `Executive GM`, `Executive GM Ops`, `Project GM`, and persistent `seat_agent` threads that fell back to a lower-priority provider now automatically promote back up to their planned top healthy priority provider (e.g., back to **`codex` Priority #1**) as soon as credit recovers, while respecting explicit `custom` overrides.
+  - Reordered `runWatchdogSweep` so `clearExpiredProviderBlocks` runs first, then `refreshProviderTelemetry` (calling `clearProviderHealthRotationCooldowns()` on recovery), then `rotateStaleGmThreadsIfIdle`.
+- **Host-Daemon `HTTP 504` Protection & Rotation Throttling:**
+  - Classified `step: host.*` / `host.inspect_git_source` / `host.list_files` / `host.read_file` timeouts as `workspace_or_env` so temporary host-daemon load never puts healthy providers into false cooldowns.
+  - Capped persistent `seat_agent` rotations in `rotateStaleGmThreadsIfIdle` to **`3` per sweep** (`MAX_SEAT_ROTATIONS_PER_SWEEP = 3`) while keeping GM/Ops rotations prioritized.
+
 ## 1.0.5 — 2026-12-27
 
 - **Global Default 5-Tier Provider Priority & Zero Cloudroom Credits Rule:**

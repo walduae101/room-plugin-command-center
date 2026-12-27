@@ -3,6 +3,7 @@ import type { CommandCenterDb } from "./db";
 import {
   breakAutonomousProjectDeadlock,
   checkGmWaitingHoldsForProject,
+  clearProviderHealthRotationCooldowns,
   dispatchTaskStep,
   ensureProjectGmThread,
   evaluateAndRouteReviewTask,
@@ -231,8 +232,21 @@ export async function runWatchdogSweep(
   }
   db.setLastWatchdogRunAt(now);
 
-  // 0. Refresh provider telemetry & clear expired blocks BEFORE spawning/kicking queues.
-  await refreshProviderTelemetry(room, db).catch(() => undefined);
+  // 0a. Clear expired provider rate-limit blocks FIRST so elapsed cooldowns never mask live telemetry.
+  const clearedProviders = db.clearExpiredProviderBlocks(now);
+  if (clearedProviders.length > 0) {
+    db.logActivity({
+      projectId: null,
+      taskId: null,
+      actorSeatId: "seat_gm",
+      kind: "provider_block_expired",
+      summary: `Cleared expired provider block(s): ${clearedProviders.join(", ")}`,
+    });
+  }
+
+  // 0b. Refresh provider telemetry (actively probes blocked providers with check="manual" every 5 min
+  //     to detect early free resets before due date).
+  const tel = await refreshProviderTelemetry(room, db, { now }).catch(() => null);
   if (isDisposed()) {
     return {
       recoveredTasks: [],
@@ -247,7 +261,21 @@ export async function runWatchdogSweep(
     };
   }
 
-  // 0a. Rotate any idle GM threads whose registered tool-manifest fingerprint is outdated.
+  const allRecovered = [
+    ...new Set([...clearedProviders, ...(tel?.recoveredProviderIds ?? [])]),
+  ];
+  if (allRecovered.length > 0) {
+    clearProviderHealthRotationCooldowns();
+    try {
+      (room as unknown as { experimental_hooks?: { recheck?: (name: string) => void } })
+        .experimental_hooks?.recheck?.("message.dispatch");
+    } catch {
+      // Optional in older SDKs / test doubles.
+    }
+  }
+
+  // 0c. Rotate any idle GM/Ops/seat threads whose tool fingerprint is outdated, provider is unhealthy,
+  //     or a higher-priority provider has recovered and can resume planned priority.
   const rotatedGmThreads = await rotateStaleGmThreadsIfIdle(room, db);
   if (isDisposed()) {
     return {
@@ -261,24 +289,6 @@ export async function runWatchdogSweep(
       deadlockBrokenProjects: [],
       rotatedGmThreads,
     };
-  }
-
-  // 0b. Clear expired provider rate-limit blocks so recovered providers immediately serve traffic.
-  const clearedProviders = db.clearExpiredProviderBlocks(now);
-  if (clearedProviders.length > 0) {
-    db.logActivity({
-      projectId: null,
-      taskId: null,
-      actorSeatId: "seat_gm",
-      kind: "provider_block_expired",
-      summary: `Cleared expired provider block(s): ${clearedProviders.join(", ")}`,
-    });
-    try {
-      (room as unknown as { experimental_hooks?: { recheck?: (name: string) => void } })
-        .experimental_hooks?.recheck?.("message.dispatch");
-    } catch {
-      // Optional in older SDKs / test doubles.
-    }
   }
 
   const snap = db.getSnapshot();

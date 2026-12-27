@@ -292,13 +292,35 @@ const goalAuditStateByProject = new BoundedMap<
 const inFlightEnsureThread = new Map<string, Promise<unknown>>();
 const nonGitProjectCache = new BoundedMap<string, number>(500, 15 * 60_000);
 const rotationFailureBackoff = new BoundedMap<string, { failCount: number; nextRetryAt: number }>(500);
+export const MAX_SEAT_ROTATIONS_PER_SWEEP = 3;
 const providerHealthRotationCooldown = new BoundedMap<string, number>(300, 5 * 60_000);
+
+export function clearProviderHealthRotationCooldowns(): void {
+  providerHealthRotationCooldown.clear();
+}
+
+function priorityRankForProviderModel(providerId: string, model: string): number {
+  if (providerId === "codex") return 1;
+  if (providerId === "claude-code") return 2;
+  if (providerId === "acp-antigravity") {
+    return isAntigravity3pModel(model) ? 4 : 3;
+  }
+  if (providerId === "acp-opencode") return 5;
+  if (providerId === "cloudroom-agent") return 6;
+  return 99;
+}
 
 function inspectThreadProviderHealthForRotation(
   db: CommandCenterDb,
   existingThread: unknown,
   rotationKey: string,
   now = Date.now(),
+  targetCtx?: {
+    seatId: string;
+    projectId?: string | null;
+    isGm?: boolean;
+    gmScope?: "executive" | "project";
+  },
 ): string | null {
   if (!existingThread || isThreadCurrentlyBusy(existingThread)) return null;
   const lastRot = providerHealthRotationCooldown.get(rotationKey);
@@ -332,6 +354,50 @@ function inspectThreadProviderHealthForRotation(
   }
   if (t.status === "error") {
     return "Previous session is in error state; rotating to a healthy priority provider.";
+  }
+  // Automatically return idle fallback threads back UP to the planned higher-priority provider
+  // (e.g. back to Codex Priority #1 when credits reset early or on schedule).
+  if (targetCtx && pid) {
+    const planned = selectAdaptiveModelCandidates(db, {
+      seatId: targetCtx.seatId,
+      projectId: targetCtx.projectId ?? "",
+      riskLevel: targetCtx.isGm ? "critical" : "medium",
+      attemptIndex: 0,
+      isGm: Boolean(targetCtx.isGm),
+      gmScope: targetCtx.gmScope,
+    });
+    const top = planned.candidates[0];
+    const currentRank = priorityRankForProviderModel(pid, model);
+    const topHealth = top
+      ? db.listProviderHealth().find((x) => x.providerId === top.providerId)
+      : undefined;
+    if (
+      top &&
+      topHealth &&
+      topHealth.ready !== false &&
+      db.isProviderHealthy(top.providerId, now) &&
+      currentRank <= 6
+    ) {
+      let topHealthy = true;
+      if (top.providerId === "acp-antigravity") {
+        const has3p = (topHealth.windows ?? []).some((w) => isAntigravity3pWindow(w.label));
+        if (has3p) {
+          const b = isAntigravity3pModel(top.model) ? "3p" : "1p";
+          const bp = computeAntigravityBucketPacing(
+            topHealth.windows ?? [],
+            topHealth.status,
+            null,
+            policy,
+            b,
+            now,
+          );
+          if (bp.effectiveStatus === "blocked") topHealthy = false;
+        }
+      }
+      if (topHealthy && priorityRankForProviderModel(top.providerId, top.model) < currentRank) {
+        return `Higher-priority provider ${top.providerId}/${top.model} is available again; returning session to planned priority.`;
+      }
+    }
   }
   return null;
 }
@@ -397,6 +463,7 @@ export function clearAutonomousContinuationState(): void {
   waitingHoldCheckCooldown.clear();
   nonGitProjectCache.clear();
   rotationFailureBackoff.clear();
+  providerHealthRotationCooldown.clear();
   inFlightEnsureThread.clear();
   liveDeskCache.clear();
   liveDeskInFlight.clear();
@@ -468,7 +535,7 @@ export function classifyProviderFailure(
     return "provider_unavailable";
   }
   if (
-    /hostid|managed-worktree|worktree|not a git repository|cannot checkout branch|already in use|using this workspace|environment.*not found|\bhttp\s*409\b|\b409\s*conflict\b/.test(
+    /step:\s*host\.|host\.inspect_git_source|host\.list_files|host\.read_file|hostid|managed-worktree|worktree|not a git repository|cannot checkout branch|already in use|using this workspace|environment.*not found|\bhttp\s*409\b|\b409\s*conflict\b/.test(
       s,
     )
   ) {
@@ -1438,7 +1505,13 @@ export async function ensureExecutiveGmThread(
       const existing = await room.sdk.threads.get({ threadId: existingId });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
         const storedFp = db.getGmThreadToolsFingerprint();
-        const healthReason = inspectThreadProviderHealthForRotation(db, existing, "exec_gm");
+        const healthReason = inspectThreadProviderHealthForRotation(
+          db,
+          existing,
+          "exec_gm",
+          Date.now(),
+          { seatId: gmSeat.id, projectId: null, isGm: true, gmScope: "executive" },
+        );
         if (storedFp === GM_TOOLS_FINGERPRINT && !healthReason) {
           if (gmSeat.modelMode === "custom" && (execOpts.model || execOpts.reasoningLevel)) {
             await room.sdk.threads
@@ -1570,7 +1643,13 @@ export async function ensureExecutiveGmOpsThread(
     try {
       const existing = await room.sdk.threads.get({ threadId: existingId });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
-        const healthReason = inspectThreadProviderHealthForRotation(db, existing, "exec_ops");
+        const healthReason = inspectThreadProviderHealthForRotation(
+          db,
+          existing,
+          "exec_ops",
+          Date.now(),
+          { seatId: gmSeat.id, projectId: null, isGm: true, gmScope: "executive" },
+        );
         if (db.getExecutiveOpsToolsFingerprint() === EXECUTIVE_OPS_TOOLS_FINGERPRINT && !healthReason) {
           return { threadId: existing.id, created: false };
         }
@@ -1693,6 +1772,8 @@ export async function ensureProjectGmThread(
           db,
           existing,
           `proj_gm:${project.projectId}`,
+          Date.now(),
+          { seatId: db.getGmSeat().id, projectId: project.projectId, isGm: true, gmScope: "project" },
         );
         if (storedFp === PROJECT_GM_TOOLS_FINGERPRINT && !healthReason) {
           if (execOpts.model || execOpts.reasoningLevel) {
@@ -1875,7 +1956,13 @@ export async function ensureAgentSeatThread(
       const existing = await room.sdk.threads.get({ threadId: existingRec.threadId });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
         const seatRotKey = `seat:${seat.id}:${effectiveProjectId ?? "global"}`;
-        const healthReason = inspectThreadProviderHealthForRotation(db, existing, seatRotKey);
+        const healthReason = inspectThreadProviderHealthForRotation(
+          db,
+          existing,
+          seatRotKey,
+          Date.now(),
+          { seatId: seat.id, projectId: effectiveProjectId, isGm: false },
+        );
         if (existingRec.toolsFingerprint === SEAT_AGENT_TOOLS_FINGERPRINT && !healthReason) {
           return {
             threadId: existing.id,
@@ -2033,21 +2120,38 @@ export async function rotateStaleGmThreadsIfIdle(
     rotationFailureBackoff.delete(key);
   };
 
-  const needsHealthCheck = async (threadId: string, key: string): Promise<string | null> => {
+  const needsHealthCheck = async (
+    threadId: string,
+    key: string,
+    targetCtx?: {
+      seatId: string;
+      projectId?: string | null;
+      isGm?: boolean;
+      gmScope?: "executive" | "project";
+    },
+  ): Promise<string | null> => {
     if (typeof room.sdk?.threads?.get !== "function") return null;
     try {
       const th = await room.sdk.threads.get({ threadId });
       if (!th || th.archivedAt != null || th.deletedAt != null) return null;
-      return inspectThreadProviderHealthForRotation(db, th, key, now);
+      return inspectThreadProviderHealthForRotation(db, th, key, now, targetCtx);
     } catch {
       return null;
     }
   };
 
+  const execGmSeatId = db.getGmSeat().id;
   const execId = db.getGmThreadId();
   if (execId && canAttempt("exec_gm")) {
     const stale = db.getGmThreadToolsFingerprint() !== GM_TOOLS_FINGERPRINT;
-    const healthReason = stale ? null : await needsHealthCheck(execId, "exec_gm");
+    const healthReason = stale
+      ? null
+      : await needsHealthCheck(execId, "exec_gm", {
+          seatId: execGmSeatId,
+          projectId: null,
+          isGm: true,
+          gmScope: "executive",
+        });
     if (stale || healthReason) {
       try {
         const res = await ensureExecutiveGmThread(room, db, {
@@ -2065,7 +2169,14 @@ export async function rotateStaleGmThreadsIfIdle(
   const execOpsId = db.getExecutiveOpsThreadId();
   if (execOpsId && canAttempt("exec_ops")) {
     const stale = db.getExecutiveOpsToolsFingerprint() !== EXECUTIVE_OPS_TOOLS_FINGERPRINT;
-    const healthReason = stale ? null : await needsHealthCheck(execOpsId, "exec_ops");
+    const healthReason = stale
+      ? null
+      : await needsHealthCheck(execOpsId, "exec_ops", {
+          seatId: execGmSeatId,
+          projectId: null,
+          isGm: true,
+          gmScope: "executive",
+        });
     if (stale || healthReason) {
       try {
         const res = await ensureExecutiveGmOpsThread(room, db, {
@@ -2087,7 +2198,14 @@ export async function rotateStaleGmThreadsIfIdle(
     if (project.gmThreadId && canAttempt(pgKey)) {
       const stale =
         db.getProjectGmToolsFingerprint(project.projectId, "custom") !== PROJECT_GM_TOOLS_FINGERPRINT;
-      const healthReason = stale ? null : await needsHealthCheck(project.gmThreadId, pgKey);
+      const healthReason = stale
+        ? null
+        : await needsHealthCheck(project.gmThreadId, pgKey, {
+            seatId: execGmSeatId,
+            projectId: project.projectId,
+            isGm: true,
+            gmScope: "project",
+          });
       if (stale || healthReason) {
         try {
           const res = await ensureProjectGmThread(room, db, project.projectId, {
@@ -2118,15 +2236,25 @@ export async function rotateStaleGmThreadsIfIdle(
     }
   }
 
-  // Rotate idle stale/unhealthy persistent seat_agent threads so they stay on healthy priority providers.
+  // Rotate idle stale/unhealthy/lower-priority persistent seat_agent threads with a per-sweep cap
+  // so bulk rotations never flood the host daemon with concurrent git inspection RPCs.
+  let seatRotationsThisSweep = 0;
   for (const st of db.listAgentSeatThreads()) {
+    if (seatRotationsThisSweep >= MAX_SEAT_ROTATIONS_PER_SWEEP) break;
     const rec = db.getAgentSeatThread(st.seatId, st.projectId);
     const stKey = `seat:${st.seatId}:${st.projectId ?? "global"}`;
     if (!canAttempt(stKey)) continue;
     const stale = rec?.toolsFingerprint !== SEAT_AGENT_TOOLS_FINGERPRINT;
     const healthReason =
-      stale || !rec?.threadId ? null : await needsHealthCheck(rec.threadId, stKey);
+      stale || !rec?.threadId
+        ? null
+        : await needsHealthCheck(rec.threadId, stKey, {
+            seatId: st.seatId,
+            projectId: st.projectId,
+            isGm: false,
+          });
     if (!stale && !healthReason) continue;
+    seatRotationsThisSweep += 1;
     try {
       const res = await ensureAgentSeatThread(room, db, {
         seatId: st.seatId,
