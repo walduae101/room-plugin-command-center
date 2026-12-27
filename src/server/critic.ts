@@ -8,7 +8,149 @@ import {
 import { wrapUntrustedData } from "./prompt-guard";
 import type { CommandCenterDb } from "./db";
 import { selectCrossProviderCriticHint } from "./adaptive-router";
+import {
+  computeAntigravityBucketPacing,
+  isAntigravity3pWindow,
+  markAntigravityBucketCooldown,
+} from "./provider-telemetry";
 import { buildTaskExecutionReceipt } from "./verification-harness";
+
+export type AiServiceCandidate = {
+  serviceId: "codex" | "claude-code" | "acp-antigravity";
+  model: string;
+  fullModel: string;
+  antigravityBucket?: "1p" | "3p";
+};
+
+export function buildAiServiceModelCandidates(db: CommandCenterDb): AiServiceCandidate[] {
+  const now = Date.now();
+  const policy = db.getSmartHarnessPolicy();
+  const healthMap = new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
+  const hasAnyTelemetry = healthMap.size > 0;
+  const out: AiServiceCandidate[] = [];
+
+  // Priority 1: ChatGPT (codex)
+  if (!hasAnyTelemetry || db.isProviderHealthy("codex", now)) {
+    out.push({
+      serviceId: "codex",
+      model: "gpt-6.2-sol",
+      fullModel: "codex/gpt-6.2-sol",
+    });
+  }
+
+  // Priority 2: Claude (claude-code) — requires ready !== false (0)
+  const ccHealth = healthMap.get("claude-code");
+  if ((!hasAnyTelemetry || db.isProviderHealthy("claude-code", now)) && ccHealth?.ready !== false) {
+    out.push({
+      serviceId: "claude-code",
+      model: "claude-sonnet-5-5",
+      fullModel: "claude-code/claude-sonnet-5-5",
+    });
+  }
+
+  // Priority 3: Antigravity 1P (Gemini) & Priority 4: Antigravity 3P (Opus / Sonnet)
+  const agHealth = healthMap.get("acp-antigravity");
+  const agReady = agHealth?.ready !== false;
+  if (agReady) {
+    const agWindows = agHealth?.windows ?? [];
+    const has3p = agWindows.some((w) => isAntigravity3pWindow(w.label));
+    const p1 = has3p
+      ? computeAntigravityBucketPacing(agWindows, agHealth?.status ?? "unknown", null, policy, "1p", now)
+      : null;
+    const p3 = has3p
+      ? computeAntigravityBucketPacing(agWindows, agHealth?.status ?? "unknown", null, policy, "3p", now)
+      : null;
+    const agBaseHealthy = !hasAnyTelemetry || db.isProviderHealthy("acp-antigravity", now);
+
+    if (p1 ? p1.effectiveStatus !== "blocked" : agBaseHealthy) {
+      out.push({
+        serviceId: "acp-antigravity",
+        model: "gemini-4-carbon",
+        fullModel: "acp-antigravity/gemini-4-carbon",
+        antigravityBucket: "1p",
+      });
+    }
+    if (p3 ? p3.effectiveStatus !== "blocked" : agBaseHealthy) {
+      out.push({
+        serviceId: "acp-antigravity",
+        model: "claude-opus-5-5",
+        fullModel: "acp-antigravity/claude-opus-5-5",
+        antigravityBucket: "3p",
+      });
+      out.push({
+        serviceId: "acp-antigravity",
+        model: "claude-sonnet-5-5",
+        fullModel: "acp-antigravity/claude-sonnet-5-5",
+        antigravityBucket: "3p",
+      });
+    }
+  }
+  return out;
+}
+
+function isAiServiceQuotaError(errStr: string): boolean {
+  return /\b(429|rate[_ ]?limit|usage limit|quota|too many requests|exhausted|overloaded)\b/i.test(
+    errStr,
+  );
+}
+
+async function completeWithAiServicesFailover(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  args: {
+    prompt: string;
+    outputSchema: Record<string, never>;
+    reasoningEffort: "low" | "medium" | "high" | "none" | "xhigh";
+    timeoutMs: number;
+    logLabel: string;
+  },
+): Promise<unknown> {
+  const aiComplete = room.experimental_aiServices?.complete;
+  if (typeof aiComplete !== "function") {
+    throw new Error("AI Services unavailable");
+  }
+  const candidates = buildAiServiceModelCandidates(db);
+  if (candidates.length === 0) {
+    return aiComplete({
+      prompt: args.prompt,
+      outputSchema: args.outputSchema,
+      reasoningEffort: args.reasoningEffort,
+      timeoutMs: args.timeoutMs,
+    });
+  }
+  let lastErr: unknown = null;
+  for (const cand of candidates) {
+    try {
+      return await aiComplete({
+        model: cand.fullModel,
+        prompt: args.prompt,
+        outputSchema: args.outputSchema,
+        reasoningEffort: args.reasoningEffort,
+        timeoutMs: args.timeoutMs,
+      });
+    } catch (err) {
+      lastErr = err;
+      const errStr = String(err);
+      if (isAiServiceQuotaError(errStr)) {
+        if (cand.serviceId === "acp-antigravity" && cand.antigravityBucket) {
+          markAntigravityBucketCooldown(cand.antigravityBucket, null, 10 * 60_000);
+        } else {
+          db.upsertProviderHealth({
+            providerId: cand.serviceId,
+            status: "blocked",
+            resetsAtMs: Date.now() + 10 * 60_000,
+            reason: `AI Critic quota/rate limit: ${errStr.slice(0, 120)}`,
+            updatedAt: Date.now(),
+          });
+        }
+      }
+      room.log.warn(
+        `${args.logLabel} failed on ${cand.fullModel}, trying next fallback: ${errStr.slice(0, 180)}`,
+      );
+    }
+  }
+  throw lastErr ?? new Error(`${args.logLabel} failed on all AI service candidates.`);
+}
 
 export type CriticDecision = {
   verdict: Exclude<CriticVerdict, "none">;
@@ -224,11 +366,12 @@ export async function evaluateTaskWithCritic(
       : "low";
 
   try {
-    const raw = await aiComplete({
+    const raw = await completeWithAiServicesFailover(room, db, {
       prompt,
       outputSchema: CRITIC_OUTPUT_SCHEMA as unknown as Record<string, never>,
       reasoningEffort,
       timeoutMs: 25_000,
+      logLabel: `AI Critic (${task.id})`,
     });
     const obj = (raw ?? {}) as Record<string, unknown>;
     const v = obj.verdict;
@@ -336,11 +479,12 @@ export async function generateExecutiveBrief(
     ].join("\n\n");
 
     try {
-      const raw = await aiComplete({
+      const raw = await completeWithAiServicesFailover(room, db, {
         prompt,
         outputSchema: BRIEF_OUTPUT_SCHEMA as unknown as Record<string, never>,
         reasoningEffort: "low",
         timeoutMs: 25_000,
+        logLabel: "Executive Brief",
       });
       const obj = (raw ?? {}) as Record<string, unknown>;
       if (typeof obj.summary === "string" && obj.summary.trim()) {

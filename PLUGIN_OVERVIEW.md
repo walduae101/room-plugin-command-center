@@ -4,7 +4,7 @@ Run all of your projects from one calm mission board powered by an **Executive G
 
 ## Key Capabilities
 
-- **Smart AI Harness & Multi-Account Token Saver:** Enabled by default (`conserve` / `balanced` / `redeem_surplus` pacing by quota reset window), multi-account switching via `accounts.list` / `accounts.use`, 5-level model overrides, auto effort upgrade on technical struggle, and automatic safety-refusal failover to alternate providers or Cloudroom `uncensored`.
+- **Smart AI Harness, 5-Tier Priority & Zero Cloudroom Credits Rule:** Default global ladder `1. ChatGPT` -> `2. Claude` -> `3. Antigravity (1P)` -> `4. Antigravity / Opus (3P)` -> `5. Best unlimited free model`. Cloudroom Credits are reserved strictly for `uncensored` safety-refusal tasks (`allowCloudCreditsForStandardTasks: false`), with separate Antigravity `1P`/`3P` quota buckets, multi-account rotation (`accounts.list` / `accounts.use`), AI Critic failover, and automatic idle GM/agent thread health rotation.
 - **Safe Declarative Generative UI & Decision Focus Deck:** Task-adaptive interactive cards (`7` archetypes, `12` composable zero-XSS blocks, `Trusted Chrome` protection for critical gates) across all `5` human-interaction surfaces, keyboard triage (`1`/`2`/`3`/`Enter`/`Esc`, `Shift+Ctrl/Cmd+K`, `6.5s` Undo), and live Quota Radar KPI strip.
 
 - **Executive GM, Project GMs & Persistent Specialist Chats:** One Golden Executive GM boardroom (with real-time live follow-ups, hidden `Executive Ops` isolation, and `1-Click Quick-Ignite`) oversees the portfolio while every project keeps its own isolated GM chat and every specialist seat keeps its own persistent chat.

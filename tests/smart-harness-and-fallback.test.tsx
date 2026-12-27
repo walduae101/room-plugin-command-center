@@ -7,8 +7,13 @@ import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { CommandCenterDb } from "../src/server/db";
 import {
   clearAccountTelemetryStateForTest,
+  computeAntigravityBucketPacing,
+  computeEffectiveProviderPacing,
   computeProviderPacing,
   ensureOptimalProviderAccount,
+  isCloudCreditsBilledModel,
+  isFreeUnlimitedModel,
+  markAntigravityBucketCooldown,
   maskAccountEmail,
   normalizeQuotaWindows,
   refreshProviderTelemetry,
@@ -20,10 +25,14 @@ import {
   clampEffortToSupported,
   selectAdaptiveModelCandidates,
 } from "../src/server/adaptive-router";
+import { buildAiServiceModelCandidates, evaluateTaskWithCritic } from "../src/server/critic";
 import {
   classifyProviderFailure,
   clearAutonomousContinuationState,
+  ensureExecutiveGmOpsThread,
+  ensureProjectGmThread,
   handleThreadEvent,
+  migrateLegacyDependencyHolds,
   spawnGmThreadWithFailover,
   spawnWithSmartFailover,
 } from "../src/server/orchestrator";
@@ -904,11 +913,254 @@ describe("SmartHarnessPanel & 5-level Settings UI", () => {
     );
 
     const inheritBtn = view.getByRole("button", { name: "يرث التنفيذي" });
+    expect(inheritBtn).toBeTruthy();
     fireEvent.click(inheritBtn);
     await waitFor(() => {
       expect(updateAllProjectsGmDefault).toHaveBeenCalledWith(
         expect.objectContaining({ mode: "inherit_exec" }),
       );
     });
+  });
+});
+
+describe("v1.0.5 Global 5-Tier Priority, Zero Cloudroom Credits & Live Failover", () => {
+  it("enforces exact default order: ChatGPT -> Claude -> Antigravity 1P -> Antigravity/Opus 3P -> Unlimited Free, excluding cloudroom-agent", () => {
+    const db = createTestDb();
+    db.syncProjects([{ id: "proj_prio", name: "Priority", kind: "standard" }]);
+    expect(DEFAULT_SMART_HARNESS_POLICY.allowCloudCreditsForStandardTasks).toBe(false);
+
+    const sel = selectAdaptiveModelCandidates(db, {
+      seatId: "seat_builder",
+      projectId: "proj_prio",
+      riskLevel: "high",
+      attemptIndex: 0,
+    });
+    const summary = sel.candidates.map((c) => `${c.providerId}:${c.model}`);
+    expect(sel.candidates[0]?.providerId).toBe("codex");
+    expect(sel.candidates[1]?.providerId).toBe("claude-code");
+    expect(sel.candidates[2]?.providerId).toBe("acp-antigravity");
+    expect(sel.candidates[2]?.model).not.toMatch(/claude|opus|sonnet/i);
+    expect(sel.candidates[3]?.providerId).toBe("acp-antigravity");
+    expect(sel.candidates[3]?.model).toBe("claude-opus-5-5");
+    expect(sel.candidates[4]?.providerId).toBe("acp-opencode");
+    expect(sel.candidates[4]?.model).toBe("opencode/big-pickle");
+    expect(summary.some((s) => s.startsWith("cloudroom-agent:"))).toBe(false);
+    expect(summary.some((s) => s.startsWith("uncensored:"))).toBe(false);
+
+    // Classifier helpers strictly block billed cloudroom/nearai models and allow only free unlimited.
+    expect(isCloudCreditsBilledModel("cloudroom-agent", "cloudroom/gpt-6.3-astra")).toBe(true);
+    expect(isCloudCreditsBilledModel("acp-opencode", "cloudroom/claude-opus-5.5")).toBe(true);
+    expect(isCloudCreditsBilledModel("acp-opencode", "nearai/openai/gpt-6.3-astra")).toBe(true);
+    expect(isFreeUnlimitedModel("acp-opencode", "opencode/big-pickle")).toBe(true);
+    expect(isFreeUnlimitedModel("acp-opencode", "opencode/deepseek-v4.1-flash-free")).toBe(true);
+    expect(isFreeUnlimitedModel("acp-opencode", "cloudroom/claude-opus-5.5")).toBe(false);
+    expect(isFreeUnlimitedModel("acp-opencode", "nearai/anthropic/claude-opus-5-5")).toBe(false);
+
+    // Emergency custom-pool fallback also excludes cloudroom-agent by default.
+    db.upsertSeat({
+      id: "seat_builder",
+      name: "Builder",
+      role: "Implementation Engineer",
+      modelMode: "custom",
+      modelPool: [
+        { providerId: "cloudroom-agent", model: "cloudroom/gpt-6.3-astra", reasoningLevel: "medium", permissionMode: null },
+        { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high", permissionMode: null },
+      ],
+    });
+    const customSel = selectAdaptiveModelCandidates(db, {
+      seatId: "seat_builder",
+      projectId: "proj_prio",
+      riskLevel: "medium",
+      attemptIndex: 0,
+    });
+    expect(customSel.candidates.some((c) => c.providerId === "cloudroom-agent")).toBe(false);
+    expect(customSel.candidates[0]?.providerId).toBe("codex");
+  });
+
+  it("separates Antigravity 1P and 3P (Opus) windows and keeps Opus healthy when 1P weekly is 98%", () => {
+    const db = createTestDb();
+    const now = Date.now();
+    const agWindows = normalizeQuotaWindows(
+      [
+        { label: "Five-hour limit", usedPercent: 19, resetsAt: now + 3 * 3_600_000 },
+        { label: "Weekly limit", usedPercent: 98, resetsAt: now + 3 * 86_400_000 },
+        { label: "Weekly · 3P", usedPercent: 8, resetsAt: now + 6 * 86_400_000 },
+      ],
+      now,
+    );
+    const eff = computeEffectiveProviderPacing(
+      "acp-antigravity",
+      agWindows,
+      "allowed",
+      null,
+      DEFAULT_SMART_HARNESS_POLICY,
+      now,
+    );
+    expect(eff.effectiveStatus).toBe("warning");
+    expect(eff.remainingPct).toBe(92);
+
+    db.upsertProviderHealth({
+      providerId: "codex",
+      status: "blocked",
+      usedPercent: 100,
+      resetsAtMs: now + 6 * 86_400_000,
+      ready: true,
+    });
+    db.upsertProviderHealth({
+      providerId: "claude-code",
+      status: "allowed",
+      ready: false,
+    });
+    // ready=0 MUST return false from isProviderHealthy!
+    expect(db.isProviderHealthy("claude-code", now)).toBe(false);
+
+    db.upsertProviderHealth({
+      providerId: "acp-antigravity",
+      status: eff.effectiveStatus,
+      usedPercent: eff.usedPercent,
+      resetsAtMs: eff.resetsAtMs,
+      pacingRegime: eff.pacingRegime,
+      windows: agWindows,
+      ready: true,
+    });
+
+    const pick = selectAdaptiveModelCandidates(db, {
+      seatId: "seat_builder",
+      projectId: "proj_ag",
+      riskLevel: "high",
+      attemptIndex: 0,
+    });
+    expect(pick.candidates[0]?.providerId).toBe("acp-antigravity");
+    expect(pick.candidates[0]?.model).toBe("claude-opus-5-5");
+
+    // 1P bucket cooldown must NOT block 3P Opus!
+    markAntigravityBucketCooldown("1p", now + 600_000);
+    expect(
+      computeAntigravityBucketPacing(agWindows, "allowed", null, DEFAULT_SMART_HARNESS_POLICY, "1p", now)
+        .effectiveStatus,
+    ).toBe("blocked");
+    expect(
+      computeAntigravityBucketPacing(agWindows, "allowed", null, DEFAULT_SMART_HARNESS_POLICY, "3p", now)
+        .effectiveStatus,
+    ).not.toBe("blocked");
+  });
+
+  it("AI Critic fails over across priority aiServices without getting stuck on Codex HTTP 429", async () => {
+    const db = createTestDb();
+    const now = Date.now();
+    db.syncProjects([{ id: "proj_cr", name: "CriticTest", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_cr", autonomyMode: "full_autonomous" });
+    const task = db.createTask({ projectId: "proj_cr", title: "Verify build", targetOutcome: "Pass tests" });
+    db.addEvidence({
+      taskId: task.id,
+      kind: "test_output",
+      summary: "All tests passed 10/10.",
+      details: "vitest exit 0",
+    });
+
+    db.upsertProviderHealth({ providerId: "codex", status: "blocked", resetsAtMs: now + 3_600_000, ready: true });
+    db.upsertProviderHealth({ providerId: "claude-code", status: "allowed", ready: true });
+    const agWindows = normalizeQuotaWindows(
+      [
+        { label: "Weekly limit", usedPercent: 98, resetsAt: now + 3 * 86_400_000 },
+        { label: "Weekly · 3P", usedPercent: 8, resetsAt: now + 6 * 86_400_000 },
+      ],
+      now,
+    );
+    db.upsertProviderHealth({
+      providerId: "acp-antigravity",
+      status: "warning",
+      windows: agWindows,
+      ready: true,
+    });
+
+    const cands = buildAiServiceModelCandidates(db);
+    expect(cands.map((c) => c.fullModel)).toEqual([
+      "claude-code/claude-sonnet-5-5",
+      "acp-antigravity/claude-opus-5-5",
+      "acp-antigravity/claude-sonnet-5-5",
+    ]);
+
+    const complete = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("HTTP 429: rate limit reached"))
+      .mockResolvedValueOnce({
+        verdict: "pass",
+        confidence: 92,
+        summary: "Verified via Antigravity Opus failover.",
+        gaps: [],
+      });
+    const { room } = makeFakeRoom();
+    (room as unknown as { experimental_aiServices: { complete: typeof complete } }).experimental_aiServices = {
+      complete,
+    };
+
+    const decision = await evaluateTaskWithCritic(room, db, task);
+    expect(decision.verdict).toBe("pass");
+    expect(decision.confidence).toBe(92);
+    expect((complete.mock.calls[0]?.[0] as { model?: string }).model).toBe("claude-code/claude-sonnet-5-5");
+    expect((complete.mock.calls[1]?.[0] as { model?: string }).model).toBe("acp-antigravity/claude-opus-5-5");
+  });
+
+  it("auto-rotates idle GM and Ops threads off errored/cloudroom-agent/blocked providers and stops deferral thrashing", async () => {
+    const db = createTestDb();
+    const now = Date.now();
+    db.syncProjects([{ id: "proj_rot", name: "RotProj", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_rot", gmThreadId: "thr_bad_gm", autonomyMode: "full_autonomous" });
+    db.setExecutiveOpsThreadId("thr_bad_ops");
+    db.upsertProviderHealth({ providerId: "codex", status: "blocked", resetsAtMs: now + 3_600_000, ready: true });
+    db.upsertProviderHealth({ providerId: "claude-code", status: "allowed", ready: true });
+
+    const spawned: Array<{ providerId?: string; title?: string }> = [];
+    const room = {
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      realtime: { publish: vi.fn() },
+      sdk: {
+        projects: { list: vi.fn(async () => [{ id: "proj_rot", name: "RotProj", kind: "standard" }]) },
+        threads: {
+          get: vi.fn(async ({ threadId }: { threadId: string }) => {
+            if (threadId === "thr_bad_gm") {
+              return { id: threadId, status: "error", providerId: "codex", archivedAt: null, deletedAt: null };
+            }
+            if (threadId === "thr_bad_ops") {
+              return { id: threadId, status: "idle", providerId: "cloudroom-agent", archivedAt: null, deletedAt: null };
+            }
+            return { id: threadId, status: "idle", providerId: "claude-code", archivedAt: null, deletedAt: null };
+          }),
+          spawn: vi.fn(async (args: { providerId?: string; title?: string }) => {
+            spawned.push(args);
+            return { id: `thr_new_${spawned.length}`, environmentId: "env_1" };
+          }),
+          archive: vi.fn(async () => undefined),
+          update: vi.fn(async () => undefined),
+          send: vi.fn(async () => undefined),
+          output: vi.fn(async () => ({ output: "" })),
+        },
+        plugins: { callRpc: vi.fn(async () => null) },
+        system: { providerStates: vi.fn(async () => ({ providers: [] })), usageLimits: vi.fn(async () => ({})) },
+        providers: { models: vi.fn(async () => ({})), list: vi.fn(async () => []) },
+        cloudroom: { status: vi.fn(async () => ({ ready: true, planUsage: null })) },
+      },
+    } as unknown as RoomPluginApi;
+
+    const projRes = await ensureProjectGmThread(room, db, "proj_rot");
+    expect(projRes.created).toBe(true);
+    expect(projRes.rotatedFromThreadId).toBe("thr_bad_gm");
+    expect(spawned[0]?.providerId).toBe("claude-code");
+
+    const opsRes = await ensureExecutiveGmOpsThread(room, db);
+    expect(opsRes.created).toBe(true);
+    expect(opsRes.rotatedFromThreadId).toBe("thr_bad_ops");
+    expect(spawned[1]?.providerId).toBe("claude-code");
+
+    // Watchdog anti-thrash: skipRecentlyDeferred holds a just-deferred task for 30m until a sibling finishes.
+    const held = db.createTask({ projectId: "proj_rot", title: "Deferred QA task", targetOutcome: "Wait" });
+    db.updateTask(held.id, { stage: "blocked", blockedKind: "gm_dependency_hold", blockedReason: "Waiting" }, "owner");
+    const mig = await migrateLegacyDependencyHolds(room, db, "proj_rot", {
+      skipRecentlyDeferred: true,
+      now: Date.now() + 60_000,
+    });
+    expect(mig.migratedCount).toBe(0);
+    expect(db.getTask(held.id)?.stage).toBe("blocked");
   });
 });

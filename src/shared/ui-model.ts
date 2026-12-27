@@ -719,6 +719,26 @@ export type ProviderHealthEntry = {
   activeAccountLabel?: string | null;
 };
 
+export type SmartHarnessPrioritySlot = {
+  id: "chatgpt" | "claude" | "antigravity" | "antigravity_opus" | "unlimited_free";
+  providerId: string;
+  labelEn: string;
+  labelAr: string;
+};
+
+export const DEFAULT_SMART_HARNESS_PRIORITY_ORDER: readonly SmartHarnessPrioritySlot[] = [
+  { id: "chatgpt", providerId: "codex", labelEn: "1. ChatGPT (Codex)", labelAr: "1. ChatGPT (Codex)" },
+  { id: "claude", providerId: "claude-code", labelEn: "2. Claude (Claude Code)", labelAr: "2. Claude (Claude Code)" },
+  { id: "antigravity", providerId: "acp-antigravity", labelEn: "3. Antigravity (Gemini)", labelAr: "3. Antigravity (Gemini)" },
+  { id: "antigravity_opus", providerId: "acp-antigravity", labelEn: "4. Antigravity / Opus", labelAr: "4. Antigravity / Opus" },
+  {
+    id: "unlimited_free",
+    providerId: "acp-opencode",
+    labelEn: "5. Best Unlimited Free (0 Cloud Credits)",
+    labelAr: "5. أقوى نموذج غير محدود مجاني (0 رصيد Cloudroom)",
+  },
+];
+
 export type SmartHarnessPolicy = {
   enabled: boolean;
   autoUpgradeOnStruggle: boolean;
@@ -732,6 +752,7 @@ export type SmartHarnessPolicy = {
   uncensoredEscalationEnabled: boolean;
   uncensoredAfterStandardRefusals: number;
   notifyOnUncensoredAndRedeem: boolean;
+  allowCloudCreditsForStandardTasks: boolean;
 };
 
 export const DEFAULT_SMART_HARNESS_POLICY: SmartHarnessPolicy = {
@@ -747,6 +768,7 @@ export const DEFAULT_SMART_HARNESS_POLICY: SmartHarnessPolicy = {
   uncensoredEscalationEnabled: true,
   uncensoredAfterStandardRefusals: 2,
   notifyOnUncensoredAndRedeem: true,
+  allowCloudCreditsForStandardTasks: false,
 };
 
 export function sanitizeSmartHarnessPolicy(
@@ -812,6 +834,10 @@ export function sanitizeSmartHarnessPolicy(
       typeof obj.notifyOnUncensoredAndRedeem === "boolean"
         ? obj.notifyOnUncensoredAndRedeem
         : base.notifyOnUncensoredAndRedeem,
+    allowCloudCreditsForStandardTasks:
+      typeof obj.allowCloudCreditsForStandardTasks === "boolean"
+        ? obj.allowCloudCreditsForStandardTasks
+        : base.allowCloudCreditsForStandardTasks,
   };
 }
 

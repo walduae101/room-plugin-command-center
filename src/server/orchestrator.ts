@@ -52,7 +52,11 @@ import {
 } from "./adaptive-router";
 import {
   STANDARD_PROVIDER_FALLBACK_ORDER,
+  computeAntigravityBucketPacing,
   ensureOptimalProviderAccount,
+  isAntigravity3pModel,
+  isAntigravity3pWindow,
+  markAntigravityBucketCooldown,
   tryRotateProviderAccount,
 } from "./provider-telemetry";
 import {
@@ -288,6 +292,49 @@ const goalAuditStateByProject = new BoundedMap<
 const inFlightEnsureThread = new Map<string, Promise<unknown>>();
 const nonGitProjectCache = new BoundedMap<string, number>(500, 15 * 60_000);
 const rotationFailureBackoff = new BoundedMap<string, { failCount: number; nextRetryAt: number }>(500);
+const providerHealthRotationCooldown = new BoundedMap<string, number>(300, 5 * 60_000);
+
+function inspectThreadProviderHealthForRotation(
+  db: CommandCenterDb,
+  existingThread: unknown,
+  rotationKey: string,
+  now = Date.now(),
+): string | null {
+  if (!existingThread || isThreadCurrentlyBusy(existingThread)) return null;
+  const lastRot = providerHealthRotationCooldown.get(rotationKey);
+  if (lastRot && now - lastRot < 5 * 60_000) return null;
+  const t = existingThread as {
+    providerId?: string | null;
+    status?: string | null;
+    lastTurnModel?: string | null;
+    modelOverride?: string | null;
+  };
+  const pid = (t.providerId ?? "").trim();
+  const model = (t.lastTurnModel ?? t.modelOverride ?? "").trim();
+  const policy = db.getSmartHarnessPolicy();
+
+  if (pid === "cloudroom-agent" && !policy.allowCloudCreditsForStandardTasks) {
+    return "Migrating off Cloudroom Credits to the default zero-credit priority chain.";
+  }
+  if (pid && !db.isProviderHealthy(pid, now)) {
+    return `Provider ${pid} is currently exhausted or unavailable; rotating to next priority provider.`;
+  }
+  if (pid === "acp-antigravity" && (!model || !isAntigravity3pModel(model))) {
+    const h = db.listProviderHealth().find((x) => x.providerId === "acp-antigravity");
+    const has3p = (h?.windows ?? []).some((w) => isAntigravity3pWindow(w.label));
+    if (has3p) {
+      const p1 = computeAntigravityBucketPacing(h!.windows ?? [], h!.status, null, policy, "1p", now);
+      const p3 = computeAntigravityBucketPacing(h!.windows ?? [], h!.status, null, policy, "3p", now);
+      if (p1.effectiveStatus === "blocked" && p3.effectiveStatus !== "blocked") {
+        return "Antigravity 1P quota exhausted; rotating to next priority provider (Antigravity Opus 3P / free fallback).";
+      }
+    }
+  }
+  if (t.status === "error") {
+    return "Previous session is in error state; rotating to a healthy priority provider.";
+  }
+  return null;
+}
 
 export function clearNonGitProjectCache(projectId?: string): void {
   if (projectId) {
@@ -591,26 +638,36 @@ export async function spawnWithSmartFailover(params: {
           }
         }
         if (failureKind === "quota_or_rate_limit" || failureKind === "provider_unavailable") {
-          // Try rotating to a healthy sibling account on the SAME provider BEFORE failing over to another provider!
-          if (rotationsForChoice < 2) {
-            const triedSet = triedAccountsByProvider.get(choice.providerId) ?? new Set<string>();
-            const rot = await tryRotateProviderAccount(room, db, choice.providerId, {
-              reason: errStr,
-              excludeAccountIds: [...triedSet],
-              mode: "failover",
-              bypassThrottle: true,
-              projectId: params.projectIdForLog ?? baseArgs.projectId,
-              taskId: params.taskId ?? null,
-            }).catch(() => ({ switched: false as const }));
-            if (rot.switched) {
-              if ("fromAccountId" in rot && rot.fromAccountId) triedSet.add(rot.fromAccountId);
-              if ("toAccountId" in rot && rot.toAccountId) triedSet.add(rot.toAccountId);
-              triedAccountsByProvider.set(choice.providerId, triedSet);
-              rotationsForChoice += 1;
-              continue;
+          // For Antigravity 429/quota, cool down ONLY the hit bucket (1P Gemini vs 3P Opus)
+          // so Opus 3P stays available immediately if Gemini 1P hits its weekly cap.
+          if (choice.providerId === "acp-antigravity" && failureKind === "quota_or_rate_limit") {
+            markAntigravityBucketCooldown(
+              isAntigravity3pModel(choice.model) ? "3p" : "1p",
+              null,
+              10 * 60_000,
+            );
+          } else {
+            // Try rotating to a healthy sibling account on the SAME provider BEFORE failing over to another provider!
+            if (rotationsForChoice < 2) {
+              const triedSet = triedAccountsByProvider.get(choice.providerId) ?? new Set<string>();
+              const rot = await tryRotateProviderAccount(room, db, choice.providerId, {
+                reason: errStr,
+                excludeAccountIds: [...triedSet],
+                mode: "failover",
+                bypassThrottle: true,
+                projectId: params.projectIdForLog ?? baseArgs.projectId,
+                taskId: params.taskId ?? null,
+              }).catch(() => ({ switched: false as const }));
+              if (rot.switched) {
+                if ("fromAccountId" in rot && rot.fromAccountId) triedSet.add(rot.fromAccountId);
+                if ("toAccountId" in rot && rot.toAccountId) triedSet.add(rot.toAccountId);
+                triedAccountsByProvider.set(choice.providerId, triedSet);
+                rotationsForChoice += 1;
+                continue;
+              }
             }
+            recordProviderCooldown(db, choice.providerId, failureKind, errStr);
           }
-          recordProviderCooldown(db, choice.providerId, failureKind, errStr);
         } else if (failureKind === "policy_refusal") {
           // Do NOT rotate accounts on the same provider or block globally on a safety refusal.
           refusedHere.add(choice.providerId);
@@ -1381,7 +1438,8 @@ export async function ensureExecutiveGmThread(
       const existing = await room.sdk.threads.get({ threadId: existingId });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
         const storedFp = db.getGmThreadToolsFingerprint();
-        if (storedFp === GM_TOOLS_FINGERPRINT) {
+        const healthReason = inspectThreadProviderHealthForRotation(db, existing, "exec_gm");
+        if (storedFp === GM_TOOLS_FINGERPRINT && !healthReason) {
           if (gmSeat.modelMode === "custom" && (execOpts.model || execOpts.reasoningLevel)) {
             await room.sdk.threads
               .update({
@@ -1393,7 +1451,7 @@ export async function ensureExecutiveGmThread(
           }
           return { threadId: existing.id, created: false };
         }
-        // Stored fingerprint is stale or missing -> Codex/provider can't inject new tools into existing thread.
+        // Stored fingerprint is stale or provider unhealthy/errored -> rotate idle thread.
         if (isThreadCurrentlyBusy(existing)) {
           return {
             threadId: existing.id,
@@ -1401,9 +1459,11 @@ export async function ensureExecutiveGmThread(
             staleToolsPending: true,
           };
         }
+        if (healthReason) providerHealthRotationCooldown.set("exec_gm", Date.now());
         rotateFromId = existing.id;
         rotateReason =
           rotateReason ||
+          healthReason ||
           "Previous session predates updated Command Center GM tools (including hq_gm_review_task, hq_hire_project_agent, hq_retire_project_agent, hq_replan_project_scope).";
       }
     } catch {
@@ -1510,12 +1570,14 @@ export async function ensureExecutiveGmOpsThread(
     try {
       const existing = await room.sdk.threads.get({ threadId: existingId });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
-        if (db.getExecutiveOpsToolsFingerprint() === EXECUTIVE_OPS_TOOLS_FINGERPRINT) {
+        const healthReason = inspectThreadProviderHealthForRotation(db, existing, "exec_ops");
+        if (db.getExecutiveOpsToolsFingerprint() === EXECUTIVE_OPS_TOOLS_FINGERPRINT && !healthReason) {
           return { threadId: existing.id, created: false };
         }
         if (isThreadCurrentlyBusy(existing)) {
           return { threadId: existing.id, created: false, staleToolsPending: true };
         }
+        if (healthReason) providerHealthRotationCooldown.set("exec_ops", Date.now());
         rotateFromId = existing.id;
       }
     } catch {
@@ -1627,7 +1689,12 @@ export async function ensureProjectGmThread(
       const existing = await room.sdk.threads.get({ threadId: project.gmThreadId });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
         const storedFp = db.getProjectGmToolsFingerprint(project.projectId, "custom");
-        if (storedFp === PROJECT_GM_TOOLS_FINGERPRINT) {
+        const healthReason = inspectThreadProviderHealthForRotation(
+          db,
+          existing,
+          `proj_gm:${project.projectId}`,
+        );
+        if (storedFp === PROJECT_GM_TOOLS_FINGERPRINT && !healthReason) {
           if (execOpts.model || execOpts.reasoningLevel) {
             await room.sdk.threads
               .update({
@@ -1647,9 +1714,11 @@ export async function ensureProjectGmThread(
             staleToolsPending: true,
           };
         }
+        if (healthReason) providerHealthRotationCooldown.set(`proj_gm:${project.projectId}`, Date.now());
         rotateFromId = existing.id;
         rotateReason =
           rotateReason ||
+          healthReason ||
           "Previous Project GM session predates updated Command Center GM tools.";
       }
     } catch {
@@ -1805,7 +1874,9 @@ export async function ensureAgentSeatThread(
     try {
       const existing = await room.sdk.threads.get({ threadId: existingRec.threadId });
       if (existing && existing.archivedAt == null && existing.deletedAt == null) {
-        if (existingRec.toolsFingerprint === SEAT_AGENT_TOOLS_FINGERPRINT) {
+        const seatRotKey = `seat:${seat.id}:${effectiveProjectId ?? "global"}`;
+        const healthReason = inspectThreadProviderHealthForRotation(db, existing, seatRotKey);
+        if (existingRec.toolsFingerprint === SEAT_AGENT_TOOLS_FINGERPRINT && !healthReason) {
           return {
             threadId: existing.id,
             created: false,
@@ -1824,9 +1895,11 @@ export async function ensureAgentSeatThread(
             staleToolsPending: true,
           };
         }
+        if (healthReason) providerHealthRotationCooldown.set(seatRotKey, Date.now());
         rotateFromId = existing.id;
         rotateReason =
           rotateReason ||
+          healthReason ||
           "Previous agent chat session predates updated Command Center tools.";
       }
     } catch {
@@ -1960,35 +2033,50 @@ export async function rotateStaleGmThreadsIfIdle(
     rotationFailureBackoff.delete(key);
   };
 
-  const execId = db.getGmThreadId();
-  if (execId && db.getGmThreadToolsFingerprint() !== GM_TOOLS_FINGERPRINT && canAttempt("exec_gm")) {
+  const needsHealthCheck = async (threadId: string, key: string): Promise<string | null> => {
+    if (typeof room.sdk?.threads?.get !== "function") return null;
     try {
-      const res = await ensureExecutiveGmThread(room, db, {
-        reason: "Automatic upgrade to activate the latest GM tools.",
-      });
-      markSuccess("exec_gm");
-      if (res.rotatedFromThreadId) rotated.push(res.threadId);
-    } catch (err) {
-      markFailure("exec_gm");
-      room.log.warn(`Could not rotate Executive GM thread: ${String(err)}`);
+      const th = await room.sdk.threads.get({ threadId });
+      if (!th || th.archivedAt != null || th.deletedAt != null) return null;
+      return inspectThreadProviderHealthForRotation(db, th, key, now);
+    } catch {
+      return null;
+    }
+  };
+
+  const execId = db.getGmThreadId();
+  if (execId && canAttempt("exec_gm")) {
+    const stale = db.getGmThreadToolsFingerprint() !== GM_TOOLS_FINGERPRINT;
+    const healthReason = stale ? null : await needsHealthCheck(execId, "exec_gm");
+    if (stale || healthReason) {
+      try {
+        const res = await ensureExecutiveGmThread(room, db, {
+          reason: healthReason ?? "Automatic upgrade to activate the latest GM tools.",
+        });
+        markSuccess("exec_gm");
+        if (res.rotatedFromThreadId) rotated.push(res.threadId);
+      } catch (err) {
+        markFailure("exec_gm");
+        room.log.warn(`Could not rotate Executive GM thread: ${String(err)}`);
+      }
     }
   }
 
   const execOpsId = db.getExecutiveOpsThreadId();
-  if (
-    execOpsId &&
-    db.getExecutiveOpsToolsFingerprint() !== EXECUTIVE_OPS_TOOLS_FINGERPRINT &&
-    canAttempt("exec_ops")
-  ) {
-    try {
-      const res = await ensureExecutiveGmOpsThread(room, db, {
-        reason: "Automatic upgrade to activate the latest GM ops tools.",
-      });
-      markSuccess("exec_ops");
-      if (res.rotatedFromThreadId) rotated.push(res.threadId);
-    } catch (err) {
-      markFailure("exec_ops");
-      room.log.warn(`Could not rotate Executive GM Ops thread: ${String(err)}`);
+  if (execOpsId && canAttempt("exec_ops")) {
+    const stale = db.getExecutiveOpsToolsFingerprint() !== EXECUTIVE_OPS_TOOLS_FINGERPRINT;
+    const healthReason = stale ? null : await needsHealthCheck(execOpsId, "exec_ops");
+    if (stale || healthReason) {
+      try {
+        const res = await ensureExecutiveGmOpsThread(room, db, {
+          reason: healthReason ?? "Automatic upgrade to activate the latest GM ops tools.",
+        });
+        markSuccess("exec_ops");
+        if (res.rotatedFromThreadId) rotated.push(res.threadId);
+      } catch (err) {
+        markFailure("exec_ops");
+        room.log.warn(`Could not rotate Executive GM Ops thread: ${String(err)}`);
+      }
     }
   }
 
@@ -1996,20 +2084,21 @@ export async function rotateStaleGmThreadsIfIdle(
   for (const project of projects) {
     if (project.hidden) continue;
     const pgKey = `proj_gm:${project.projectId}`;
-    if (
-      project.gmThreadId &&
-      db.getProjectGmToolsFingerprint(project.projectId, "custom") !== PROJECT_GM_TOOLS_FINGERPRINT &&
-      canAttempt(pgKey)
-    ) {
-      try {
-        const res = await ensureProjectGmThread(room, db, project.projectId, {
-          reason: "Automatic upgrade to activate the latest GM tools.",
-        });
-        markSuccess(pgKey);
-        if (res.rotatedFromThreadId) rotated.push(res.threadId);
-      } catch (err) {
-        markFailure(pgKey);
-        room.log.warn(`Could not rotate Project GM thread for ${project.projectId}: ${String(err)}`);
+    if (project.gmThreadId && canAttempt(pgKey)) {
+      const stale =
+        db.getProjectGmToolsFingerprint(project.projectId, "custom") !== PROJECT_GM_TOOLS_FINGERPRINT;
+      const healthReason = stale ? null : await needsHealthCheck(project.gmThreadId, pgKey);
+      if (stale || healthReason) {
+        try {
+          const res = await ensureProjectGmThread(room, db, project.projectId, {
+            reason: healthReason ?? "Automatic upgrade to activate the latest GM tools.",
+          });
+          markSuccess(pgKey);
+          if (res.rotatedFromThreadId) rotated.push(res.threadId);
+        } catch (err) {
+          markFailure(pgKey);
+          room.log.warn(`Could not rotate Project GM thread for ${project.projectId}: ${String(err)}`);
+        }
       }
     }
     const poKey = `proj_ops:${project.projectId}`;
@@ -2029,17 +2118,20 @@ export async function rotateStaleGmThreadsIfIdle(
     }
   }
 
-  // Rotate idle stale persistent seat_agent threads so they pick up peer collaboration tools.
+  // Rotate idle stale/unhealthy persistent seat_agent threads so they stay on healthy priority providers.
   for (const st of db.listAgentSeatThreads()) {
     const rec = db.getAgentSeatThread(st.seatId, st.projectId);
-    if (rec?.toolsFingerprint === SEAT_AGENT_TOOLS_FINGERPRINT) continue;
     const stKey = `seat:${st.seatId}:${st.projectId ?? "global"}`;
     if (!canAttempt(stKey)) continue;
+    const stale = rec?.toolsFingerprint !== SEAT_AGENT_TOOLS_FINGERPRINT;
+    const healthReason =
+      stale || !rec?.threadId ? null : await needsHealthCheck(rec.threadId, stKey);
+    if (!stale && !healthReason) continue;
     try {
       const res = await ensureAgentSeatThread(room, db, {
         seatId: st.seatId,
         projectId: st.projectId,
-        reason: "Automatic upgrade to activate peer collaboration & task-claim tools.",
+        reason: healthReason ?? "Automatic upgrade to activate peer collaboration & task-claim tools.",
       });
       markSuccess(stKey);
       if (res.rotatedFromThreadId) rotated.push(res.threadId);
@@ -5691,8 +5783,14 @@ export async function migrateLegacyDependencyHolds(
   room: RoomPluginApi,
   db: CommandCenterDb,
   projectId?: string | null,
-  opts?: { skipHumanWalls?: boolean; skipExplicitBlockedSubtasks?: boolean },
+  opts?: {
+    skipHumanWalls?: boolean;
+    skipExplicitBlockedSubtasks?: boolean;
+    skipRecentlyDeferred?: boolean;
+    now?: number;
+  },
 ): Promise<{ migratedCount: number; unblockedCount: number }> {
+  const now = opts?.now ?? Date.now();
   const snap = db.getSnapshot();
   const scopeTasks = projectId
     ? snap.tasks.filter((t) => t.projectId === projectId)
@@ -5707,6 +5805,16 @@ export async function migrateLegacyDependencyHolds(
   const touchedProjects = new Set<string>();
 
   for (const task of heldTasks) {
+    if (opts?.skipRecentlyDeferred && now - task.updatedAt < 30 * 60_000) {
+      const siblingCompletedSince = scopeTasks.some(
+        (s) =>
+          s.projectId === task.projectId &&
+          s.id !== task.id &&
+          s.stage === "done" &&
+          s.updatedAt > task.updatedAt,
+      );
+      if (!siblingCompletedSince) continue;
+    }
     if (
       opts?.skipExplicitBlockedSubtasks &&
       hasOnlyBlockedRemainingSteps(snap.subtasks, task.id)
@@ -5905,6 +6013,8 @@ export async function healFullAutonomousProjects(
       const mig = await migrateLegacyDependencyHolds(room, db, project.projectId, {
         skipHumanWalls: true,
         skipExplicitBlockedSubtasks: true,
+        skipRecentlyDeferred: true,
+        now,
       });
       migratedCount += mig.migratedCount;
     }

@@ -8,8 +8,13 @@ import { getCachedCapabilities } from "./capability-registry";
 import type { CommandCenterDb } from "./db";
 import {
   STANDARD_PROVIDER_FALLBACK_ORDER,
+  computeAntigravityBucketPacing,
   getCachedTelemetry,
   getCatalogModelsForProvider,
+  isAntigravity3pModel,
+  isAntigravity3pWindow,
+  isCloudCreditsBilledModel,
+  isFreeUnlimitedModel,
   type CatalogModelInfo,
   type ModelTier,
 } from "./provider-telemetry";
@@ -204,36 +209,88 @@ function baseEffortForComplexity(complexity: TaskComplexity): string {
   return "high";
 }
 
-function resolveCandidateProviders(
+function pickBestFreeUnlimitedModels(
+  catalog: readonly CatalogModelInfo[],
+  maxCount = 3,
+): CatalogModelInfo[] {
+  const free = catalog.filter(
+    (m) =>
+      !m.isUncensored &&
+      !isCloudCreditsBilledModel(m.providerId, m.model, m.creditsPer1M) &&
+      (m.isFreeUnlimited === true ||
+        isFreeUnlimitedModel(
+          m.providerId,
+          m.model,
+          m.displayName,
+          undefined,
+          m.creditsPer1M,
+        )),
+  );
+  const rankModel = (m: CatalogModelInfo): number => {
+    const id = m.model.toLowerCase();
+    if (id === "opencode/big-pickle") return 100;
+    if (id.includes("deepseek-v4.1-flash-free")) return 95;
+    if (id.includes("nemotron-3.5-super-vl-free")) return 92;
+    if (id.includes("muse-ember-1.1-free")) return 86;
+    if (id.includes("nemotron-3.5-lightning-free")) return 80;
+    if (id.includes("hy4-flash-free")) return 76;
+    if (id.includes("flint-v1.1-free")) return 72;
+    if (id.includes("iceman-free")) return 70;
+    if (id.includes("mimo-v2.6-flash-free")) return 65;
+    return m.tier === "frontier" ? 60 : m.tier === "standard" ? 50 : 40;
+  };
+  return [...free].sort((a, b) => rankModel(b) - rankModel(a)).slice(0, maxCount);
+}
+
+function isProviderReadyInTelemetry(
+  pid: string,
+  healthMap: Map<string, ProviderHealthEntry>,
+): boolean {
+  const h = healthMap.get(pid);
+  if (h?.ready === false) return false;
+  const telemetry = getCachedTelemetry();
+  if (telemetry && telemetry.readyProviderIds.length > 0) {
+    if (telemetry.readyProviderIds.includes(pid)) return true;
+    // Allow providers explicitly seeded as ready/healthy in DB (e.g. unit tests) only if not marked ready=false.
+    if (h) return true;
+    return false;
+  }
+  return true;
+}
+
+type PrioritySlotDef = {
+  slotId: string;
+  providerId: string;
+  slotBase: number;
+  bucket?: "1p" | "3p";
+  freeOnly?: boolean;
+  cloudCreditsFallback?: boolean;
+};
+
+function resolvePrioritySlots(
   healthMap: Map<string, ProviderHealthEntry>,
   requireUncensored: boolean,
-): string[] {
+  allowCloudCreditsForStandardTasks: boolean,
+): PrioritySlotDef[] {
   if (requireUncensored) {
-    return ["uncensored"];
+    return [{ slotId: "uncensored", providerId: "uncensored", slotBase: 1000 }];
   }
-  const telemetry = getCachedTelemetry();
-  const readyIds =
-    telemetry && telemetry.readyProviderIds.length > 0
-      ? new Set(telemetry.readyProviderIds)
-      : null;
-
-  const pool = new Set<string>();
-  for (const pid of STANDARD_PROVIDER_FALLBACK_ORDER) {
-    if (readyIds && !readyIds.has(pid)) continue;
-    pool.add(pid);
+  const slots: PrioritySlotDef[] = [
+    { slotId: "chatgpt", providerId: "codex", slotBase: 1000 },
+    { slotId: "claude", providerId: "claude-code", slotBase: 900 },
+    { slotId: "antigravity:1p", providerId: "acp-antigravity", slotBase: 800, bucket: "1p" },
+    { slotId: "antigravity:3p", providerId: "acp-antigravity", slotBase: 700, bucket: "3p" },
+    { slotId: "unlimited_free", providerId: "acp-opencode", slotBase: 200, freeOnly: true },
+  ];
+  if (allowCloudCreditsForStandardTasks) {
+    slots.push({
+      slotId: "cloudroom_credits",
+      providerId: "cloudroom-agent",
+      slotBase: 100,
+      cloudCreditsFallback: true,
+    });
   }
-  // Ensure we also consider healthy providers already recorded in DB (e.g. unit tests)
-  for (const [pid, h] of healthMap.entries()) {
-    if (pid === "uncensored") continue;
-    if (h.ready === false) continue;
-    if (STANDARD_PROVIDER_FALLBACK_ORDER.includes(pid)) {
-      pool.add(pid);
-    }
-  }
-  if (pool.size === 0) {
-    for (const pid of STANDARD_PROVIDER_FALLBACK_ORDER) pool.add(pid);
-  }
-  return [...pool];
+  return slots.filter((s) => isProviderReadyInTelemetry(s.providerId, healthMap));
 }
 
 export type SmartHarnessSelection = {
@@ -317,8 +374,13 @@ export function buildSmartHarnessCandidates(
       : 1
     : 0;
 
-  const providerIds = resolveCandidateProviders(healthMap, Boolean(args.requireUncensored));
+  const slots = resolvePrioritySlots(
+    healthMap,
+    Boolean(args.requireUncensored),
+    Boolean(policy.allowCloudCreditsForStandardTasks),
+  );
   const scored: Array<{
+    slotId: string;
     providerId: string;
     score: number;
     regime: ProviderPacingRegime;
@@ -329,12 +391,23 @@ export function buildSmartHarnessCandidates(
     redeemed: boolean;
   }> = [];
 
-  for (const pid of providerIds) {
+  for (const slot of slots) {
+    const pid = slot.providerId;
     const h = healthMap.get(pid);
+    const has3pWindows =
+      slot.bucket !== undefined && (h?.windows ?? []).some((w) => isAntigravity3pWindow(w.label));
     // Multi-account aware scoring: evaluate the best usable sibling account when enabled.
     const multiUsable =
-      policy.autoSwitchAccounts && h?.accounts && h.accounts.length > 1
-        ? h.accounts.filter((a) => a.usable && a.pacingRegime !== "blocked" && !(a.limitedUntilMs && a.limitedUntilMs > now))
+      !slot.bucket &&
+      policy.autoSwitchAccounts &&
+      h?.accounts &&
+      h.accounts.length > 1
+        ? h.accounts.filter(
+            (a) =>
+              a.usable &&
+              a.pacingRegime !== "blocked" &&
+              !(a.limitedUntilMs && a.limitedUntilMs > now),
+          )
         : [];
     const bestMultiAcc =
       multiUsable.length > 0
@@ -350,34 +423,98 @@ export function buildSmartHarnessCandidates(
             return sb - sa;
           })[0]!
         : null;
-    const blocked =
-      bestMultiAcc !== null
-        ? false
-        : !db.isProviderHealthy(pid, now) || h?.pacingRegime === "blocked";
-    const excluded = excludeSet.has(pid);
-    const regime: ProviderPacingRegime = bestMultiAcc?.pacingRegime ?? h?.pacingRegime ?? "unknown";
-    const remainingPct =
-      bestMultiAcc?.remainingPct !== null && bestMultiAcc?.remainingPct !== undefined
-        ? bestMultiAcc.remainingPct
-        : h?.remainingPct !== null && h?.remainingPct !== undefined
-          ? h.remainingPct
-          : h?.usedPercent !== null && h?.usedPercent !== undefined
-            ? Math.max(0, 100 - h.usedPercent)
-            : 70;
 
-    let score = roleAffinityBonus(pid, args.seatRole ?? "", Boolean(args.isGm));
-    if (blocked) score -= 500;
-    if (excluded) score -= 200;
+    let blocked: boolean;
+    let regime: ProviderPacingRegime;
+    let remainingPct: number;
 
-    if (policy.enabled) {
-      if (regime === "redeem_surplus" && policy.autoRedeemSurplus) score += 45;
-      if (regime === "conserve") score -= 25;
-      score += Math.round((remainingPct / 100) * 20);
+    if (slot.bucket && pid === "acp-antigravity") {
+      const bp = computeAntigravityBucketPacing(
+        h?.windows ?? [],
+        h?.status ?? "unknown",
+        h?.status === "blocked" ? h.resetsAtMs : null,
+        policy,
+        slot.bucket,
+        now,
+      );
+      blocked =
+        h?.ready === false ||
+        bp.effectiveStatus === "blocked" ||
+        (!has3pWindows && !db.isProviderHealthy(pid, now));
+      regime = bp.pacingRegime;
+      remainingPct = bp.remainingPct ?? 70;
+    } else {
+      blocked =
+        bestMultiAcc !== null
+          ? false
+          : !db.isProviderHealthy(pid, now) || h?.pacingRegime === "blocked";
+      regime = bestMultiAcc?.pacingRegime ?? h?.pacingRegime ?? "unknown";
+      remainingPct =
+        bestMultiAcc?.remainingPct !== null && bestMultiAcc?.remainingPct !== undefined
+          ? bestMultiAcc.remainingPct
+          : h?.remainingPct !== null && h?.remainingPct !== undefined
+            ? h.remainingPct
+            : h?.usedPercent !== null && h?.usedPercent !== undefined
+              ? Math.max(0, 100 - h.usedPercent)
+              : 70;
     }
 
-    const catalog = getCatalogModelsForProvider(pid).filter((m) =>
+    const excluded = excludeSet.has(pid) || excludeSet.has(slot.slotId);
+    let score = slot.slotBase;
+    if (blocked) score -= 1000;
+    if (excluded) score -= 400;
+
+    if (policy.enabled && slot.slotBase >= 700) {
+      if (regime === "redeem_surplus" && policy.autoRedeemSurplus) score += 150;
+      if (regime === "conserve") score -= 25;
+      score += Math.round((remainingPct / 100) * 15);
+    }
+
+    const rawCatalog = getCatalogModelsForProvider(pid).filter((m) =>
       args.requireUncensored ? m.isUncensored : !m.isUncensored,
     );
+
+    if (slot.freeOnly) {
+      const bestFree = pickBestFreeUnlimitedModels(rawCatalog, 3);
+      bestFree.forEach((picked, idx) => {
+        const desiredEffort =
+          shouldPromoteForStruggle || complexity === "complex" || complexity === "critical"
+            ? "high"
+            : picked.defaultReasoningEffort ?? "medium";
+        const safeEffort = clampEffortToSupported(desiredEffort, picked.supportedEfforts);
+        scored.push({
+          slotId: slot.slotId,
+          providerId: pid,
+          score: score - idx,
+          regime,
+          blocked,
+          excluded,
+          degraded: false,
+          redeemed: false,
+          entry: {
+            providerId: pid,
+            model: picked.model,
+            reasoningLevel: safeEffort ?? picked.defaultReasoningEffort ?? "medium",
+            permissionMode: args.fallbackPerm ?? null,
+          },
+        });
+      });
+      continue;
+    }
+
+    const catalog =
+      slot.bucket === "1p"
+        ? rawCatalog.filter((m) => !isAntigravity3pModel(m.model))
+        : slot.bucket === "3p"
+          ? rawCatalog.filter((m) => isAntigravity3pModel(m.model))
+          : args.requireUncensored
+            ? rawCatalog
+            : rawCatalog.filter(
+                (m) =>
+                  slot.cloudCreditsFallback ||
+                  !isCloudCreditsBilledModel(m.providerId, m.model, m.creditsPer1M),
+              );
+
     let targetTierIdx = tierIndex(baseTierForComplexity(complexity));
     let desiredEffort = baseEffortForComplexity(complexity);
     let degraded = false;
@@ -411,14 +548,30 @@ export function buildSmartHarnessCandidates(
       }
     }
 
-    const picked = pickModelForTier(catalog, tierFromIndex(targetTierIdx));
+    // Slot 4 (Antigravity / Opus) strongly prefers Opus unless simple + conserving and Opus missing.
+    let picked: CatalogModelInfo | null = null;
+    if (slot.bucket === "3p") {
+      const opus = catalog.find((m) => /opus/i.test(m.model));
+      const sonnet = catalog.find((m) => /sonnet/i.test(m.model));
+      picked =
+        degraded && complexity === "simple" && sonnet
+          ? sonnet
+          : opus ?? pickModelForTier(catalog, tierFromIndex(targetTierIdx));
+    } else if (pid === "claude-code" && targetTierIdx === 2) {
+      picked =
+        catalog.find((m) => /claude-opus-5-5\[1m\]/i.test(m.model)) ??
+        catalog.find((m) => /claude-opus-5\[1m\]/i.test(m.model)) ??
+        pickModelForTier(catalog, "frontier");
+    } else {
+      picked = pickModelForTier(catalog, tierFromIndex(targetTierIdx));
+    }
     if (!picked) continue;
 
-    // Apply outcome history adjustment (+/- 10 pts)
+    // Apply outcome history adjustment (+/- 10 pts, never flips 100-pt priority slots)
     const key = `${pid}/${picked.model}`;
     const stat = outcomeStats.get(key);
     if (stat && stat.passed + stat.failed >= 2) {
-      score += Math.round((stat.rate - 0.5) * 20);
+      score += Math.max(-10, Math.min(10, Math.round((stat.rate - 0.5) * 20)));
     }
 
     const safeEffort = clampEffortToSupported(
@@ -427,6 +580,7 @@ export function buildSmartHarnessCandidates(
     );
 
     scored.push({
+      slotId: slot.slotId,
       providerId: pid,
       score,
       regime,
@@ -446,7 +600,7 @@ export function buildSmartHarnessCandidates(
   scored.sort((a, b) => b.score - a.score);
 
   const healthyNonExcluded = scored.filter((s) => !s.blocked && !s.excluded);
-  const top = healthyNonExcluded[0] ?? scored[0];
+  const top = healthyNonExcluded[0] ?? scored.find((s) => !s.blocked) ?? scored[0];
   const anyConservedSkipped =
     scored.some((s) => !s.blocked && s.regime === "conserve") &&
     healthyNonExcluded.length > 0 &&
@@ -454,16 +608,21 @@ export function buildSmartHarnessCandidates(
 
   const reasonParts: string[] = [];
   if (args.requireUncensored) reasonParts.push("uncensored-fallback");
+  if (top?.slotId) reasonParts.push(`priority:${top.slotId}`);
   if (top?.redeemed) reasonParts.push("redeem-surplus");
   if (top?.degraded) reasonParts.push("conserve-savings");
   if (shouldPromoteForStruggle) reasonParts.push(`struggle-upgrade+${promoteSteps}`);
   if (excludeSet.size > 0) reasonParts.push(`excluded:${[...excludeSet].join(",")}`);
   if (reasonParts.length === 0) reasonParts.push(`balanced:${complexity}`);
 
-  // Prefer non-blocked candidates first; keep blocked only as absolute last resort when nothing else exists.
-  const ordered = healthyNonExcluded.length > 0
-    ? [...healthyNonExcluded, ...scored.filter((s) => !s.blocked && s.excluded)]
-    : scored;
+  // Strict rule: never fall back to blocked slots when any healthy slot exists;
+  // keep excluded healthy slots behind non-excluded healthy slots.
+  const ordered =
+    healthyNonExcluded.length > 0
+      ? [...healthyNonExcluded, ...scored.filter((s) => !s.blocked && s.excluded)]
+      : scored.some((s) => !s.blocked)
+        ? scored.filter((s) => !s.blocked)
+        : scored;
 
   return {
     candidates: ordered.map((s) => s.entry),
@@ -632,6 +791,9 @@ export function selectAdaptiveModelCandidates(
   const blocked: ModelChoiceEntry[] = [];
 
   for (const raw of spec.choices) {
+    if (!policy.allowCloudCreditsForStandardTasks && raw.providerId === "cloudroom-agent") {
+      continue;
+    }
     const catalogModel = getCatalogModelsForProvider(raw.providerId).find(
       (m) => m.model === raw.model,
     );
@@ -644,7 +806,25 @@ export function selectAdaptiveModelCandidates(
         : desiredEffort;
     const choice: ModelChoiceEntry = { ...raw, reasoningLevel: clampedEffort };
 
-    if (isBlocked(choice.providerId)) {
+    const h = healthMap.get(choice.providerId);
+    if (h?.ready === false) {
+      continue;
+    }
+    if (choice.providerId === "acp-antigravity" && (h?.windows ?? []).some((w) => isAntigravity3pWindow(w.label))) {
+      const bucket = isAntigravity3pModel(choice.model) ? "3p" : "1p";
+      const bp = computeAntigravityBucketPacing(
+        h?.windows ?? [],
+        h?.status ?? "unknown",
+        h?.status === "blocked" ? h.resetsAtMs : null,
+        policy,
+        bucket,
+        now,
+      );
+      if (bp.effectiveStatus === "blocked") {
+        blocked.push(choice);
+        continue;
+      }
+    } else if (isBlocked(choice.providerId)) {
       blocked.push(choice);
       continue;
     }
@@ -727,14 +907,25 @@ export function selectCrossProviderCriticHint(
   builderProviderId: string | null | undefined,
 ): string | null {
   const now = Date.now();
+  const policy = db.getSmartHarnessPolicy();
+  const allowCredits = Boolean(policy.allowCloudCreditsForStandardTasks);
   const candidates = db
     .listProviderHealth()
-    .filter(
-      (h) =>
-        h.providerId !== "uncensored" &&
-        h.providerId !== builderProviderId &&
-        db.isProviderHealthy(h.providerId, now) &&
-        (h.usedPercent === null || h.usedPercent < 90),
-    );
+    .filter((h) => {
+      if (h.providerId === "uncensored") return false;
+      if (!allowCredits && h.providerId === "cloudroom-agent") return false;
+      if (h.ready === false) return false;
+      if (h.providerId === builderProviderId) return false;
+      if (!db.isProviderHealthy(h.providerId, now)) return false;
+      if (
+        h.providerId === "acp-antigravity" &&
+        (h.windows ?? []).some((w) => isAntigravity3pWindow(w.label))
+      ) {
+        const p3 = computeAntigravityBucketPacing(h.windows ?? [], h.status, null, policy, "3p", now);
+        const p1 = computeAntigravityBucketPacing(h.windows ?? [], h.status, null, policy, "1p", now);
+        return p3.effectiveStatus !== "blocked" || p1.effectiveStatus !== "blocked";
+      }
+      return h.usedPercent === null || h.usedPercent < 90;
+    });
   return candidates[0]?.providerId ?? null;
 }

@@ -8069,6 +8069,16 @@
   background-color: color-mix(in srgb, var(--card) 94%, var(--primary, #3b82f6) 6%);
 }
 
+.cc-harness-priority-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  background-color: color-mix(in srgb, var(--background) 60%, var(--card) 40%);
+}
+
 .cc-harness-head {
   display: flex;
   flex-wrap: wrap;

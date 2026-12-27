@@ -94,7 +94,7 @@ import { clearCostGovernorState } from "./src/server/cost-governor";
 import { parseSafeVerifyCommand } from "./src/server/verification-harness";
 import {
   clearProviderTelemetryState,
-  computeProviderPacing,
+  computeEffectiveProviderPacing,
   emitRedeemSurplusBannerIfNeeded,
   getCachedTelemetry,
   normalizeQuotaWindows,
@@ -5851,7 +5851,14 @@ export default async function plugin(room: RoomPluginApi) {
     const windows = normalizeQuotaWindows(rl.windows, now);
     const policy = db.getSmartHarnessPolicy();
     const baseStatus = rl.status ?? "unknown";
-    const pacing = computeProviderPacing(windows, baseStatus, null, policy, now);
+    const pacing = computeEffectiveProviderPacing(
+      rl.providerId,
+      windows,
+      baseStatus,
+      null,
+      policy,
+      now,
+    );
     const prevHealth = db.listProviderHealth().find((h) => h.providerId === rl.providerId);
     const nextStatus = pacing.effectiveStatus;
     const nextReason = rl.reachedReason ?? "";

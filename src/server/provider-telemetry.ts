@@ -72,6 +72,7 @@ export function formatAccountLabel(acc: {
 }
 
 const accountCooldownByKey = new BoundedMap<string, number>(300);
+const antigravityBucketCooldown = new BoundedMap<"1p" | "3p", number>(8);
 const lastAccountSwitchAtByProvider = new BoundedMap<string, number>(50);
 const inFlightAccountSwitchByProvider = new Map<
   string,
@@ -116,10 +117,79 @@ type RawAccountsListEntry = {
 
 export function clearAccountTelemetryStateForTest(): void {
   accountCooldownByKey.clear();
+  antigravityBucketCooldown.clear();
   lastAccountSwitchAtByProvider.clear();
   inFlightAccountSwitchByProvider.clear();
   opaqueToRawAccountId.clear();
   rawToOpaqueAccountId.clear();
+}
+
+export function isAntigravity3pModel(model: string | null | undefined): boolean {
+  return /\b(claude|opus|sonnet|haiku)\b/i.test(model ?? "");
+}
+
+export function isAntigravity3pWindow(label: string | null | undefined): boolean {
+  return /\b3p\b|third[- ]?party|claude|opus|sonnet/i.test(label ?? "");
+}
+
+export function isCloudCreditsBilledModel(
+  providerId: string,
+  model: string,
+  creditsPer1M?: { input: number; output: number } | null,
+): boolean {
+  if (providerId === "cloudroom-agent" || providerId === "uncensored") return true;
+  if (/^(cloudroom|nearai|cloudroom-credits)\//i.test(model)) return true;
+  if (/cloudroom-credits/i.test(model)) return true;
+  if (creditsPer1M != null && (creditsPer1M.input > 0 || creditsPer1M.output > 0)) return true;
+  return false;
+}
+
+export function isFreeUnlimitedModel(
+  providerId: string,
+  model: string,
+  displayName?: string,
+  description?: string,
+  creditsPer1M?: { input: number; output: number } | null,
+): boolean {
+  if (isCloudCreditsBilledModel(providerId, model, creditsPer1M)) return false;
+  if (providerId === "acp-opencode") {
+    return (
+      model.toLowerCase() === "opencode/big-pickle" ||
+      /^opencode\/.*-free$/i.test(model) ||
+      (creditsPer1M?.input === 0 && creditsPer1M?.output === 0) ||
+      /\b(free|unlimited)\b/i.test(`${displayName ?? ""} ${description ?? ""}`)
+    );
+  }
+  return (
+    (creditsPer1M?.input === 0 && creditsPer1M?.output === 0) ||
+    /\b(free|unlimited)\b/i.test(`${model} ${displayName ?? ""} ${description ?? ""}`)
+  );
+}
+
+export function markAntigravityBucketCooldown(
+  bucket: "1p" | "3p",
+  resetsAtMs?: number | null,
+  defaultCooldownMs = 10 * 60_000,
+): void {
+  const now = Date.now();
+  const until =
+    resetsAtMs && Number.isFinite(resetsAtMs) && resetsAtMs > now
+      ? resetsAtMs
+      : now + defaultCooldownMs;
+  antigravityBucketCooldown.set(bucket, until);
+}
+
+export function getActiveAntigravityBucketCooldown(
+  bucket: "1p" | "3p",
+  now = Date.now(),
+): number | null {
+  const until = antigravityBucketCooldown.get(bucket);
+  if (!until) return null;
+  if (until <= now) {
+    antigravityBucketCooldown.delete(bucket);
+    return null;
+  }
+  return until;
 }
 
 export const clearProviderTelemetryState = clearAccountTelemetryStateForTest;
@@ -282,6 +352,8 @@ export type CatalogModelInfo = {
   tier: ModelTier;
   isUncensored: boolean;
   localOnly: boolean;
+  isFreeUnlimited?: boolean;
+  isCloudCreditsBilled?: boolean;
 };
 
 export type ProviderTelemetrySnapshot = {
@@ -297,7 +369,7 @@ export const STANDARD_PROVIDER_FALLBACK_ORDER: readonly string[] = [
   "codex",
   "claude-code",
   "acp-antigravity",
-  "cloudroom-agent",
+  "acp-opencode",
 ];
 
 export const BUILTIN_DEFAULT_MODELS: Record<string, readonly CatalogModelInfo[]> = {
@@ -376,6 +448,18 @@ export const BUILTIN_DEFAULT_MODELS: Record<string, readonly CatalogModelInfo[]>
       isUncensored: false,
       localOnly: false,
     },
+    {
+      providerId: "claude-code",
+      model: "claude-opus-5-5[1m]",
+      isDefault: false,
+      defaultReasoningEffort: "high",
+      supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+      creditsPer1M: null,
+      contextWindow: null,
+      tier: "frontier",
+      isUncensored: false,
+      localOnly: false,
+    },
   ],
   "acp-antigravity": [
     {
@@ -407,12 +491,113 @@ export const BUILTIN_DEFAULT_MODELS: Record<string, readonly CatalogModelInfo[]>
       model: "gemini-4-neon",
       isDefault: true,
       defaultReasoningEffort: "high",
+      supportedEfforts: ["low", "medium", "high", "xhigh"],
+      creditsPer1M: null,
+      contextWindow: null,
+      tier: "frontier",
+      isUncensored: false,
+      localOnly: false,
+    },
+    {
+      providerId: "acp-antigravity",
+      model: "claude-sonnet-5-5",
+      isDefault: false,
+      defaultReasoningEffort: "high",
+      supportedEfforts: ["low", "medium", "high"],
+      creditsPer1M: null,
+      contextWindow: null,
+      tier: "standard",
+      isUncensored: false,
+      localOnly: false,
+    },
+    {
+      providerId: "acp-antigravity",
+      model: "claude-opus-5-5",
+      isDefault: false,
+      defaultReasoningEffort: "high",
       supportedEfforts: ["low", "medium", "high"],
       creditsPer1M: null,
       contextWindow: null,
       tier: "frontier",
       isUncensored: false,
       localOnly: false,
+    },
+  ],
+  "acp-opencode": [
+    {
+      providerId: "acp-opencode",
+      model: "opencode/big-pickle",
+      displayName: "OpenCode/Big Pickle",
+      isDefault: true,
+      defaultReasoningEffort: "medium",
+      supportedEfforts: ["medium"],
+      creditsPer1M: { input: 0, output: 0 },
+      contextWindow: null,
+      tier: "frontier",
+      isUncensored: false,
+      localOnly: false,
+      isFreeUnlimited: true,
+      isCloudCreditsBilled: false,
+    },
+    {
+      providerId: "acp-opencode",
+      model: "opencode/deepseek-v4.1-flash-free",
+      displayName: "OpenCode/DeepSeek V4.1 Flash 1214 Free",
+      isDefault: false,
+      defaultReasoningEffort: "high",
+      supportedEfforts: ["low", "high", "max"],
+      creditsPer1M: { input: 0, output: 0 },
+      contextWindow: null,
+      tier: "frontier",
+      isUncensored: false,
+      localOnly: false,
+      isFreeUnlimited: true,
+      isCloudCreditsBilled: false,
+    },
+    {
+      providerId: "acp-opencode",
+      model: "opencode/nemotron-3.5-super-vl-free",
+      displayName: "OpenCode/Nemotron 3.5 Super VL Free",
+      isDefault: false,
+      defaultReasoningEffort: "high",
+      supportedEfforts: ["none", "low", "medium", "high", "xhigh"],
+      creditsPer1M: { input: 0, output: 0 },
+      contextWindow: null,
+      tier: "frontier",
+      isUncensored: false,
+      localOnly: false,
+      isFreeUnlimited: true,
+      isCloudCreditsBilled: false,
+    },
+    {
+      providerId: "acp-opencode",
+      model: "opencode/muse-ember-1.1-free",
+      displayName: "OpenCode/Muse Ember 1.1 Free",
+      isDefault: false,
+      defaultReasoningEffort: "medium",
+      supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+      creditsPer1M: { input: 0, output: 0 },
+      contextWindow: null,
+      tier: "standard",
+      isUncensored: false,
+      localOnly: false,
+      isFreeUnlimited: true,
+      isCloudCreditsBilled: false,
+    },
+    {
+      providerId: "acp-opencode",
+      model: "opencode/mimo-v2.6-flash-free",
+      displayName: "OpenCode/MiMo-V2.6-Flash Free",
+      isDefault: false,
+      defaultReasoningEffort: "medium",
+      supportedEfforts: ["medium"],
+      creditsPer1M: { input: 0, output: 0 },
+      contextWindow: null,
+      tier: "economy",
+      isUncensored: false,
+      localOnly: false,
+      isFreeUnlimited: true,
+      isCloudCreditsBilled: false,
     },
   ],
   "cloudroom-agent": [
@@ -764,6 +949,80 @@ export function computeProviderPacing(
   };
 }
 
+export function computeAntigravityBucketPacing(
+  windows: readonly ProviderWindowQuota[],
+  baseStatus: ProviderHealthStatus,
+  cooldownResetsAtMs: number | null,
+  policy: SmartHarnessPolicy,
+  bucket: "1p" | "3p",
+  now = Date.now(),
+) {
+  const has3p = windows.some((w) => isAntigravity3pWindow(w.label));
+  const bucketWindows =
+    bucket === "1p"
+      ? windows.filter((w) => !isAntigravity3pWindow(w.label))
+      : has3p
+        ? windows.filter(
+            (w) =>
+              isAntigravity3pWindow(w.label) ||
+              (w.windowDurationMs !== null && w.windowDurationMs <= 6 * 3_600_000),
+          )
+        : windows;
+  const bucketCd = getActiveAntigravityBucketCooldown(bucket, now);
+  const effectiveCd =
+    bucketCd && cooldownResetsAtMs && cooldownResetsAtMs > now
+      ? Math.max(bucketCd, cooldownResetsAtMs)
+      : bucketCd ?? (has3p ? null : cooldownResetsAtMs);
+  const effectiveBase: ProviderHealthStatus = effectiveCd
+    ? "blocked"
+    : has3p
+      ? "allowed"
+      : baseStatus;
+  return computeProviderPacing(bucketWindows, effectiveBase, effectiveCd, policy, now);
+}
+
+export function computeEffectiveProviderPacing(
+  providerId: string,
+  windows: readonly ProviderWindowQuota[],
+  status: ProviderHealthStatus,
+  cooldownResetsAtMs: number | null,
+  policy: SmartHarnessPolicy,
+  now = Date.now(),
+) {
+  if (
+    providerId === "acp-antigravity" &&
+    windows.some((w) => isAntigravity3pWindow(w.label))
+  ) {
+    const p1 = computeAntigravityBucketPacing(windows, status, cooldownResetsAtMs, policy, "1p", now);
+    const p3 = computeAntigravityBucketPacing(windows, status, cooldownResetsAtMs, policy, "3p", now);
+    const p1Blocked = p1.effectiveStatus === "blocked";
+    const p3Blocked = p3.effectiveStatus === "blocked";
+    if (p1Blocked && !p3Blocked) {
+      return {
+        ...p3,
+        effectiveStatus: "warning" as ProviderHealthStatus,
+        pacingRegime: p3.pacingRegime === "blocked" ? ("conserve" as ProviderPacingRegime) : p3.pacingRegime,
+      };
+    }
+    if (p3Blocked && !p1Blocked) {
+      return {
+        ...p1,
+        effectiveStatus:
+          p1.effectiveStatus === "allowed" ? ("warning" as ProviderHealthStatus) : p1.effectiveStatus,
+      };
+    }
+    if (p1Blocked && p3Blocked) {
+      return {
+        ...p1,
+        effectiveStatus: "blocked" as ProviderHealthStatus,
+        pacingRegime: "blocked" as ProviderPacingRegime,
+      };
+    }
+    return p1;
+  }
+  return computeProviderPacing(windows, status, cooldownResetsAtMs, policy, now);
+}
+
 export function classifyModelTier(
   providerId: string,
   model: string,
@@ -775,6 +1034,8 @@ export function classifyModelTier(
     return "standard";
   }
   const m = model.toLowerCase();
+  if (/big-pickle|nemotron-3\.5-super|deepseek-v4\.1-flash-free/.test(m)) return "frontier";
+  if (/muse-ember/.test(m)) return "standard";
   if (/flash|mini|haiku|luna|hydrogen|helium|6\.1-sol|5\.6/.test(m)) return "economy";
   if (/opus|astra|neon|pro-orchestrator|glm-5-4|glm-5\.4|kimi-k3-1-pro|kimi-k3\.1-pro|abliterated/.test(m)) {
     return "frontier";
@@ -796,6 +1057,9 @@ export function inferSupportedEfforts(
   if (pid === "acp-antigravity") {
     if (/orchestrator/.test(m)) return defaultEffort ? [defaultEffort] : ["high"];
     return ["low", "medium", "high"];
+  }
+  if (pid === "acp-opencode") {
+    return defaultEffort ? [defaultEffort] : ["low", "medium", "high"];
   }
   if (pid === "cloudroom-agent" || pid === "uncensored") {
     return defaultEffort ? [defaultEffort] : [];
@@ -833,10 +1097,14 @@ function parseCatalogFromSdk(raw: unknown): Map<string, CatalogModelInfo[]> {
       : [];
     const list = map.get(providerId) ?? [];
     if (list.some((x) => x.model === model)) return;
+    const displayName = typeof entry.displayName === "string" ? entry.displayName : undefined;
+    const description = typeof entry.description === "string" ? entry.description : undefined;
+    const billed = isCloudCreditsBilledModel(providerId, model, creditsPer1M);
+    const freeUnlimited = isFreeUnlimitedModel(providerId, model, displayName, description, creditsPer1M);
     list.push({
       providerId,
       model,
-      displayName: typeof entry.displayName === "string" ? entry.displayName : undefined,
+      displayName,
       isDefault: Boolean(entry.isDefault),
       defaultReasoningEffort,
       supportedEfforts:
@@ -853,6 +1121,8 @@ function parseCatalogFromSdk(raw: unknown): Map<string, CatalogModelInfo[]> {
       tier: classifyModelTier(providerId, model, creditsPer1M),
       isUncensored: providerId === "uncensored" || /uncensored|abliterated/i.test(model),
       localOnly: Boolean(entry.localOnly),
+      isFreeUnlimited: freeUnlimited,
+      isCloudCreditsBilled: billed,
     });
     map.set(providerId, list);
   };
@@ -936,7 +1206,8 @@ export function recomputeProviderPacingInDb(db: CommandCenterDb): void {
   const policy = db.getSmartHarnessPolicy();
   const now = Date.now();
   for (const h of db.listProviderHealth()) {
-    const pacing = computeProviderPacing(
+    const pacing = computeEffectiveProviderPacing(
+      h.providerId,
       h.windows ?? [],
       h.status,
       h.resetsAtMs,
@@ -950,7 +1221,8 @@ export function recomputeProviderPacingInDb(db: CommandCenterDb): void {
           : acc.usable
             ? "allowed"
             : "blocked";
-      const ap = computeProviderPacing(
+      const ap = computeEffectiveProviderPacing(
+        h.providerId,
         acc.windows ?? [],
         baseAccStatus,
         acc.limitedUntilMs,
@@ -1245,7 +1517,14 @@ export async function refreshProviderTelemetry(
         existing?.status === "blocked" && existing.resetsAtMs && existing.resetsAtMs > now
           ? existing.resetsAtMs
           : null;
-      let pacing = computeProviderPacing(windows, baseStatus, cooldownReset, policy, now);
+      let pacing = computeEffectiveProviderPacing(
+        pid,
+        windows,
+        baseStatus,
+        cooldownReset,
+        policy,
+        now,
+      );
       let effectiveWindows = windows;
       let effectiveReason =
         existing?.status === "blocked" && cooldownReset

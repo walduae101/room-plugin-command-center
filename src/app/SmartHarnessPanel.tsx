@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import type { rpcContract } from "../../server";
 import {
   DEFAULT_SMART_HARNESS_POLICY,
+  DEFAULT_SMART_HARNESS_PRIORITY_ORDER,
   type ProviderHealthEntry,
   type ProviderPacingRegime,
   type SmartHarnessPolicy,
@@ -260,6 +261,33 @@ export function SmartHarnessPanel({
         locale={locale}
       />
 
+      <div
+        className="cc-harness-priority-strip"
+        aria-label={ar ? "ترتيب الأولوية الافتراضي" : "Default priority ladder"}
+      >
+        <div className="cc-chip-row">
+          <span className="cc-item-notes">
+            {ar ? "ترتيب الأولوية الافتراضي للجميع:" : "Default global priority:"}
+          </span>
+          {DEFAULT_SMART_HARNESS_PRIORITY_ORDER.map((slot) => (
+            <span key={slot.id} className="cc-meta-chip">
+              {ar ? slot.labelAr : slot.labelEn}
+            </span>
+          ))}
+        </div>
+        <div className="cc-chip-row">
+          <span className="cc-meta-chip cc-harness-regime-balanced">
+            {effectivePolicy.allowCloudCreditsForStandardTasks
+              ? ar
+                ? "رصيد Cloudroom مسموح احتياطيًا"
+                : "Cloudroom Credits allowed as fallback"
+              : ar
+                ? "رصيد Cloudroom: صفر للمهام العادية (محجوز لـ Uncensored فقط)"
+                : "0 Cloudroom Credits for standard tasks (Uncensored only)"}
+          </span>
+        </div>
+      </div>
+
       {/* Live Provider Quota & Multi-Account Strip */}
       <div className="cc-harness-providers">
         {visibleProviders.length === 0 ? (
@@ -277,6 +305,16 @@ export function SmartHarnessPanel({
                 : null;
             const accounts = prov.accounts ?? [];
             const isUncensored = prov.providerId === "uncensored";
+            const isCloudCreditsExcluded =
+              prov.providerId === "cloudroom-agent" &&
+              !effectivePolicy.allowCloudCreditsForStandardTasks;
+            const isAg = prov.providerId === "acp-antigravity";
+            const ag1pWin = isAg
+              ? (prov.windows ?? []).find((w) => /weekly/i.test(w.label) && !/\b3p\b|claude|opus|sonnet/i.test(w.label))
+              : undefined;
+            const ag3pWin = isAg
+              ? (prov.windows ?? []).find((w) => /\b3p\b|claude|opus|sonnet/i.test(w.label))
+              : undefined;
             return (
               <div key={prov.providerId} className="cc-harness-provider-pill">
                 <div className="cc-harness-prov-top">
@@ -286,7 +324,19 @@ export function SmartHarnessPanel({
                     </strong>
                     {isUncensored ? (
                       <span className="cc-meta-chip">
-                        {ar ? "احتياطي أمان" : "Safety fallback"}
+                        {ar ? "احتياطي أمان فقط" : "Safety fallback only"}
+                      </span>
+                    ) : null}
+                    {isCloudCreditsExcluded ? (
+                      <span className="cc-meta-chip">
+                        {ar ? "مستبعد (محجوز لـ Uncensored)" : "Excluded (Uncensored only)"}
+                      </span>
+                    ) : null}
+                    {ag1pWin && ag3pWin ? (
+                      <span className="cc-meta-chip cc-ltr-num">
+                        {ar
+                          ? `1P: ${Math.round(ag1pWin.remainingPct)}% · Opus 3P: ${Math.round(ag3pWin.remainingPct)}%`
+                          : `1P: ${Math.round(ag1pWin.remainingPct)}% · Opus 3P: ${Math.round(ag3pWin.remainingPct)}%`}
                       </span>
                     ) : null}
                   </div>
@@ -582,6 +632,44 @@ export function SmartHarnessPanel({
               }
             >
               {effectivePolicy.safetyRefusalFallback
+                ? ar
+                  ? "مفعّل"
+                  : "On"
+                : ar
+                  ? "معطّل"
+                  : "Off"}
+            </button>
+          </div>
+          <div className="cc-harness-toggle-row">
+            <div className="cc-harness-toggle-copy">
+              <strong className="cc-cell-strong">
+                {ar
+                  ? "السماح برصيد Cloudroom للمهام العادية (غير مستحسن)"
+                  : "Allow Cloudroom Credits for standard tasks"}
+              </strong>
+              <span className="cc-item-notes">
+                {ar
+                  ? "معطّل افتراضيًا للجميع: يُحجز رصيد Cloudroom حصريًا لمهام Uncensored، وتعتمد المهام العادية على 1. ChatGPT ← 2. Claude ← 3. Antigravity ← 4. Antigravity/Opus ← 5. أقوى نموذج غير محدود مجاني."
+                  : "Off by default for everyone: Cloudroom Credits are reserved strictly for Uncensored tasks. Standard tasks follow 1. ChatGPT -> 2. Claude -> 3. Antigravity -> 4. Antigravity/Opus -> 5. Best unlimited free model."}
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              className={`cc-btn cc-harness-touch-btn${effectivePolicy.allowCloudCreditsForStandardTasks ? " cc-btn-primary" : ""}`}
+              aria-checked={effectivePolicy.allowCloudCreditsForStandardTasks}
+              disabled={savingKey === "allowCloudCreditsForStandardTasks"}
+              onClick={() =>
+                void updatePolicy(
+                  {
+                    allowCloudCreditsForStandardTasks:
+                      !effectivePolicy.allowCloudCreditsForStandardTasks,
+                  },
+                  "allowCloudCreditsForStandardTasks",
+                )
+              }
+            >
+              {effectivePolicy.allowCloudCreditsForStandardTasks
                 ? ar
                   ? "مفعّل"
                   : "On"

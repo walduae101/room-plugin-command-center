@@ -542,6 +542,9 @@ export const smartHarnessPolicySchema = z
     uncensoredEscalationEnabled: z.boolean().default(DEFAULT_SMART_HARNESS_POLICY.uncensoredEscalationEnabled),
     uncensoredAfterStandardRefusals: z.number().int().min(1).max(3).default(DEFAULT_SMART_HARNESS_POLICY.uncensoredAfterStandardRefusals),
     notifyOnUncensoredAndRedeem: z.boolean().default(DEFAULT_SMART_HARNESS_POLICY.notifyOnUncensoredAndRedeem),
+    allowCloudCreditsForStandardTasks: z
+      .boolean()
+      .default(DEFAULT_SMART_HARNESS_POLICY.allowCloudCreditsForStandardTasks),
   })
   .strict();
 

@@ -3978,9 +3978,13 @@ export class CommandCenterDb {
 
   isProviderHealthy(providerId: string, now = Date.now()): boolean {
     const r = this.db
-      .prepare("SELECT status, resets_at_ms FROM provider_health WHERE provider_id = ? LIMIT 1")
-      .get(providerId) as { status: string; resets_at_ms: number | null } | undefined;
-    if (!r || r.status !== "blocked") return true;
+      .prepare("SELECT status, resets_at_ms, ready FROM provider_health WHERE provider_id = ? LIMIT 1")
+      .get(providerId) as
+      | { status: string; resets_at_ms: number | null; ready: number | null }
+      | undefined;
+    if (!r) return true;
+    if (r.ready === 0) return false;
+    if (r.status !== "blocked") return true;
     if (r.resets_at_ms !== null && r.resets_at_ms <= now) return true;
     return false;
   }

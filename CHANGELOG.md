@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.5 — 2026-12-27
+
+- **Global Default 5-Tier Provider Priority & Zero Cloudroom Credits Rule:**
+  - Enforced global default priority ladder for everybody: `1. ChatGPT (codex)` -> `2. Claude (claude-code)` -> `3. Antigravity (Gemini 1P)` -> `4. Antigravity / Opus (3P)` -> `5. Best powerful unlimited free model (acp-opencode free tier only: opencode/big-pickle, opencode/deepseek-v4.1-flash-free, opencode/nemotron-3.5-super-vl-free, etc.)`.
+  - Added `allowCloudCreditsForStandardTasks` (default **`false`** for everyone): completely excludes `cloudroom-agent` and Cloudroom-Credits-billed models (`cloudroom/*`, `nearai/*`, `creditsPer1M > 0`) from standard routing, emergency failover, and custom-pool fallback. Cloudroom Credits are reserved **strictly for `uncensored` safety-refusal escalation**.
+- **Antigravity 1P vs 3P (`Opus`) Separate Quota Buckets:**
+  - Added `computeAntigravityBucketPacing` and `computeEffectiveProviderPacing` plus per-bucket cooldowns (`1p` vs `3p`) so exhausting Antigravity's 1P `Weekly limit` (`98%`) blocks only Slot 3 (`Gemini 1P`) while keeping Slot 4 (`claude-opus-5-5` 3P) healthy and selectable when `Weekly · 3P` still has quota.
+  - Updated `SmartHarnessPanel` to display the 5-tier priority strip, zero-Cloud-Credits shield badge, and side-by-side `1P` / `Opus 3P` remaining percentages.
+- **Live Failover, Health Guard & Watchdog Fixes:**
+  - Fixed `db.isProviderHealthy()` to reject `ready = 0` providers (preventing unready/uninstalled CLIs from being chosen before `cloudroom-agent`/fallbacks).
+  - Added multi-provider AI service failover in `src/server/critic.ts` (`evaluateTaskWithCritic` and `generateExecutiveBrief`) following `codex` -> `claude-code` -> `acp-antigravity (1P)` -> `acp-antigravity (Opus/Sonnet 3P)`, stopping `Codex HTTP 429` critic lockouts.
+  - Added `inspectThreadProviderHealthForRotation()` across `ensureExecutiveGmThread`, `ensureExecutiveGmOpsThread`, `ensureProjectGmThread`, `ensureAgentSeatThread`, and `rotateStaleGmThreadsIfIdle` so idle GM/seat threads in `error` state or stuck on blocked/unready/`cloudroom-agent` providers auto-rotate cleanly onto the priority ladder.
+  - Fixed the 1-minute watchdog deferral thrash loop in `migrateLegacyDependencyHolds` (`skipRecentlyDeferred: true` inside `healFullAutonomousProjects`, waiting `30m` unless a sibling task completes).
+
 ## 1.0.4 — 2026-12-27
 
 - **Smart AI Harness, Token Saver & Multi-Account Rotation (`accounts.list` / `accounts.use`):**
