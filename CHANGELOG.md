@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.7 — 2026-12-27
+
+- **Healthy-First Routing & Custom-Pool Ordering Fix:**
+  - Reordered `selectAdaptiveModelCandidates` (`custom` mode) so healthy Smart Harness emergency fallbacks always precede blocked custom-pool entries (`healthyCustom -> emergencyFallbacks`, only falling back to `blocked` when zero healthy candidates exist), with Antigravity `1P`/`3P` bucket-aware filtering and accurate `allCloudBlocked` / `topProvider` evaluation.
+- **GM-Hired Seats Stay in Smart Harness `auto` Mode:**
+  - Updated `db.hireProjectAgent` so seats hired or reactivated by `gm` / `executive_gm` stay in `modelMode: "auto"` when Smart Harness is enabled and there is no explicit per-project custom override in `project_seat_overrides` — preventing newly hired specialists from freezing onto a base seat's hardcoded/blocked provider pool (such as exhausted `codex`).
+  - Added idempotent one-time migration `migrateGmHiredSeatsToAuto()` (`board_meta: migrated_gm_hired_seats_auto_v1`) to move legacy GM-hired custom seats back to `auto` while preserving owner-hired custom seats and explicit per-project overrides.
+- **Universal Healthy-First Spawn Gate & Non-Task `failed` Auto-Rotation:**
+  - Added `isCandidateHealthyForSpawn()` gating both `spawnWithSmartFailover()` and `spawnGmThreadWithFailover()` so blocked providers (or exhausted Antigravity `1P`/`3P` buckets) and disallowed `cloudroom-agent` entries are skipped before calling `threads.spawn()`.
+  - Handled `kind === "failed"` inside `handleThreadEvent()` for non-task threads (`exec_gm`, `exec_ops`, `proj_gm`, `seat_agent`): async `quota_or_rate_limit` / `provider_unavailable` errors immediately record cooldown (bucket-scoped for Antigravity `1P`/`3P`) and auto-rotate the thread onto the next healthy model with a `5`-minute loop guard.
+
 ## 1.0.6 — 2026-12-27
 
 - **Active 5-Minute Early-Reset Recovery Probe:**

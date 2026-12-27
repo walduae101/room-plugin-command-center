@@ -597,6 +597,34 @@ function recordProviderCooldown(
   });
 }
 
+function isCandidateHealthyForSpawn(
+  db: CommandCenterDb,
+  choice: ModelChoiceEntry,
+  now = Date.now(),
+): boolean {
+  const policy = db.getSmartHarnessPolicy();
+  if (!policy.allowCloudCreditsForStandardTasks && choice.providerId === "cloudroom-agent") {
+    return false;
+  }
+  const health = db.listProviderHealth().find((h) => h.providerId === choice.providerId);
+  if (health?.ready === false) return false;
+  if (
+    choice.providerId === "acp-antigravity" &&
+    (health?.windows ?? []).some((w) => isAntigravity3pWindow(w.label))
+  ) {
+    const bp = computeAntigravityBucketPacing(
+      health?.windows ?? [],
+      health?.status ?? "unknown",
+      health?.status === "blocked" ? health.resetsAtMs : null,
+      policy,
+      isAntigravity3pModel(choice.model) ? "3p" : "1p",
+      now,
+    );
+    return bp.effectiveStatus !== "blocked";
+  }
+  return db.isProviderHealthy(choice.providerId, now);
+}
+
 export async function spawnWithSmartFailover(params: {
   room: RoomPluginApi;
   db: CommandCenterDb;
@@ -643,7 +671,14 @@ export async function spawnWithSmartFailover(params: {
   const refusedHere = new Set<string>();
   const triedAccountsByProvider = new Map<string, Set<string>>();
 
-  for (const choice of candidates) {
+  const spawnNow = Date.now();
+  const healthyCandidates = candidates.filter((c) =>
+    isCandidateHealthyForSpawn(db, c, spawnNow),
+  );
+  const orderedCandidates =
+    healthyCandidates.length > 0 ? healthyCandidates : candidates;
+
+  for (const choice of orderedCandidates) {
     const execOpts: ExecutionOptions = choice.model
       ? entryExecutionOptions(choice, fallbackPerm)
       : {
@@ -1455,9 +1490,13 @@ export async function spawnGmThreadWithFailover(
         permissionMode: execOpts.permissionMode ?? null,
       }
     : null;
+  const explicitHealthy =
+    explicitChoice && isCandidateHealthyForSpawn(db, explicitChoice, Date.now())
+      ? [explicitChoice]
+      : [];
   const seen = new Set<string>();
   const ordered: ModelChoiceEntry[] = [];
-  for (const c of [...(explicitChoice ? [explicitChoice] : []), ...smart.candidates]) {
+  for (const c of [...explicitHealthy, ...smart.candidates]) {
     const k = `${c.providerId}/${c.model}`;
     if (!seen.has(k)) {
       seen.add(k);
@@ -3968,6 +4007,136 @@ export async function handleThreadEvent(
         }
         await kickAutoSwarmQueue(room, db, proj.projectId);
       }
+      return;
+    }
+    if (kind === "failed") {
+      const errMsg = (errorText ?? "Thread turn failed.").slice(0, 1000);
+      const failureKind = classifyProviderFailure(errMsg, errorInfo);
+      if (failureKind === "quota_or_rate_limit" || failureKind === "provider_unavailable") {
+        let threadInfo: {
+          providerId?: string | null;
+          lastTurnModel?: string | null;
+          modelOverride?: string | null;
+        } | null = null;
+        try {
+          threadInfo = (await room.sdk.threads.get({ threadId })) as {
+            providerId?: string | null;
+            lastTurnModel?: string | null;
+            modelOverride?: string | null;
+          } | null;
+        } catch {
+          threadInfo = null;
+        }
+        const resolvedProviderId =
+          (errorInfo?.providerId ?? "").trim() ||
+          (threadInfo?.providerId ?? "").trim() ||
+          extractProviderFromError(errMsg);
+        const failedModel = (
+          threadInfo?.lastTurnModel ??
+          threadInfo?.modelOverride ??
+          ""
+        ).trim();
+
+        if (resolvedProviderId) {
+          if (
+            resolvedProviderId === "acp-antigravity" &&
+            failureKind === "quota_or_rate_limit"
+          ) {
+            markAntigravityBucketCooldown(
+              isAntigravity3pModel(failedModel) ? "3p" : "1p",
+              errorInfo?.resetsAtMs ?? null,
+              10 * 60_000,
+            );
+          } else {
+            recordProviderCooldown(
+              db,
+              resolvedProviderId,
+              failureKind,
+              errMsg,
+              errorInfo?.resetsAtMs ?? null,
+            );
+          }
+        }
+
+        const now = Date.now();
+        const execGmId = db.getGmThreadId();
+        const execOpsId = db.getExecutiveOpsThreadId();
+        const matchedProj =
+          db.getSnapshot().projects.find((p) => p.gmThreadId === threadId) ?? null;
+        const matchedSeatThread =
+          db.listAgentSeatThreads().find((st) => st.threadId === threadId) ?? null;
+
+        let rotationKey: string | null = null;
+        let projectIdForLog: string | null = null;
+        let actorSeatId: string | null = null;
+        let rotateFn: (() => Promise<void>) | null = null;
+
+        if (execGmId && threadId === execGmId) {
+          rotationKey = "exec_gm";
+          actorSeatId = db.getGmSeat().id;
+          rotateFn = async () => {
+            await ensureExecutiveGmThread(room, db, {
+              forceRecreate: true,
+              reason: `Auto-failover after ${resolvedProviderId ?? "provider"} ${failureKind}: ${errMsg.slice(0, 140)}`,
+            });
+          };
+        } else if (execOpsId && threadId === execOpsId) {
+          rotationKey = "exec_ops";
+          actorSeatId = db.getGmSeat().id;
+          rotateFn = async () => {
+            await ensureExecutiveGmOpsThread(room, db, {
+              forceRecreate: true,
+              reason: `Auto-failover after ${resolvedProviderId ?? "provider"} ${failureKind}: ${errMsg.slice(0, 140)}`,
+            });
+          };
+        } else if (matchedProj) {
+          rotationKey = `proj_gm:${matchedProj.projectId}`;
+          projectIdForLog = matchedProj.projectId;
+          actorSeatId = db.getGmSeat().id;
+          rotateFn = async () => {
+            await ensureProjectGmThread(room, db, matchedProj.projectId, {
+              forceRecreate: true,
+              reason: `Auto-failover after ${resolvedProviderId ?? "provider"} ${failureKind}: ${errMsg.slice(0, 140)}`,
+            });
+          };
+        } else if (matchedSeatThread) {
+          rotationKey = `seat:${matchedSeatThread.seatId}:${matchedSeatThread.projectId ?? "global"}`;
+          projectIdForLog = matchedSeatThread.projectId;
+          actorSeatId = matchedSeatThread.seatId;
+          rotateFn = async () => {
+            await ensureAgentSeatThread(room, db, {
+              seatId: matchedSeatThread.seatId,
+              projectId: matchedSeatThread.projectId,
+              forceRecreate: true,
+              reason: `Auto-failover after ${resolvedProviderId ?? "provider"} ${failureKind}: ${errMsg.slice(0, 140)}`,
+            });
+          };
+        }
+
+        if (rotationKey && rotateFn) {
+          const lastRot = providerHealthRotationCooldown.get(rotationKey);
+          if (!lastRot || now - lastRot >= 5 * 60_000) {
+            providerHealthRotationCooldown.set(rotationKey, now);
+            db.logActivity({
+              projectId: projectIdForLog,
+              taskId: null,
+              actorSeatId,
+              kind: "provider_auto_failover",
+              summary: `Non-task thread ${threadId} hit ${failureKind} on ${resolvedProviderId ?? "provider"} — rotating onto next healthy model: ${redactSensitiveText(errMsg).slice(0, 140)}`,
+            });
+            try {
+              await rotateFn();
+            } catch (rotErr) {
+              providerHealthRotationCooldown.delete(rotationKey);
+              room.log.warn(
+                `Auto-failover rotation failed for ${rotationKey}: ${redactSensitiveText(String(rotErr)).slice(0, 200)}`,
+              );
+            }
+            publishSnapshot(room, db);
+          }
+        }
+      }
+      return;
     }
     return;
   }

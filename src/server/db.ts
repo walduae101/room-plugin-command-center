@@ -742,6 +742,40 @@ export class CommandCenterDb {
     if (this.getMeta("locale") === null) {
       this.setMeta("locale", "en");
     }
+    this.migrateGmHiredSeatsToAuto();
+  }
+
+  /**
+   * One-time idempotent migration: moves legacy GM-hired project seats that were
+   * frozen onto a base seat's custom pool back into Smart Harness `auto` mode,
+   * while preserving owner-hired custom seats and explicit per-project overrides.
+   */
+  migrateGmHiredSeatsToAuto(): number {
+    if (this.getMeta("migrated_gm_hired_seats_auto_v1") === "1") return 0;
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE agent_seats
+         SET model_mode = 'auto',
+             model_pool_json = '[]',
+             provider_id = NULL,
+             model = NULL,
+             reasoning_level = NULL,
+             updated_at = ?
+         WHERE scope = 'project'
+           AND archived = 0
+           AND hired_by IN ('gm', 'executive_gm')
+           AND model_mode = 'custom'
+           AND NOT EXISTS (
+             SELECT 1 FROM project_seat_overrides o
+             WHERE o.project_id = agent_seats.project_id
+               AND o.seat_id = agent_seats.id
+               AND o.model_mode = 'custom'
+           )`,
+      )
+      .run(now);
+    this.setMeta("migrated_gm_hired_seats_auto_v1", "1");
+    return Number(res.changes ?? 0);
   }
 
   private ensureColumn(table: string, col: string, ddl: string): void {
@@ -2200,6 +2234,12 @@ export class CommandCenterDb {
         if (this.countActiveProjectSeats(input.projectId) >= MAX_ACTIVE_PROJECT_SEATS) {
           throw new Error("PROJECT_SEAT_CAP_REACHED");
         }
+        const harnessEnabled = this.getSmartHarnessPolicy().enabled;
+        const matchOverride = this.getProjectSeatOverride(input.projectId, match.id);
+        const keepAutoOnReactivate =
+          input.hiredBy !== "owner" &&
+          harnessEnabled &&
+          matchOverride?.modelMode !== "custom";
         const reactivated = this.upsertSeat({
           id: match.id,
           name: cleanName,
@@ -2212,6 +2252,15 @@ export class CommandCenterDb {
           hiredBy: input.hiredBy,
           autoRetireWhenIdle:
             input.autoRetireWhenIdle ?? (input.hiredBy === "owner" ? false : true),
+          ...(keepAutoOnReactivate
+            ? {
+                modelMode: "auto" as ModelMode,
+                modelPool: [],
+                providerId: null,
+                model: null,
+                reasoningLevel: null,
+              }
+            : {}),
         });
         this.logActivity({
           projectId: input.projectId,
@@ -2248,6 +2297,9 @@ export class CommandCenterDb {
     let inheritedStrategy: PoolStrategy = "priority_fallback";
     let inheritedPerm: string | null = null;
 
+    const harnessEnabled = this.getSmartHarnessPolicy().enabled;
+    const isGmHire = input.hiredBy !== "owner";
+
     if (baseOverride && baseOverride.modelMode === "custom") {
       inheritedMode = "custom";
       inheritedPool = baseOverride.modelPool.map((m) => ({ ...m }));
@@ -2257,6 +2309,12 @@ export class CommandCenterDb {
       inheritedMode = "auto";
       inheritedPool = [];
       inheritedPerm = baseOverride.permissionMode ?? baseSeat?.permissionMode ?? null;
+    } else if (isGmHire && harnessEnabled) {
+      // Keep GM-hired seats in Smart Harness auto mode so they follow the live healthy
+      // priority ladder instead of freezing onto a base seat's hardcoded/blocked pool.
+      inheritedMode = "auto";
+      inheritedPool = [];
+      inheritedPerm = baseSeat?.permissionMode ?? null;
     } else if (baseSeat && baseSeat.modelMode === "custom") {
       inheritedMode = "custom";
       inheritedPool =

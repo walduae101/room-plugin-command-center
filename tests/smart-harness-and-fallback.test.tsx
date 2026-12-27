@@ -1334,3 +1334,273 @@ describe("v1.0.6 5-Min Early-Reset Recovery Probe, Priority Return & Host-504 Gu
     ).toBe("workspace_or_env");
   });
 });
+
+describe("v1.0.7 — Healthy-first custom pool, GM-hired auto mode, spawn gate & non-task failed rotation", () => {
+  afterEach(() => {
+    clearAccountTelemetryStateForTest();
+    clearProviderHealthRotationCooldowns();
+    vi.restoreAllMocks();
+  });
+
+  it("places healthy Smart Harness emergency fallbacks ahead of blocked custom-pool entries", () => {
+    const db = createTestDb();
+    const now = Date.now();
+    db.syncProjects([{ id: "proj_custom_blocked", name: "CustomPoolProj", kind: "standard" }]);
+    db.upsertSeat({
+      id: "seat_custom_legacy",
+      name: "Custom Legacy QA",
+      role: "QA Verifier",
+      modelMode: "custom",
+      modelPool: [
+        { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high", permissionMode: "full" },
+        { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "high", permissionMode: "full" },
+      ],
+      scope: "project",
+      projectId: "proj_custom_blocked",
+      hiredBy: "owner",
+    });
+    db.upsertProviderHealth({
+      providerId: "codex",
+      status: "blocked",
+      usedPercent: 100,
+      resetsAtMs: now + 86_400_000,
+      ready: true,
+    });
+    db.upsertProviderHealth({
+      providerId: "acp-antigravity",
+      status: "warning",
+      usedPercent: 98,
+      ready: true,
+      windows: normalizeQuotaWindows(
+        [
+          { label: "Weekly limit", usedPercent: 98, resetsAt: now + 86_400_000 },
+          { label: "Weekly · 3P", usedPercent: 100, resetsAt: now + 86_400_000 },
+        ],
+        now,
+      ),
+    });
+    db.upsertProviderHealth({
+      providerId: "claude-code",
+      status: "allowed",
+      usedPercent: 5,
+      ready: true,
+    });
+
+    const picked = selectAdaptiveModelCandidates(db, {
+      seatId: "seat_custom_legacy",
+      projectId: "proj_custom_blocked",
+      riskLevel: "high",
+      attemptIndex: 0,
+    });
+    expect(picked.candidates[0]?.providerId).toBe("claude-code");
+    expect(picked.candidates.some((c) => c.providerId === "codex")).toBe(false);
+  });
+
+  it("keeps GM-hired seats in auto mode and migrates legacy GM-hired custom seats while preserving owner custom seats", () => {
+    const db = createTestDb();
+    db.syncProjects([{ id: "proj_hire_auto", name: "HireAutoProj", kind: "standard" }]);
+    // Make base QA seat custom on blocked codex.
+    db.upsertSeat({
+      id: "seat_qa",
+      name: "QA",
+      role: "QA Verifier",
+      modelMode: "custom",
+      modelPool: [
+        { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high", permissionMode: "full" },
+      ],
+    });
+
+    const gmHire = db.hireProjectAgent({
+      projectId: "proj_hire_auto",
+      name: "فاحص جودة 3",
+      role: "QA Verifier",
+      hireReason: "Need parallel QA coverage",
+      hiredBy: "executive_gm",
+      modelInheritFromSeatId: "seat_qa",
+      allowMultipleOfRole: true,
+    });
+    expect(gmHire.seat.modelMode).toBe("auto");
+    expect(gmHire.seat.modelPool).toEqual([]);
+
+    // Seed legacy GM-hired custom seat, GM-hired seat with explicit project override, and owner-hired custom seat.
+    const gmLegacy = db.upsertSeat({
+      name: "Legacy GM QA",
+      role: "QA Verifier",
+      modelMode: "custom",
+      modelPool: [
+        { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high", permissionMode: "full" },
+      ],
+      scope: "project",
+      projectId: "proj_hire_auto",
+      hiredBy: "gm",
+    });
+    const gmWithOverride = db.upsertSeat({
+      name: "Overridden GM QA",
+      role: "QA Verifier",
+      modelMode: "custom",
+      modelPool: [
+        { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high", permissionMode: "full" },
+      ],
+      scope: "project",
+      projectId: "proj_hire_auto",
+      hiredBy: "executive_gm",
+    });
+    db.upsertProjectSeatOverride({
+      projectId: "proj_hire_auto",
+      seatId: gmWithOverride.id,
+      modelMode: "custom",
+      modelPool: [
+        { providerId: "claude-code", model: "claude-opus-5-5[1m]", reasoningLevel: "high", permissionMode: "full" },
+      ],
+    });
+    const ownerSeat = db.upsertSeat({
+      name: "Owner Custom Dev",
+      role: "Builder",
+      modelMode: "custom",
+      modelPool: [
+        { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high", permissionMode: "full" },
+      ],
+      scope: "project",
+      projectId: "proj_hire_auto",
+      hiredBy: "owner",
+    });
+
+    // Reset migration flag to simulate upgrading an existing database.
+    db.setMeta("migrated_gm_hired_seats_auto_v1", null);
+    const changed = db.migrateGmHiredSeatsToAuto();
+    expect(changed).toBe(1);
+    expect(db.getSeat(gmLegacy.id)?.modelMode).toBe("auto");
+    expect(db.getSeat(gmLegacy.id)?.modelPool).toEqual([]);
+    expect(db.getSeat(gmWithOverride.id)?.modelMode).toBe("custom");
+    expect(db.getSeat(ownerSeat.id)?.modelMode).toBe("custom");
+    // Idempotent second call does nothing.
+    expect(db.migrateGmHiredSeatsToAuto()).toBe(0);
+  });
+
+  it("spawnWithSmartFailover skips blocked codex at index 0 and spawns directly on healthy claude-code", async () => {
+    const db = createTestDb();
+    const now = Date.now();
+    db.syncProjects([{ id: "proj_spawn_gate", name: "SpawnGate", kind: "standard" }]);
+    db.upsertProviderHealth({
+      providerId: "codex",
+      status: "blocked",
+      usedPercent: 100,
+      resetsAtMs: now + 86_400_000,
+      ready: true,
+    });
+    db.upsertProviderHealth({
+      providerId: "claude-code",
+      status: "allowed",
+      usedPercent: 10,
+      ready: true,
+    });
+
+    const spawnCalls: Array<{ providerId?: string; model?: string }> = [];
+    const { room } = makeFakeRoom();
+    const threadsMock = room.sdk.threads as unknown as {
+      spawn: (args: { providerId?: string; model?: string }) => Promise<{ id: string; environmentId: string }>;
+    };
+    threadsMock.spawn = vi.fn(
+      async (args: { providerId?: string; model?: string }) => {
+        spawnCalls.push(args);
+        return { id: "thr_ok_claude", environmentId: "env_1" };
+      },
+    );
+
+    const res = await spawnWithSmartFailover({
+      room,
+      db,
+      baseArgs: {
+        projectId: "proj_spawn_gate",
+        environment: { type: "project-default" },
+        title: "QA Gate Test",
+        visibility: "visible",
+        pluginMetadata: { boardRole: "seat_agent" },
+        prompt: "Check app",
+      },
+      candidates: [
+        { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high", permissionMode: "full" },
+        { providerId: "claude-code", model: "claude-opus-5-5[1m]", reasoningLevel: "high", permissionMode: "full" },
+      ],
+      label: "Gate QA",
+    });
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]?.providerId).toBe("claude-code");
+    expect(res.usedChoice?.providerId).toBe("claude-code");
+  });
+
+  it("handleThreadEvent('failed') on a seat_agent thread cools down codex and auto-rotates onto claude-code", async () => {
+    clearProviderHealthRotationCooldowns();
+    const db = createTestDb();
+    db.syncProjects([{ id: "proj_seat_fail", name: "Majalis", kind: "standard" }]);
+    db.upsertProviderHealth({
+      providerId: "codex",
+      status: "allowed",
+      usedPercent: 10,
+      ready: true,
+    });
+    db.upsertProviderHealth({
+      providerId: "claude-code",
+      status: "allowed",
+      usedPercent: 5,
+      ready: true,
+    });
+
+    const hired = db.hireProjectAgent({
+      projectId: "proj_seat_fail",
+      name: "فاحص جودة 3",
+      role: "QA Verifier",
+      hireReason: "Parallel QA",
+      hiredBy: "executive_gm",
+      allowMultipleOfRole: true,
+    });
+    db.setAgentSeatThread(hired.seat.id, "proj_seat_fail", "thr_codex_fail", null);
+
+    const spawned: Array<{ providerId?: string }> = [];
+    const room = {
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      realtime: { publish: vi.fn() },
+      sdk: {
+        projects: { list: vi.fn(async () => [{ id: "proj_seat_fail", name: "Majalis", kind: "standard" }]) },
+        threads: {
+          get: vi.fn(async ({ threadId }: { threadId: string }) => ({
+            id: threadId,
+            status: "error",
+            providerId: "codex",
+            lastTurnModel: "gpt-6.3-astra",
+            archivedAt: null,
+            deletedAt: null,
+          })),
+          spawn: vi.fn(async (args: { providerId?: string }) => {
+            spawned.push(args);
+            return { id: "thr_rotated_claude", environmentId: "env_1" };
+          }),
+          archive: vi.fn(async () => undefined),
+          update: vi.fn(async () => undefined),
+          send: vi.fn(async () => undefined),
+          output: vi.fn(async () => ({ output: "" })),
+          interactions: { list: vi.fn(async () => []) },
+        },
+        plugins: { callRpc: vi.fn(async () => null) },
+        system: { providerStates: vi.fn(async () => ({ providers: [] })), usageLimits: vi.fn(async () => ({})) },
+        providers: { models: vi.fn(async () => ({})), list: vi.fn(async () => []) },
+        cloudroom: { status: vi.fn(async () => ({ ready: true, planUsage: null })) },
+      },
+    } as unknown as RoomPluginApi;
+
+    await handleThreadEvent(
+      room,
+      db,
+      "failed",
+      "thr_codex_fail",
+      "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits.",
+      { category: "rate-limit", providerId: "codex" },
+    );
+
+    expect(db.isProviderHealthy("codex", Date.now())).toBe(false);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]?.providerId).toBe("claude-code");
+    expect(db.getAgentSeatThread(hired.seat.id, "proj_seat_fail")?.threadId).toBe("thr_rotated_claude");
+  });
+});

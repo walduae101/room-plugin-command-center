@@ -839,8 +839,8 @@ export function selectAdaptiveModelCandidates(
     healthyFresh.push(choice);
   }
 
-  const orderedCustom = [...healthyFresh, ...healthyOther, ...softThrottled, ...blocked];
-  const seenKey = new Set(orderedCustom.map((c) => `${c.providerId}/${c.model}`));
+  const healthyCustom = [...healthyFresh, ...healthyOther, ...softThrottled];
+  const seenKey = new Set([...healthyCustom, ...blocked].map((c) => `${c.providerId}/${c.model}`));
   const emergencyFallbacks: ModelChoiceEntry[] = [];
   if (policy.enabled) {
     const smartFallback = buildSmartHarnessCandidates(db, {
@@ -861,12 +861,38 @@ export function selectAdaptiveModelCandidates(
     });
     for (const c of smartFallback.candidates) {
       const k = `${c.providerId}/${c.model}`;
-      if (!seenKey.has(k) && !excludeSet.has(c.providerId) && !isBlocked(c.providerId)) {
-        seenKey.add(k);
-        emergencyFallbacks.push(c);
+      if (seenKey.has(k) || excludeSet.has(c.providerId) || isBlocked(c.providerId)) {
+        continue;
       }
+      const ch = healthMap.get(c.providerId);
+      if (ch?.ready === false) {
+        continue;
+      }
+      if (
+        c.providerId === "acp-antigravity" &&
+        (ch?.windows ?? []).some((w) => isAntigravity3pWindow(w.label))
+      ) {
+        const bp = computeAntigravityBucketPacing(
+          ch?.windows ?? [],
+          ch?.status ?? "unknown",
+          ch?.status === "blocked" ? ch.resetsAtMs : null,
+          policy,
+          isAntigravity3pModel(c.model) ? "3p" : "1p",
+          now,
+        );
+        if (bp.effectiveStatus === "blocked") {
+          continue;
+        }
+      }
+      seenKey.add(k);
+      emergencyFallbacks.push(c);
     }
   }
+
+  const finalCandidates =
+    healthyCustom.length > 0 || emergencyFallbacks.length > 0
+      ? [...healthyCustom, ...emergencyFallbacks]
+      : [...blocked];
 
   const quotaRouted =
     avoidSoftThrottled &&
@@ -874,12 +900,32 @@ export function selectAdaptiveModelCandidates(
     healthyFresh.length + healthyOther.length > 0;
   const localModels = getCachedCapabilities()?.localModels ?? [];
   const allCloudBlocked =
-    healthyFresh.length + healthyOther.length + softThrottled.length === 0;
-  const topProvider = (orderedCustom[0] ?? emergencyFallbacks[0])?.providerId;
+    finalCandidates.length > 0
+      ? finalCandidates.every((c) => {
+          const ch = healthMap.get(c.providerId);
+          if (ch?.ready === false) return true;
+          if (
+            c.providerId === "acp-antigravity" &&
+            (ch?.windows ?? []).some((w) => isAntigravity3pWindow(w.label))
+          ) {
+            const bp = computeAntigravityBucketPacing(
+              ch?.windows ?? [],
+              ch?.status ?? "unknown",
+              ch?.status === "blocked" ? ch.resetsAtMs : null,
+              policy,
+              isAntigravity3pModel(c.model) ? "3p" : "1p",
+              now,
+            );
+            return bp.effectiveStatus === "blocked";
+          }
+          return isBlocked(c.providerId);
+        })
+      : healthyCustom.length === 0;
+  const topProvider = finalCandidates[0]?.providerId;
   const topRegime = topProvider ? healthMap.get(topProvider)?.pacingRegime ?? "unknown" : "unknown";
 
   return {
-    candidates: [...orderedCustom, ...emergencyFallbacks],
+    candidates: finalCandidates,
     permissionMode: spec.permissionMode,
     source: spec.source,
     promotedReasoning: promoteSteps > 0,
