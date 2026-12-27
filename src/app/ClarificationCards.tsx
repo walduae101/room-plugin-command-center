@@ -1,10 +1,22 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../../server";
-import type { DecisionCard, DesignOption, ProjectProfile } from "../shared/ui-model";
+import {
+  resolveTextDir,
+  type DecisionCard,
+  type DesignOption,
+  type InteractionResponsePayload,
+  type ProjectProfile,
+} from "../shared/ui-model";
+import { GenerativeInteractionRenderer } from "./GenerativeInteractionRenderer";
 import { resolveDesignPreview } from "./design-preview";
-import { applySnapshot } from "./store";
+import {
+  applySnapshot,
+  clearDecisionsAnsweredOptimistic,
+  markDecisionsAnsweredOptimistic,
+} from "./store";
 
 type ClarificationCardsProps = {
   cards: readonly DecisionCard[];
@@ -29,6 +41,7 @@ export function ClarificationCards({
   const ar = locale === "ar";
   const [selectedById, setSelectedById] = useState<Record<string, string[]>>({});
   const [manualById, setManualById] = useState<Record<string, string>>({});
+  const [payloadById, setPayloadById] = useState<Record<string, InteractionResponsePayload>>({});
   const [manualOpenById, setManualOpenById] = useState<Record<string, boolean>>({});
   const [failedPreviewPaths, setFailedPreviewPaths] = useState<Record<string, boolean>>({});
   const [lightbox, setLightbox] = useState<{
@@ -55,15 +68,42 @@ export function ClarificationCards({
     id ? projects.find((p) => p.projectId === id)?.name ?? id : ar ? "الكل" : "All";
 
   const submitAnswersPayload = async (
-    answers: Array<{ id: string; selectedChoices: string[]; manualAnswer: string | null }>,
+    answers: Array<{
+      id: string;
+      selectedChoices: string[];
+      manualAnswer: string | null;
+      responsePayload?: InteractionResponsePayload | null;
+    }>,
   ) => {
     if (answers.length === 0) return;
+    const ids = answers.map((a) => a.id);
     setSubmitting(true);
+    markDecisionsAnsweredOptimistic(ids);
     try {
-      const res = await rpc.call("submitDecisionAnswers", { answers });
-      applySnapshot(res.snapshot);
-      setSelectedById({});
-      setManualById({});
+      const payload = answers.map((a) => ({
+        ...a,
+        ...(a.responsePayload || payloadById[a.id]
+          ? { responsePayload: a.responsePayload ?? payloadById[a.id] }
+          : {}),
+      }));
+      const res = await rpc.call("submitDecisionAnswers", { answers: payload });
+      applySnapshot(res.snapshot, { source: "rpc" });
+      const submittedSet = new Set(ids);
+      setSelectedById((prev) => {
+        const next = { ...prev };
+        for (const id of submittedSet) delete next[id];
+        return next;
+      });
+      setManualById((prev) => {
+        const next = { ...prev };
+        for (const id of submittedSet) delete next[id];
+        return next;
+      });
+      setPayloadById((prev) => {
+        const next = { ...prev };
+        for (const id of submittedSet) delete next[id];
+        return next;
+      });
       toast.success(
         res.resumedProjects.length > 0
           ? ar
@@ -74,6 +114,11 @@ export function ClarificationCards({
             : `Saved ${answers.length} answer(s)`,
       );
     } catch {
+      clearDecisionsAnsweredOptimistic(ids);
+      void rpc
+        .call("getBoardSnapshot", null)
+        .then((r) => applySnapshot(r.snapshot, { source: "rpc" }))
+        .catch(() => undefined);
       toast.error(ar ? "تعذّر إرسال الإجابات" : "Could not submit answers");
     } finally {
       setSubmitting(false);
@@ -212,19 +257,46 @@ export function ClarificationCards({
                 <button
                   type="button"
                   className="cc-btn cc-btn-sm cc-push-end"
+                  disabled={submitting}
                   onClick={() =>
                     void rpc
                       .call("deleteDecision", { id: card.id })
                       .then((res) => applySnapshot(res.snapshot))
+                      .catch((err) => {
+                        toast.error(String(err).slice(0, 120) || (ar ? "تعذّر تجاهل البطاقة" : "Could not dismiss card"));
+                      })
                   }
                 >
                   {ar ? "تجاهل" : "Dismiss"}
                 </button>
               </div>
 
-              <p className="cc-item-title">{card.prompt}</p>
+              <p className="cc-item-title" dir={resolveTextDir(card.prompt, locale)}>{card.prompt}</p>
               {card.recommendation ? (
-                <p className="cc-item-notes">{card.recommendation}</p>
+                <p className="cc-item-notes" dir={resolveTextDir(card.recommendation, locale)}>{card.recommendation}</p>
+              ) : null}
+
+              {card.uiSpec &&
+              card.uiSpec.blocks.some(
+                (b) =>
+                  b.type === "checklist_gate" ||
+                  b.type === "parameter_controls" ||
+                  b.type === "structured_form" ||
+                  b.type === "callout_banner" ||
+                  b.type === "metric_strip" ||
+                  b.type === "visual_compare" ||
+                  b.type === "secure_handoff_action",
+              ) ? (
+                <GenerativeInteractionRenderer
+                  spec={card.uiSpec}
+                  locale={locale}
+                  hiddenBlockTypes={["summary_header", "comparison_matrix", "quick_reply_chips"]}
+                  compact
+                  disabled={submitting}
+                  onChangePayload={(p) =>
+                    setPayloadById((prev) => ({ ...prev, [card.id]: p }))
+                  }
+                />
               ) : null}
 
               {card.designOptions.length > 0 ? (
@@ -371,6 +443,7 @@ export function ClarificationCards({
                     <input
                       type="text"
                       className="cc-input cc-grow"
+                      dir={resolveTextDir(manual, locale)}
                       aria-label={ar ? "إجابة يدوية" : "Manual answer"}
                       placeholder={ar ? "اكتب إجابتك المخصصة..." : "Enter custom answer..."}
                       value={manual}
@@ -399,77 +472,82 @@ export function ClarificationCards({
         })}
       </div>
 
-      {lightbox ? (
-        <div
-          className="cc-lightbox-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={lightbox.opt.title}
-          onClick={() => setLightbox(null)}
-        >
-          <div className="cc-lightbox-dialog" onClick={(e) => e.stopPropagation()}>
-            <div className="cc-row-between">
-              <div className="cc-chip-row">
-                <strong className="cc-card-title">{lightbox.opt.title}</strong>
-                <span className="cc-meta-chip">{lightbox.badge}</span>
+      {(() => {
+        if (!lightbox) return null;
+        const node = (
+          <div
+            className="cc-lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={lightbox.opt.title}
+            dir={ar ? "rtl" : "ltr"}
+            onClick={() => setLightbox(null)}
+          >
+            <div className="cc-lightbox-dialog" onClick={(e) => e.stopPropagation()}>
+              <div className="cc-row-between">
+                <div className="cc-chip-row">
+                  <strong className="cc-card-title">{lightbox.opt.title}</strong>
+                  <span className="cc-meta-chip">{lightbox.badge}</span>
+                </div>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm cc-lightbox-close"
+                  onClick={() => setLightbox(null)}
+                >
+                  {ar ? "إغلاق" : "Close"}
+                </button>
               </div>
-              <button
-                type="button"
-                className="cc-btn cc-btn-sm cc-lightbox-close"
-                onClick={() => setLightbox(null)}
-              >
-                {ar ? "إغلاق" : "Close"}
-              </button>
-            </div>
-            <img
-              src={lightbox.src}
-              alt={lightbox.opt.title}
-              className="cc-lightbox-img"
-            />
-            <p className="cc-hero-goal-text">{lightbox.opt.concept}</p>
-            {lightbox.opt.layout ? (
-              <p className="cc-item-notes">
-                {ar ? `التخطيط: ${lightbox.opt.layout}` : `Layout: ${lightbox.opt.layout}`}
-              </p>
-            ) : null}
-            {lightbox.opt.palette.length > 0 ? (
-              <div className="cc-swatch-row">
-                {lightbox.opt.palette.map((hex, i) => (
-                  <span
-                    key={`${hex}-${i}`}
-                    className="cc-swatch-dot"
-                    style={{ backgroundColor: hex }}
-                    title={hex}
-                  />
-                ))}
+              <img
+                src={lightbox.src}
+                alt={lightbox.opt.title}
+                className="cc-lightbox-img"
+              />
+              <p className="cc-hero-goal-text">{lightbox.opt.concept}</p>
+              {lightbox.opt.layout ? (
+                <p className="cc-item-notes">
+                  {ar ? `التخطيط: ${lightbox.opt.layout}` : `Layout: ${lightbox.opt.layout}`}
+                </p>
+              ) : null}
+              {lightbox.opt.palette.length > 0 ? (
+                <div className="cc-swatch-row">
+                  {lightbox.opt.palette.map((hex, i) => (
+                    <span
+                      key={`${hex}-${i}`}
+                      className="cc-swatch-dot"
+                      style={{ backgroundColor: hex }}
+                      title={hex}
+                    />
+                  ))}
+                </div>
+              ) : null}
+              <div className="cc-row-between">
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm"
+                  onClick={() => setLightbox(null)}
+                >
+                  {ar ? "إغلاق" : "Close"}
+                </button>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-primary"
+                  disabled={submitting}
+                  onClick={() => {
+                    const { card, opt } = lightbox;
+                    setLightbox(null);
+                    void submitAnswersPayload([
+                      { id: card.id, selectedChoices: [opt.title], manualAnswer: null },
+                    ]);
+                  }}
+                >
+                  {ar ? "اعتماد هذا التصميم" : "Select this design"}
+                </button>
               </div>
-            ) : null}
-            <div className="cc-row-between">
-              <button
-                type="button"
-                className="cc-btn cc-btn-sm"
-                onClick={() => setLightbox(null)}
-              >
-                {ar ? "إغلاق" : "Close"}
-              </button>
-              <button
-                type="button"
-                className="cc-btn cc-btn-primary"
-                disabled={submitting}
-                onClick={() => {
-                  const { card, opt } = lightbox;
-                  setLightbox(null);
-                  void submitAnswersPayload([
-                    { id: card.id, selectedChoices: [opt.title], manualAnswer: null },
-                  ]);
-                }}
-              >
-                {ar ? "اعتماد هذا التصميم" : "Select this design"}
-              </button>
             </div>
           </div>
-        </div>
-      ) : null}
+        );
+        return typeof document !== "undefined" ? createPortal(node, document.body) : node;
+      })()}
     </section>
   );
 }

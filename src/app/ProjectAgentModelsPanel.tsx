@@ -8,13 +8,14 @@ import {
 } from "@cloudroom-dev/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../../server";
-import type {
-  AgentSeat,
-  ModelChoiceEntry,
-  PoolStrategy,
-  ProjectProfile,
-  ProjectSeatMode,
-  ProjectSeatOverride,
+import {
+  resolveTextDir,
+  type AgentSeat,
+  type ModelChoiceEntry,
+  type PoolStrategy,
+  type ProjectProfile,
+  type ProjectSeatMode,
+  type ProjectSeatOverride,
 } from "../shared/ui-model";
 import { applySnapshot } from "./store";
 
@@ -70,6 +71,19 @@ function formatSeatPoolSummary(seat: AgentSeat, ar: boolean): string {
   }
   if (seat.providerId && seat.model) return `${seat.providerId}/${seat.model}`;
   return ar ? "مخصص (بلا نماذج)" : "Custom (empty)";
+}
+
+function SeatCuteBadge({ name, color }: { name: string; color: string }) {
+  const initial = (name.trim().charAt(0) || "A").toUpperCase();
+  return (
+    <span
+      className="cc-seat-badge"
+      style={{ backgroundColor: color || "#4d88f7" }}
+      aria-hidden="true"
+    >
+      {initial}
+    </span>
+  );
 }
 
 /**
@@ -174,7 +188,15 @@ export function ProjectAgentModelsPanel({
   ) => {
     try {
       const res = await rpc.call("upsertAgentSeat", patch);
-      applySnapshot(res.snapshot);
+      if (patch.id) {
+        setIdentityDrafts((prev) => {
+          if (!(patch.id! in prev)) return prev;
+          const next = { ...prev };
+          delete next[patch.id!];
+          return next;
+        });
+      }
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(ar ? "تم حفظ بيانات الوكيل" : "Agent saved");
     } catch {
       toast.error(ar ? "تعذّر حفظ بيانات الوكيل" : "Could not save agent");
@@ -187,7 +209,7 @@ export function ProjectAgentModelsPanel({
         id: seat.id,
         reason: ar ? "تقاعد يدوي من إعدادات المشروع" : "Manually retired from project settings",
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(ar ? `تمت إحالة ${seat.name} للتقاعد` : `Retired ${seat.name}`);
     } catch (err) {
       const msg = String(err instanceof Error ? err.message : err);
@@ -206,7 +228,7 @@ export function ProjectAgentModelsPanel({
   const reactivateSeat = async (seat: AgentSeat) => {
     try {
       const res = await rpc.call("reactivateAgentSeat", { id: seat.id });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(ar ? `تمت إعادة تفعيل ${seat.name}` : `Reactivated ${seat.name}`);
     } catch {
       toast.error(ar ? "تعذّرت إعادة التفعيل" : "Could not reactivate agent");
@@ -225,7 +247,7 @@ export function ProjectAgentModelsPanel({
         projectId: project.projectId,
         ...patch,
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(
         ar ? "تم حفظ نموذج الوكيل للمشروع" : "Project agent model saved",
       );
@@ -252,7 +274,7 @@ export function ProjectAgentModelsPanel({
         poolStrategy: strategy,
         permissionMode,
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(
         ar
           ? "تم تطبيق الإعداد على كل وكلاء المشروع"
@@ -274,8 +296,10 @@ export function ProjectAgentModelsPanel({
         gmModel: project.gmModel,
         gmReasoningLevel: project.gmReasoningLevel,
         gmPermissionMode: project.gmPermissionMode,
+        gmModelPool: project.gmModelPool ?? [],
+        gmPoolStrategy: project.gmPoolStrategy ?? "priority_fallback",
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(
         ar ? "تم تطبيق نموذج GM على كل المشاريع" : "Applied GM model to all projects",
       );
@@ -291,7 +315,7 @@ export function ProjectAgentModelsPanel({
       const res = await rpc.call("resetProjectSeatOverrides", {
         projectId: project.projectId,
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(
         ar
           ? "تمت إعادة جميع وكلاء المشروع للافتراضي"
@@ -390,6 +414,7 @@ export function ProjectAgentModelsPanel({
           <input
             type="text"
             className="cc-input"
+            dir={resolveTextDir(newName, locale)}
             placeholder={ar ? `اسم وكيل ${project.name}` : `${project.name} agent name`}
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
@@ -397,6 +422,7 @@ export function ProjectAgentModelsPanel({
           <input
             type="text"
             className="cc-input cc-grow"
+            dir={resolveTextDir(newRole, locale)}
             placeholder={ar ? "الدور الوظيفي" : "Role"}
             value={newRole}
             onChange={(e) => setNewRole(e.target.value)}
@@ -404,6 +430,7 @@ export function ProjectAgentModelsPanel({
           <input
             type="text"
             className="cc-input cc-grow"
+            dir={resolveTextDir(newSpecialty, locale)}
             placeholder={ar ? "التخصص (اختياري)" : "Specialty (optional)"}
             value={newSpecialty}
             onChange={(e) => setNewSpecialty(e.target.value)}
@@ -429,14 +456,33 @@ export function ProjectAgentModelsPanel({
                 {ar ? "مدير المشروع (GM)" : "Project GM"}
               </strong>
               <span className="cc-meta-chip cc-ltr-num">
-                {project.gmMode === "auto"
+                {project.gmMode === "inherit"
                   ? ar
-                    ? "تلقائي (Executive GM)"
-                    : "Auto (Executive GM)"
-                  : `${project.gmProviderId ?? "codex"}/${project.gmModel || "default"} (${project.gmReasoningLevel ?? "high"})`}
+                    ? "يرث افتراضي مديري المشاريع"
+                    : "Inherits All Projects' GM"
+                  : project.gmMode === "auto"
+                    ? ar
+                      ? "ذكي تلقائي (Smart Harness)"
+                      : "Smart Auto"
+                    : `${project.gmProviderId ?? "codex"}/${project.gmModel || "default"} (${project.gmReasoningLevel ?? "high"})`}
               </span>
             </div>
             <div className="cc-row-actions">
+              <button
+                type="button"
+                className="cc-btn cc-btn-sm"
+                aria-pressed={project.gmMode === "inherit"}
+                onClick={() =>
+                  void rpc
+                    .call("updateProjectProfile", {
+                      projectId: project.projectId,
+                      gmMode: "inherit",
+                    })
+                    .then((res) => applySnapshot(res.snapshot))
+                }
+              >
+                {ar ? "يرث الافتراضي" : "Inherit"}
+              </button>
               <button
                 type="button"
                 className="cc-btn cc-btn-sm"
@@ -450,7 +496,7 @@ export function ProjectAgentModelsPanel({
                     .then((res) => applySnapshot(res.snapshot))
                 }
               >
-                Auto
+                {ar ? "ذكي تلقائي" : "Smart Auto"}
               </button>
               <button
                 type="button"
@@ -547,7 +593,7 @@ export function ProjectAgentModelsPanel({
                 <div key={seat.id} className="cc-seat-row-compact cc-seat-row-project">
                   <div className="cc-row-between">
                     <div className="cc-chip-row cc-grow">
-                      <span className="cc-seat-dot" style={{ backgroundColor: seat.color }} />
+                      <SeatCuteBadge name={seat.name} color={seat.color} />
                       <strong className="cc-item-title">{seat.name}</strong>
                       <span className="cc-meta-chip">{seat.role}</span>
                       <span className={isGmHired ? "cc-tone-pill cc-tone-primary" : "cc-meta-chip"}>
@@ -688,35 +734,139 @@ export function ProjectAgentModelsPanel({
                       </div>
 
                       {seat.modelMode === "custom" ? (
-                        <div className="cc-row-actions">
-                          <ProviderModelPicker
-                            value={draft}
-                            onChange={(next) => setDraft(seat.id, next)}
-                            align="end"
-                          />
-                          <button
-                            type="button"
-                            className="cc-btn cc-btn-sm cc-btn-primary"
-                            onClick={() => {
-                              if (!draft.model.trim()) return;
-                              const entry: ModelChoiceEntry = {
-                                providerId: draft.providerId,
-                                model: draft.model,
-                                reasoningLevel: draft.reasoningLevel,
-                                permissionMode: seat.permissionMode,
-                              };
-                              void saveSeat({
-                                id: seat.id,
-                                name: seat.name,
-                                role: seat.role,
-                                modelMode: "custom",
-                                modelPool: [...seat.modelPool, entry].slice(0, 8),
-                              });
-                            }}
-                          >
-                            {ar ? "+ إضافة نموذج" : "+ Add model"}
-                          </button>
-                        </div>
+                        <>
+                          <div className="cc-row-actions">
+                            <select
+                              className="cc-select cc-settings-action-btn"
+                              aria-label={
+                                ar ? `استراتيجية ${seat.name}` : `${seat.name} pool strategy`
+                              }
+                              value={seat.poolStrategy}
+                              onChange={(e) =>
+                                void saveSeat({
+                                  id: seat.id,
+                                  name: seat.name,
+                                  role: seat.role,
+                                  poolStrategy: e.target.value as PoolStrategy,
+                                })
+                              }
+                            >
+                              <option value="priority_fallback">
+                                {ar ? "الأولوية + بديل تلقائي" : "Priority + fallback"}
+                              </option>
+                              <option value="round_robin">
+                                {ar ? "توزيع دوري (Round-robin)" : "Round-robin"}
+                              </option>
+                            </select>
+                            <ProviderModelPicker
+                              value={draft}
+                              onChange={(next) => setDraft(seat.id, next)}
+                              align="end"
+                            />
+                            <button
+                              type="button"
+                              className="cc-btn cc-btn-sm cc-btn-primary cc-settings-action-btn"
+                              onClick={() => {
+                                if (!draft.model.trim()) {
+                                  toast.error(ar ? "اختر نموذجاً أولاً" : "Select a model first");
+                                  return;
+                                }
+                                const entry: ModelChoiceEntry = {
+                                  providerId: draft.providerId,
+                                  model: draft.model,
+                                  reasoningLevel: draft.reasoningLevel,
+                                  permissionMode: seat.permissionMode,
+                                };
+                                void saveSeat({
+                                  id: seat.id,
+                                  name: seat.name,
+                                  role: seat.role,
+                                  modelMode: "custom",
+                                  modelPool: [...seat.modelPool, entry].slice(0, 8),
+                                });
+                              }}
+                            >
+                              {ar ? "+ إضافة نموذج" : "+ Add model"}
+                            </button>
+                            <PermissionModePicker
+                              providerId={draft.providerId || seat.providerId || "codex"}
+                              value={
+                                (seat.permissionMode ??
+                                  "auto") as ExperimentalPermissionModePickerProps["value"]
+                              }
+                              onChange={(next) =>
+                                void saveSeat({
+                                  id: seat.id,
+                                  name: seat.name,
+                                  role: seat.role,
+                                  permissionMode: next,
+                                })
+                              }
+                              align="end"
+                            />
+                          </div>
+
+                          {seat.modelPool.length === 0 ? (
+                            <p className="cc-empty-inline">
+                              {ar
+                                ? "لم تُضف نماذج بعد — سيعمل بوضع Auto حتى تضيف نموذجاً."
+                                : "No models added yet — falls back to Auto."}
+                            </p>
+                          ) : (
+                            <div className="cc-pool-chips">
+                              {seat.modelPool.map((entry, idx) => (
+                                <div
+                                  key={`${entry.providerId}-${entry.model}-${idx}`}
+                                  className="cc-pool-chip"
+                                >
+                                  <span className="cc-cell-strong cc-ltr-num">#{idx + 1}</span>
+                                  <span className="cc-ltr-num">
+                                    {entry.providerId}/{entry.model} ({entry.reasoningLevel})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="cc-btn cc-btn-sm"
+                                    aria-label={ar ? "رفع الأولوية" : "Move up"}
+                                    disabled={idx === 0}
+                                    onClick={() => {
+                                      if (idx <= 0) return;
+                                      const nextPool = [...seat.modelPool];
+                                      const tmp = nextPool[idx - 1]!;
+                                      nextPool[idx - 1] = nextPool[idx]!;
+                                      nextPool[idx] = tmp;
+                                      void saveSeat({
+                                        id: seat.id,
+                                        name: seat.name,
+                                        role: seat.role,
+                                        modelMode: "custom",
+                                        modelPool: nextPool,
+                                      });
+                                    }}
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="cc-btn cc-btn-sm"
+                                    aria-label={ar ? "حذف النموذج" : "Remove model"}
+                                    onClick={() => {
+                                      const nextPool = seat.modelPool.filter((_, i) => i !== idx);
+                                      void saveSeat({
+                                        id: seat.id,
+                                        name: seat.name,
+                                        role: seat.role,
+                                        modelMode: nextPool.length > 0 ? "custom" : "auto",
+                                        modelPool: nextPool,
+                                      });
+                                    }}
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
                       ) : null}
                     </div>
                   ) : null}
@@ -778,7 +928,7 @@ export function ProjectAgentModelsPanel({
               const nextPool = pool.filter((_, i) => i !== idx);
               void saveOverride({
                 seatId: seat.id,
-                modelMode: "custom",
+                modelMode: nextPool.length > 0 ? "custom" : "inherit",
                 modelPool: nextPool,
               });
             };
@@ -821,10 +971,7 @@ export function ProjectAgentModelsPanel({
               <div key={seat.id} className="cc-seat-row-compact">
                 <div className="cc-row-between">
                   <div className="cc-chip-row cc-grow">
-                    <span
-                      className="cc-seat-dot"
-                      style={{ backgroundColor: seat.color }}
-                    />
+                    <SeatCuteBadge name={seat.name} color={seat.color} />
                     <strong className="cc-item-title">{seat.name}</strong>
                     <span className="cc-meta-chip">{seat.role}</span>
                     <span className={`${effectiveBadge.cls} cc-ltr-num`}>

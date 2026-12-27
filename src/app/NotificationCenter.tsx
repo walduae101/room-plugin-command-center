@@ -26,14 +26,18 @@ type NotificationCenterProps = {
 };
 
 function kindLabel(kind: CcAwarenessKind, ar: boolean): string {
+  if (kind === "takeover") return ar ? "تولّي حي مطلوب" : "Takeover needed";
+  if (kind === "interaction") return ar ? "موافقة أداة فورية" : "Tool approval";
   if (kind === "escalation") return ar ? "تصعيد عاجل L3" : "Urgent L3";
   if (kind === "milestone") return ar ? "معلم مكتمل" : "Milestone";
   if (kind === "team") return ar ? "تحديث فريق" : "Team";
+  if (kind === "harness") return ar ? "مُنسّق النماذج" : "Smart Harness";
   return ar ? "جاهزة للاعتماد" : "Approval";
 }
 
 function kindToneClass(kind: CcAwarenessKind): string {
-  if (kind === "escalation") return "cc-tone-error";
+  if (kind === "escalation" || kind === "takeover") return "cc-tone-error";
+  if (kind === "harness") return "cc-tone-warning";
   if (kind === "milestone" || kind === "team") return "cc-tone-success";
   return "cc-tone-primary";
 }

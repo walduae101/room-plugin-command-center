@@ -1,10 +1,14 @@
-import { execFile } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { execFile, type ExecFileException } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { computeProjectProgress, type BoardSnapshot } from "../shared/model";
 import type { CommandCenterDb } from "./db";
+import { redactSensitiveText } from "./redaction";
+
+const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+const WIN_CMD_UNSAFE_RE = /[&|<>^%!()"\r\n]/;
 
 function esc(value: string): string {
   return value
@@ -60,24 +64,28 @@ export async function enableSitesPlugin(room: RoomPluginApi): Promise<{
  */
 export function renderStaticBoardHtml(snapshot: BoardSnapshot): string {
   const ar = snapshot.locale === "ar";
-  const rows = snapshot.projects
+  const visibleProjects = snapshot.projects.filter((p) => !p.hidden);
+  const visibleIds = new Set(visibleProjects.map((p) => p.projectId));
+  const rows = visibleProjects
     .map((p) => {
       const r = computeProjectProgress(p.projectId, snapshot.tasks, snapshot.subtasks);
-      return `<tr><td><strong>${esc(p.name)}</strong></td><td>${esc(p.ultimateGoal || (ar ? "—" : "-"))}</td><td>${r.verifiedPct}% / ${r.activePct}%</td><td>${r.doneTasks}/${r.totalTasks}</td><td>${r.reviewTasks}</td></tr>`;
+      return `<tr><td><strong>${esc(redactSensitiveText(p.name))}</strong></td><td>${esc(redactSensitiveText(p.ultimateGoal || (ar ? "—" : "-")))}</td><td>${r.verifiedPct}% / ${r.activePct}%</td><td>${r.doneTasks}/${r.totalTasks}</td><td>${r.reviewTasks}</td></tr>`;
     })
     .join("");
   const openDecs = snapshot.decisions
-    .filter((d) => d.status === "open")
+    .filter((d) => d.status === "open" && (!d.projectId || visibleIds.has(d.projectId)))
     .map(
       (d) =>
-        `<li><strong>${esc(d.prompt)}</strong> <span>(${esc(d.selectionMode)})</span></li>`,
+        `<li><strong>${esc(redactSensitiveText(d.prompt))}</strong> <span>(${esc(d.selectionMode)})</span></li>`,
     )
     .join("");
   const seats = snapshot.seats
     .filter((s) => !s.archived)
     .map(
-      (s) =>
-        `<div class="seat"><span class="dot" style="background:${esc(s.color)}"></span><strong>${esc(s.name)}</strong><span>${esc(s.role)} (${esc(s.modelMode)})</span></div>`,
+      (s) => {
+        const safeColor = SAFE_HEX_COLOR_RE.test(s.color) ? s.color : "#3b82f6";
+        return `<div class="seat"><span class="dot" style="background:${safeColor}"></span><strong>${esc(s.name)}</strong><span>${esc(s.role)} (${esc(s.modelMode)})</span></div>`;
+      },
     )
     .join("");
 
@@ -99,7 +107,7 @@ table{width:100%;border-collapse:collapse}th,td{padding:12px;border-bottom:1px s
 <body>
 <h1>${ar ? "مركز القيادة — Command Center" : "Command Center Snapshot"}</h1>
 <p>${ar ? "آخر تحديث:" : "Updated:"} ${new Date(snapshot.updatedAt).toISOString().replace("T", " ").slice(0, 16)} UTC</p>
-<section><h2>${ar ? `المشاريع (${snapshot.projects.length})` : `Projects (${snapshot.projects.length})`}</h2>
+<section><h2>${ar ? `المشاريع (${visibleProjects.length})` : `Projects (${visibleProjects.length})`}</h2>
 <table><thead><tr><th>${ar ? "المشروع" : "Project"}</th><th>${ar ? "الهدف النهائي" : "Ultimate Goal"}</th><th>${ar ? "معتمد / جاري" : "Verified / Active"}</th><th>${ar ? "المهام" : "Tasks"}</th><th>${ar ? "مراجعة" : "Review"}</th></tr></thead><tbody>${rows}</tbody></table></section>
 <section><h2>${ar ? "فريق الوكلاء" : "Agent Roster"}</h2><div class="seats">${seats}</div></section>
 <section><h2>${ar ? "القرارات المفتوحة" : "Open Decisions"}</h2>${openDecs ? `<ul>${openDecs}</ul>` : `<p>${ar ? "لا توجد قرارات مفتوحة." : "No open decisions."}</p>`}</section>
@@ -115,15 +123,44 @@ export function runCliDeploy(
   const args = ["deploy", deployDir, "--name", slug, "--json"];
   if (isPublic) args.push("--public");
   return new Promise((resolve) => {
-    execFile(
-      cli,
-      args,
-      { timeout: 60_000, windowsHide: true, shell: process.platform === "win32" },
-      (err, stdout, stderr) => {
-        const code = err ? Number((err as { code?: unknown }).code ?? 1) : 0;
-        resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), exitCode: Number.isFinite(code) ? code : 1 });
-      },
-    );
+    const cb = (
+      err: ExecFileException | null,
+      stdout: string | Buffer,
+      stderr: string | Buffer,
+    ) => {
+      const code = err ? Number((err as { code?: unknown }).code ?? 1) : 0;
+      resolve({
+        stdout: redactSensitiveText(String(stdout ?? "")),
+        stderr: redactSensitiveText(String(stderr ?? "")),
+        exitCode: Number.isFinite(code) ? code : 1,
+      });
+    };
+    try {
+      if (process.platform === "win32") {
+        if (WIN_CMD_UNSAFE_RE.test(cli) || WIN_CMD_UNSAFE_RE.test(deployDir)) {
+          resolve({
+            stdout: "",
+            stderr: "Unsafe characters detected in deploy command path.",
+            exitCode: 1,
+          });
+          return;
+        }
+        execFile(
+          process.env.ComSpec || "cmd.exe",
+          ["/d", "/s", "/c", cli, ...args],
+          { timeout: 60_000, windowsHide: true },
+          cb,
+        );
+      } else {
+        execFile(cli, args, { timeout: 60_000, windowsHide: true }, cb);
+      }
+    } catch (syncErr) {
+      resolve({
+        stdout: "",
+        stderr: redactSensitiveText(String(syncErr)),
+        exitCode: 1,
+      });
+    }
   });
 }
 
@@ -155,15 +192,19 @@ export async function publishBoardSite(
     .slice(0, 48) || "command-center-hq";
   const isPublic = options?.isPublic === true;
 
-  const exportDir = path.join(os.tmpdir(), `cc-site-${slug}`);
-  await mkdir(exportDir, { recursive: true });
-  await writeFile(
-    path.join(exportDir, "index.html"),
-    renderStaticBoardHtml(db.getSnapshot()),
-    "utf8",
-  );
-
-  const res = await runCliDeploy(exportDir, slug, isPublic);
+  const exportDir = await mkdtemp(path.join(os.tmpdir(), "cc-site-"));
+  let res: { stdout: string; stderr: string; exitCode: number };
+  try {
+    await mkdir(exportDir, { recursive: true });
+    await writeFile(
+      path.join(exportDir, "index.html"),
+      renderStaticBoardHtml(db.getSnapshot()),
+      "utf8",
+    );
+    res = await runCliDeploy(exportDir, slug, isPublic);
+  } finally {
+    await rm(exportDir, { recursive: true, force: true }).catch(() => undefined);
+  }
   if (res.exitCode !== 0) {
     return {
       ok: false,

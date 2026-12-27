@@ -282,7 +282,7 @@ export function scheduleLoudRecipe(
 }
 
 export type CcSoundKind = "approval" | "escalation" | "milestone";
-export type CcAwarenessKind = CcSoundKind | "team";
+export type CcAwarenessKind = CcSoundKind | "team" | "takeover" | "interaction" | "harness";
 
 export const DEFAULT_CC_SOUND_SAMPLES: Record<CcSoundKind, number> = {
   approval: 1,
@@ -1596,7 +1596,12 @@ export function playCcAwarenessSound(
   }
   if (prefs.volume <= 0) return false;
 
-  const soundKind: CcSoundKind = kind === "team" ? "milestone" : kind;
+  const soundKind: CcSoundKind =
+    kind === "team" || kind === "harness"
+      ? "milestone"
+      : kind === "takeover" || kind === "interaction"
+        ? "escalation"
+        : kind;
   const sampleId =
     soundKind === "approval"
       ? prefs.approvalSample

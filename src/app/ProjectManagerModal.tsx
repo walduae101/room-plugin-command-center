@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import type { rpcContract } from "../../server";
 import {
   AUTONOMY_MODES,
+  resolveTextDir,
   type AutonomyMode,
   type ProjectProfile,
 } from "../shared/ui-model";
@@ -691,6 +692,7 @@ export function ProjectManagerModal({
                     <input
                       type="search"
                       className="cc-input cc-grow"
+                      dir={resolveTextDir(ghQuery, locale)}
                       placeholder={ar ? "ابحث باسم المستودع أو اللغة..." : "Search repo or language..."}
                       value={ghQuery}
                       onChange={(e) => setGhQuery(e.target.value)}

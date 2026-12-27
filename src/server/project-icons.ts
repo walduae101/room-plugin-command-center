@@ -8,14 +8,44 @@ const PROJECT_ICON_EXTENSIONS = new Set(["svg", "png", "webp", "jpg", "jpeg", "i
 const IGNORED_DIRECTORIES = ["/node_modules/", "/.git/", "/dist/", "/build/", "/coverage/"];
 const DISCOVERABLE_ICON_RE =
   /^(?:favicon|icon|logo|apple-touch-icon)(?:[-_.](?:\d+(?:x\d+)?|dark|light|maskable|monochrome|precomposed))*\.(?:svg|png|webp|jpe?g|ico)$/i;
+const IGNORED_LOCAL_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  "coverage",
+  ".dart_tool",
+  ".venv",
+  "venv",
+  "target",
+  "pods",
+  "vendor",
+  ".gradle",
+  "library",
+  "temp",
+  "obj",
+  "bin",
+  ".next",
+  ".nuxt",
+  "out",
+  "ephemeral",
+  "android",
+  "ios",
+  "windows",
+  "linux",
+  "macos",
+  ".cache",
+  "tiles",
+]);
 const ALLOWED_SVG_ROOT = /^<svg[\s>]/i;
 const BLOCKED_SVG_TAGS_RE =
-  /<\s*\/?\s*(?:script|foreignobject|iframe|object|embed|audio|video|image|a|style|animate|animatemotion|animatetransform|set)\b/i;
-const BLOCKED_SVG_DOCTYPE_RE = /<!\s*DOCTYPE\b|<!\s*ENTITY\b/i;
-const BLOCKED_SVG_PI_RE = /<\?(?!xml\b)/i;
-const BLOCKED_SVG_EVENT_RE = /\s+on[a-z][a-z0-9_-]*\s*=/i;
+  /<\s*\/?\s*(?:[a-z0-9_-]+:)?(?:script|foreignobject|iframe|object|embed|audio|video|image|feimage|handler|listener|discard|meta|link|base|a|style|use|animate|animatemotion|animatetransform|set)\b/i;
+const CUSTOM_NS_TAG_RE = /<\s*\/?\s*(?!svg\b)[a-z0-9_-]+:[a-z0-9_-]+/i;
+const BLOCKED_SVG_DOCTYPE_RE = /<!\s*DOCTYPE\b|<!\s*ENTITY\b|<!\[CDATA\[/i;
+const BLOCKED_SVG_PI_RE = /<\?(?!xml(?:\s|\?>))/i;
+const BLOCKED_SVG_EVENT_RE = /(?:^|[\s"'/])on[a-z][a-z0-9_-]*\s*=/i;
 const BLOCKED_SVG_URI_RE =
-  /(?:href|xlink:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  /(?:^|\s)(?:[a-z0-9_-]+:)?(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
 const URL_CALL_RE = /url\s*\(([^)]*)\)/gi;
 const BLOCKED_SVG_CSS_RE =
   /@import|expression\s*\(|javascript\s*:|data\s*:|-moz-binding/i;
@@ -135,30 +165,34 @@ export function isSafeProjectSvg(bytes: Uint8Array): boolean {
     return false;
   }
 
+  if (BLOCKED_SVG_DOCTYPE_RE.test(source)) return false;
+  if (BLOCKED_SVG_PI_RE.test(source)) return false;
   const stripped = source
     .replace(/^\uFEFF/, "")
-    .replace(/<\?xml[\s\S]*?\?>/gi, "")
+    .replace(/<\?xml(?:\s+[^?]*)?\?>/gi, "")
     .replace(/<!--[\s\S]*?-->/g, "")
     .trim();
 
   if (!ALLOWED_SVG_ROOT.test(stripped)) return false;
-  if (BLOCKED_SVG_DOCTYPE_RE.test(source)) return false;
-  if (BLOCKED_SVG_PI_RE.test(source)) return false;
-  if (BLOCKED_SVG_TAGS_RE.test(source)) return false;
-  if (BLOCKED_SVG_EVENT_RE.test(source)) return false;
-  if (XML_BASE_RE.test(source)) return false;
-  if (BLOCKED_SVG_CSS_RE.test(source)) return false;
+  if (BLOCKED_SVG_DOCTYPE_RE.test(stripped)) return false;
+  if (BLOCKED_SVG_PI_RE.test(stripped)) return false;
+  if (CUSTOM_NS_TAG_RE.test(stripped)) return false;
+  if (BLOCKED_SVG_TAGS_RE.test(stripped)) return false;
+  if (BLOCKED_SVG_EVENT_RE.test(stripped)) return false;
+  if (XML_BASE_RE.test(stripped)) return false;
+  if (BLOCKED_SVG_CSS_RE.test(stripped)) return false;
 
-  // Reject HTML/SVG entities inside attributes or external href/src references.
+  // Reject HTML/SVG entities inside attributes or external href/src references (quoted or unquoted).
   BLOCKED_SVG_URI_RE.lastIndex = 0;
   let uriMatch: RegExpExecArray | null;
-  while ((uriMatch = BLOCKED_SVG_URI_RE.exec(source)) !== null) {
-    const val = (uriMatch[1] ?? uriMatch[2] ?? "").trim();
+  while ((uriMatch = BLOCKED_SVG_URI_RE.exec(stripped)) !== null) {
+    const val = (uriMatch[1] ?? uriMatch[2] ?? uriMatch[3] ?? "").trim();
+    if (/&#/.test(val)) return false;
     if (val.length > 0 && !val.startsWith("#")) return false;
   }
 
-  const rawUrlCalls = source.match(/url\s*\(/gi)?.length ?? 0;
-  const matchedUrlCalls = source.match(URL_CALL_RE) ?? [];
+  const rawUrlCalls = stripped.match(/url\s*\(/gi)?.length ?? 0;
+  const matchedUrlCalls = stripped.match(URL_CALL_RE) ?? [];
   if (rawUrlCalls !== matchedUrlCalls.length) return false;
   for (const call of matchedUrlCalls) {
     const inner = call
@@ -249,13 +283,16 @@ async function listCandidates(
   }
 }
 
-function readIconFromLocalRoot(sourceRoot: string): ProjectIconAsset | null {
+async function readIconFromLocalRoot(
+  sourceRoot: string,
+  signal?: AbortSignal,
+): Promise<ProjectIconAsset | null> {
   if (!sourceRoot || sourceRoot.includes("\0") || sourceRoot.startsWith("\\\\") || sourceRoot.startsWith("//")) {
     return null;
   }
   let realRoot: string;
   try {
-    realRoot = fs.realpathSync(sourceRoot);
+    realRoot = await fs.promises.realpath(sourceRoot);
   } catch {
     return null;
   }
@@ -263,9 +300,9 @@ function readIconFromLocalRoot(sourceRoot: string): ProjectIconAsset | null {
   let manifestIcon: string | null = null;
   const pkgPath = path.join(realRoot, "package.json");
   try {
-    const pkgStat = fs.statSync(pkgPath);
+    const pkgStat = await fs.promises.stat(pkgPath);
     if (pkgStat.isFile() && pkgStat.size <= PROJECT_MANIFEST_MAX_BYTES) {
-      const manifest = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      const manifest = JSON.parse(await fs.promises.readFile(pkgPath, "utf8")) as {
         bb?: { branding?: { icon?: unknown; logo?: { light?: unknown } } };
         room?: { branding?: { icon?: unknown; logo?: { light?: unknown } } };
       };
@@ -291,36 +328,33 @@ function readIconFromLocalRoot(sourceRoot: string): ProjectIconAsset | null {
   const found: string[] = [];
   if (manifestIcon) found.push(manifestIcon);
 
-  const walk = (dir: string, depth: number) => {
-    if (depth > 4 || found.length >= 40) return;
+  const deadlineMs = Date.now() + 800;
+  const maxDirs = 40;
+  let dirsVisited = 0;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: realRoot, depth: 0 }];
+
+  while (queue.length > 0 && dirsVisited < maxDirs && found.length < 40) {
+    if (signal?.aborted || Date.now() >= deadlineMs) break;
+    const current = queue.shift()!;
+    dirsVisited += 1;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fs.promises.readdir(current.dir, { withFileTypes: true });
     } catch {
-      return;
+      continue;
     }
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        const lower = entry.name.toLowerCase();
-        if (
-          lower === "node_modules" ||
-          lower === ".git" ||
-          lower === "dist" ||
-          lower === "build" ||
-          lower === "coverage" ||
-          lower === ".dart_tool"
-        ) {
-          continue;
-        }
-        walk(path.join(dir, entry.name), depth + 1);
+        if (current.depth >= 3) continue;
+        if (IGNORED_LOCAL_DIRS.has(entry.name.toLowerCase())) continue;
+        queue.push({ dir: path.join(current.dir, entry.name), depth: current.depth + 1 });
       } else if (entry.isFile()) {
-        const rel = path.relative(realRoot, path.join(dir, entry.name)).replaceAll("\\", "/");
+        const rel = path.relative(realRoot, path.join(current.dir, entry.name)).replaceAll("\\", "/");
         const norm = normalizeProjectIconPath(rel);
         if (norm && isDiscoverableProjectIcon(norm)) found.push(norm);
       }
     }
-  };
-  walk(realRoot, 0);
+  }
 
   const unique = [...new Set(found)].sort(
     (left, right) =>
@@ -329,19 +363,36 @@ function readIconFromLocalRoot(sourceRoot: string): ProjectIconAsset | null {
   );
 
   for (const rel of unique) {
+    if (signal?.aborted || Date.now() >= deadlineMs) break;
     try {
       const candidate = path.resolve(realRoot, rel);
-      const realFile = fs.realpathSync(candidate);
-      if (!realFile.startsWith(`${realRoot}${path.sep}`)) continue;
-      const stat = fs.statSync(realFile);
-      if (!stat.isFile() || stat.size === 0 || stat.size > PROJECT_ICON_MAX_BYTES) continue;
-      const mimeType = projectIconMimeType(realFile);
-      if (!mimeType) continue;
-      const raw = fs.readFileSync(realFile);
-      const copy = new Uint8Array(new ArrayBuffer(raw.byteLength));
-      copy.set(raw);
-      if (mimeType === "image/svg+xml" && !isSafeProjectSvg(copy)) continue;
-      return { kind: "image", bytes: copy, mimeType };
+      const realFile = await fs.promises.realpath(candidate);
+      const rootCmp = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+      const fileCmp = process.platform === "win32" ? realFile.toLowerCase() : realFile;
+      if (!fileCmp.startsWith(`${rootCmp}${path.sep}`)) continue;
+      const flags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+      const fh = await fs.promises.open(realFile, flags);
+      let copy: Uint8Array<ArrayBuffer>;
+      try {
+        const stat = await fh.stat();
+        if (!stat.isFile() || stat.size === 0 || stat.size > PROJECT_ICON_MAX_BYTES) continue;
+        const mimeType = projectIconMimeType(realFile);
+        if (!mimeType) continue;
+        const buf = Buffer.allocUnsafe(stat.size);
+        let offset = 0;
+        while (offset < stat.size) {
+          const { bytesRead } = await fh.read(buf, offset, stat.size - offset, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        const finalBuf = offset === stat.size ? buf : buf.subarray(0, offset);
+        copy = new Uint8Array(new ArrayBuffer(finalBuf.byteLength));
+        copy.set(finalBuf);
+        if (mimeType === "image/svg+xml" && !isSafeProjectSvg(copy)) continue;
+        return { kind: "image", bytes: copy, mimeType };
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
     } catch {
       continue;
     }
@@ -349,41 +400,83 @@ function readIconFromLocalRoot(sourceRoot: string): ProjectIconAsset | null {
   return null;
 }
 
+const SDK_ICON_TIMEOUT_MS = 1_500;
+
+function createTimeoutSignal(
+  parent: AbortSignal,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parent.reason);
+  if (parent.aborted) {
+    controller.abort(parent.reason);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  parent.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error("icon_sdk_timeout")), timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parent.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
 export async function findProjectIcon(
   source: ProjectIconSource,
   projectId: string,
   signal: AbortSignal,
 ): Promise<ProjectIconAsset | null> {
-  const manifestIcon = await readManifestIconPath(source, projectId, signal);
-  if (manifestIcon !== null) {
-    const declared = await readProjectIconFromSdk(source, projectId, manifestIcon, signal);
-    if (declared !== null) return declared;
+  // Fast local-first lookup: avoid 15s-30s host SDK round-trips for local projects on disk.
+  const localRoot = source.getSourcePath?.(projectId) ?? null;
+  if (localRoot && !localRoot.includes("\0") && !/^[\\/]{2}/.test(localRoot.trim())) {
+    let localExists = false;
+    try {
+      await fs.promises.realpath(localRoot);
+      localExists = true;
+    } catch {
+      localExists = false;
+    }
+    if (localExists) {
+      return readIconFromLocalRoot(localRoot, signal);
+    }
   }
 
-  const [iconFiles, logoFiles] = await Promise.all([
-    listCandidates(source, projectId, "icon", signal),
-    listCandidates(source, projectId, "logo", signal),
-  ]);
-  const paths = new Set([...iconFiles, ...logoFiles]);
-  if (manifestIcon !== null) paths.delete(manifestIcon);
+  const { signal: sdkSignal, cleanup } = createTimeoutSignal(signal, SDK_ICON_TIMEOUT_MS);
+  try {
+    const manifestIcon = await readManifestIconPath(source, projectId, sdkSignal);
+    if (manifestIcon !== null) {
+      const declared = await readProjectIconFromSdk(source, projectId, manifestIcon, sdkSignal);
+      if (declared !== null) return declared;
+    }
 
-  const ranked = Array.from(paths).sort(
-    (left, right) =>
-      projectIconScore(right, manifestIcon) - projectIconScore(left, manifestIcon) ||
-      left.localeCompare(right),
-  );
+    const [iconFiles, logoFiles] = await Promise.all([
+      listCandidates(source, projectId, "icon", sdkSignal),
+      listCandidates(source, projectId, "logo", sdkSignal),
+    ]);
+    const paths = new Set([...iconFiles, ...logoFiles]);
+    if (manifestIcon !== null) paths.delete(manifestIcon);
 
-  for (const rel of ranked) {
-    signal.throwIfAborted();
-    const asset = await readProjectIconFromSdk(source, projectId, rel, signal);
-    if (asset !== null) return asset;
+    const ranked = Array.from(paths).sort(
+      (left, right) =>
+        projectIconScore(right, manifestIcon) - projectIconScore(left, manifestIcon) ||
+        left.localeCompare(right),
+    );
+
+    for (const rel of ranked) {
+      if (sdkSignal.aborted) break;
+      const asset = await readProjectIconFromSdk(source, projectId, rel, sdkSignal);
+      if (asset !== null) return asset;
+    }
+    return null;
+  } catch (err) {
+    if (signal.aborted) throw err;
+    return null;
+  } finally {
+    cleanup();
   }
-
-  const fallbackRoot = source.getSourcePath?.(projectId) ?? null;
-  if (fallbackRoot) {
-    return readIconFromLocalRoot(fallbackRoot);
-  }
-  return null;
 }
 
 export class ProjectIconCache<Value> {
@@ -394,7 +487,10 @@ export class ProjectIconCache<Value> {
   readonly #maxEntries: number;
   readonly #foundTtlMs: number;
   readonly #missingTtlMs: number;
+  readonly #maxConcurrent: number;
   readonly #now: () => number;
+  #activeLoads = 0;
+  readonly #waiters: Array<() => void> = [];
 
   constructor(
     loader: (projectId: string, signal: AbortSignal) => Promise<Value | null>,
@@ -402,14 +498,35 @@ export class ProjectIconCache<Value> {
       maxEntries?: number;
       foundTtlMs?: number;
       missingTtlMs?: number;
+      maxConcurrent?: number;
       now?: () => number;
     } = {},
   ) {
     this.#loader = loader;
     this.#maxEntries = options.maxEntries ?? 128;
     this.#foundTtlMs = options.foundTtlMs ?? 5 * 60_000;
-    this.#missingTtlMs = options.missingTtlMs ?? 60_000;
+    this.#missingTtlMs = options.missingTtlMs ?? 15 * 60_000;
+    this.#maxConcurrent = Math.max(1, options.maxConcurrent ?? 3);
     this.#now = options.now ?? Date.now;
+  }
+
+  #acquireSlot(): Promise<void> {
+    if (this.#activeLoads < this.#maxConcurrent) {
+      this.#activeLoads += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.#waiters.push(() => {
+        this.#activeLoads += 1;
+        resolve();
+      });
+    });
+  }
+
+  #releaseSlot(): void {
+    this.#activeLoads = Math.max(0, this.#activeLoads - 1);
+    const next = this.#waiters.shift();
+    if (next) next();
   }
 
   get(projectId: string): Promise<Value | null> {
@@ -424,12 +541,20 @@ export class ProjectIconCache<Value> {
     const pending = this.#inFlight.get(projectId);
     if (pending) return pending;
 
-    const load = this.#loader(projectId, this.#abortController.signal)
+    const load = this.#acquireSlot()
+      .then(() =>
+        this.#abortController.signal.aborted
+          ? null
+          : this.#loader(projectId, this.#abortController.signal),
+      )
       .then((icon) => {
         if (!this.#abortController.signal.aborted) this.#store(projectId, icon);
         return icon;
       })
-      .finally(() => this.#inFlight.delete(projectId));
+      .finally(() => {
+        this.#releaseSlot();
+        this.#inFlight.delete(projectId);
+      });
     this.#inFlight.set(projectId, load);
     return load;
   }

@@ -1,6 +1,6 @@
 {
   "name": "room-plugin-command-center",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "type": "module",
   "license": "MIT",
   "author": "walduae101",
@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://github.com/walduae101/room-plugin-command-center/issues"
   },
-  "description": "Autonomous Executive GM board for Cloudroom: unified portfolio goals, Swarms, Executive & Zero-Restart Shields, evidence previews, and bilingual AR/EN awareness.",
+  "description": "Autonomous Executive GM board for Cloudroom: unified portfolio goals, Swarms, Smart AI Harness & multi-account token pacing, safe Generative UI, Live Takeover, and bilingual AR/EN awareness.",
   "keywords": [
     "cloudroom",
     "cloudroom-plugin",
@@ -30,7 +30,7 @@
   },
   "room": {
     "name": "Command Center",
-    "description": "Autonomous Executive GM board with portfolio goals, Swarms, technical & zero-restart shields, rich evidence previews, and bilingual AR/EN alerts.",
+    "description": "Autonomous Executive GM board with portfolio goals, Swarms, Smart AI Harness, safe Declarative Generative UI, Live Takeover, evidence previews, and bilingual AR/EN alerts.",
     "branding": {
       "icon": "./assets/icon.svg"
     },

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { fireEvent, render, within } from "@testing-library/react";
+import { act, fireEvent, render, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { experimental_scanPublicSdkOnly } from "@cloudroom-dev/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
@@ -17,9 +17,12 @@ import {
 import {
   applySnapshot,
   setActiveTab,
+  setGmAutoStartProjectId,
+  setGmChatScope,
   setPlanView,
   setSelectedProjectId,
 } from "../src/app/store";
+import { GmChatFixedTab } from "../app";
 
 describe("Command Center v2 frontend & compliance", () => {
   it("registers navPanel with 2 fixedTabs (GM Chat & Agent Inspector) and thread header badge", async () => {
@@ -117,6 +120,14 @@ describe("Command Center v2 frontend & compliance", () => {
     expect(css).toContain(".cc-desk-grid");
     expect(css).toContain("direction: ltr;");
     expect(css).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(css).toContain(".cc-gm-exec-frame");
+    expect(css).toContain(".cc-gm-exec-chatbox");
+    expect(css).toContain("@keyframes ccGoldFrameSheen");
+    const reducedBlock = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
+    expect(reducedBlock).toContain(".cc-gm-exec-sheen::before");
+    expect(reducedBlock).toContain(".cc-gm-exec-chatbox::before");
+    expect(reducedBlock).toContain(".cc-gm-crown-badge");
+    expect(reducedBlock).toContain(".cc-btn-gm-exec::after");
   });
 
   it("renders ClarificationCards with Accept all recommendations button that selects recommended options", () => {
@@ -1011,7 +1022,13 @@ describe("Command Center v2 frontend & compliance", () => {
     // Focus badge = 2 review + 1 orphaned blocked = 3 (grouped inside project command group)
     const focusTab = await view.findByRole("tab", { name: /الآن/ });
     expect(focusTab.textContent).toContain("3");
-    expect(await view.findByText("بانتظارك: 3")).toBeTruthy();
+    expect(
+      await view.findByText(
+        (_content, node) =>
+          Boolean(node?.classList.contains("cc-pill")) &&
+          node?.textContent?.replace(/\s+/g, " ").trim() === "بانتظارك: 3",
+      ),
+    ).toBeTruthy();
     expect(await view.findByText("نجحت كل اختبارات v5.12 بنسبة 100%")).toBeTruthy();
     expect(await view.findByText("مهمة متوقفة يتيمة")).toBeTruthy();
     const batchBtn = await view.findByRole("button", { name: "اعتماد الكل (2)" });
@@ -1154,12 +1171,12 @@ describe("Command Center v2 frontend & compliance", () => {
       expect(btn.querySelector("button")).toBeNull();
     }
 
-    // Lightbox opens via Zoom button and closes on Escape
+    // Lightbox opens via Zoom button via Portal in document.body and closes on Escape
     const zoomBtn = await focusView.findByRole("button", { name: "تكبير معاينة رفيق البرّ" });
     fireEvent.click(zoomBtn);
-    expect(await focusView.findByRole("dialog", { name: "رفيق البرّ" })).toBeTruthy();
+    expect(await within(document.body).findByRole("dialog", { name: "رفيق البرّ" })).toBeTruthy();
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(slot.container.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
 
     // 2. Plan (الخطة) displays universal project references toolbar before Autopilot even with empty goal
     fireEvent.click(await focusView.findByRole("tab", { name: "الخطة" }));
@@ -1625,7 +1642,8 @@ describe("Command Center v2 frontend & compliance", () => {
     expect(within(majGroup).getByText("REPORT.md")).toBeTruthy();
     expect(within(majGroup).getByText("شهادة التوقيع الرسمية مطابقة.")).toBeTruthy();
     expect(within(majGroup).getByText(/الإطلاق HOLD/)).toBeTruthy();
-    expect(within(majGroup).getByText(/Git: 3 ملف/)).toBeTruthy();
+    expect(majGroup.querySelector("bdi[dir='ltr']")?.textContent).toBe("Git");
+    expect(majGroup.textContent).toContain("Git: 3 ملف");
 
     slot.lifecycle.unmount();
   });
@@ -2297,6 +2315,162 @@ describe("Command Center v2 frontend & compliance", () => {
     expect(await slot.findByDisplayValue("Enhanced Barq goal with clear milestones")).toBeTruthy();
     fireEvent.click(await slot.findByRole("button", { name: "تراجع للأصل" }));
     expect(goalArea.value).toBe("line 1\nline 2");
+
+    slot.lifecycle.unmount();
+  });
+
+  it("auto-switches GmChatFixedTab on project selection and cross-tab focusedProjectId updates, with golden Executive GM styling and explicit auto-start", async () => {
+    const ensureProjectCalls: string[] = [];
+    const baseSnap = emptyBoardSnapshot(Date.now());
+    baseSnap.locale = "ar";
+    baseSnap.gmThreadId = "thr_exec_boss";
+    baseSnap.focusedProjectId = null;
+    baseSnap.projects = [
+      {
+        projectId: "proj_atlas",
+        name: "Atlas",
+        kind: "standard",
+        gitRemoteUrl: null,
+        sourcePath: null,
+        ultimateGoal: "Ship Atlas",
+        status: "active",
+        defaultPipelineTemplateId: "pipe_standard",
+        autoAdvancePipeline: true,
+        gmMode: "auto",
+        gmProviderId: null,
+        gmModel: null,
+        gmReasoningLevel: null,
+        gmPermissionMode: null,
+        gmThreadId: "thr_gm_atlas",
+        autopilotEnabled: true,
+        useSwarmByDefault: true,
+        designAutopilot: true,
+        hasDesignReference: true,
+        intakeStatus: "running",
+        autonomyMode: "full_autonomous",
+        autoApproveMaxRisk: "medium",
+        maxConcurrentSwarms: 2,
+        maxAutoRevisions: 2,
+        pausedByOwner: false,
+        autoPublishSiteOnMilestone: false,
+        projectGmOpsThreadId: null,
+        autoResearchBeforeHuman: true,
+        hidden: false,
+        updatedAt: Date.now(),
+      },
+      {
+        projectId: "proj_nova",
+        name: "Nova",
+        kind: "standard",
+        gitRemoteUrl: null,
+        sourcePath: null,
+        ultimateGoal: "Ship Nova",
+        status: "active",
+        defaultPipelineTemplateId: "pipe_standard",
+        autoAdvancePipeline: true,
+        gmMode: "auto",
+        gmProviderId: null,
+        gmModel: null,
+        gmReasoningLevel: null,
+        gmPermissionMode: null,
+        gmThreadId: null,
+        autopilotEnabled: true,
+        useSwarmByDefault: true,
+        designAutopilot: true,
+        hasDesignReference: true,
+        intakeStatus: "idle",
+        autonomyMode: "supervised",
+        autoApproveMaxRisk: "medium",
+        maxConcurrentSwarms: 2,
+        maxAutoRevisions: 2,
+        pausedByOwner: false,
+        autoPublishSiteOnMilestone: false,
+        projectGmOpsThreadId: null,
+        autoResearchBeforeHuman: true,
+        hidden: false,
+        updatedAt: Date.now(),
+      },
+    ];
+
+    applySnapshot(baseSnap);
+    setGmChatScope(null);
+    setGmAutoStartProjectId(null);
+
+    const slot = renderSlot(
+      { component: GmChatFixedTab },
+      {},
+      {
+        pluginId: "command-center",
+        rpc: {
+          getBoardSnapshot: () => ({ snapshot: baseSnap }),
+          ensureProjectGmThread: (input: unknown) => {
+            const pid = (input as { projectId: string }).projectId;
+            ensureProjectCalls.push(pid);
+            return {
+              threadId: `thr_auto_${pid}`,
+              created: true,
+              scope: "project",
+              snapshot: {
+                ...baseSnap,
+                projects: baseSnap.projects.map((p) =>
+                  p.projectId === pid ? { ...p, gmThreadId: `thr_auto_${pid}` } : p,
+                ),
+              },
+            };
+          },
+          ensureGmThread: () => ({
+            threadId: "thr_exec_boss",
+            created: false,
+            snapshot: baseSnap,
+          }),
+        },
+      },
+    );
+
+    // 1. Default All Projects -> Golden Executive GM frame + chatbox
+    expect(slot.container.querySelector(".cc-gm-exec-frame")).toBeTruthy();
+    expect(slot.container.querySelector(".cc-gm-exec-chatbox")).toBeTruthy();
+    expect(slot.container.querySelector(".cc-agent-tabs-strip")).toBeNull();
+    expect(slot.container.textContent).toContain("GM التنفيذي");
+
+    // 2. Selecting Atlas auto-switches immediately to Project GM frame
+    await act(async () => {
+      setSelectedProjectId("proj_atlas");
+    });
+    expect(slot.container.querySelector(".cc-gm-exec-frame")).toBeNull();
+    expect(slot.container.querySelector(".cc-gm-proj-frame")).toBeTruthy();
+    expect(slot.container.querySelectorAll("select").length).toBe(0);
+    const activeAtlasTab = slot.container.querySelector('[role="tab"][aria-selected="true"]');
+    expect(activeAtlasTab?.textContent).toContain("GM — Atlas");
+
+    // 3. Manual dropdown override gets cleared on next cross-tab applySnapshot focus change (Nova)
+    await act(async () => {
+      setGmChatScope("executive");
+    });
+    expect(slot.container.querySelector(".cc-gm-exec-frame")).toBeTruthy();
+
+    await act(async () => {
+      applySnapshot({ ...baseSnap, focusedProjectId: "proj_nova" });
+    });
+    expect(slot.container.querySelector(".cc-gm-proj-frame")).toBeTruthy();
+    const activeNovaTab = slot.container.querySelector('[role="tab"][aria-selected="true"]');
+    expect(activeNovaTab?.textContent).toContain("GM — Nova");
+    // Passive browsing stays lazy -> does NOT spawn Nova thread yet
+    expect(ensureProjectCalls).toEqual([]);
+
+    // 4. Switching back to All Projects restores Golden Executive GM immediately
+    await act(async () => {
+      setSelectedProjectId(null);
+    });
+    expect(slot.container.querySelector(".cc-gm-exec-frame")).toBeTruthy();
+    expect(slot.container.querySelector(".cc-gm-proj-frame")).toBeNull();
+
+    // 5. Explicit auto-start (from project card "محادثة GM") spawns Nova's thread automatically
+    await act(async () => {
+      setGmChatScope("proj_nova");
+      setGmAutoStartProjectId("proj_nova");
+    });
+    expect(ensureProjectCalls).toEqual(["proj_nova"]);
 
     slot.lifecycle.unmount();
   });

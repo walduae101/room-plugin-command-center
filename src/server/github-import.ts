@@ -117,6 +117,11 @@ export function parseGithubRepoSpec(raw: string): {
   };
 }
 
+import { isSafeAbsoluteLocalPath, isSafeProjectSourceDir } from "./evidence-media";
+import { redactSensitiveText } from "./redaction";
+
+const WIN_RESERVED_DIR_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
 function sanitizeDirSegment(raw: string): string {
   const cleaned = raw
     .trim()
@@ -124,24 +129,19 @@ function sanitizeDirSegment(raw: string): string {
     .replace(/\.+$/g, "")
     .replace(/^-+|-+$/g, "")
     .slice(0, 100);
-  if (!cleaned || cleaned === "." || cleaned === "..") {
+  if (!cleaned || cleaned === "." || cleaned === ".." || WIN_RESERVED_DIR_RE.test(cleaned)) {
     return "repo";
   }
   return cleaned;
 }
 
 function isSafeAbsDir(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("\0")) return false;
-  return path.isAbsolute(trimmed);
+  return isSafeAbsoluteLocalPath(raw) && isSafeProjectSourceDir(raw);
 }
 
 function redactError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  return raw
-    .replace(/gh[pousr]_[A-Za-z0-9_]+/g, "***")
-    .replace(/https?:\/\/[^@\s]+@github\.com/gi, "https://github.com")
-    .slice(0, 260);
+  return redactSensitiveText(raw).slice(0, 260);
 }
 
 export async function getGithubImportStatus(
@@ -204,10 +204,15 @@ export async function getGithubImportStatus(
   }
 }
 
-function parseSlurpedReposJson(stdout: string): Array<Record<string, unknown>> {
+export function parseSlurpedReposJson(stdout: string): Array<Record<string, unknown>> {
   const trimmed = stdout.trim();
   if (!trimmed) return [];
-  const parsed = JSON.parse(trimmed) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed) as unknown;
+  } catch {
+    return [];
+  }
   if (!Array.isArray(parsed)) return [];
   const out: Array<Record<string, unknown>> = [];
   for (const item of parsed) {
@@ -325,6 +330,9 @@ export async function importGithubRepos(
   if (!input.repos || input.repos.length === 0) {
     throw new Error("Please select at least one repository to import.");
   }
+  if (input.repos.length > 25) {
+    throw new Error("At most 25 repositories can be imported in a single batch.");
+  }
 
   fs.mkdirSync(parentDir, { recursive: true });
 
@@ -373,8 +381,21 @@ export async function importGithubRepos(
       (dirCounts.get(item.desiredDir.toLowerCase()) ?? 0) > 1
         ? sanitizeDirSegment(`${item.spec.owner}-${item.spec.name}`)
         : item.desiredDir;
-    const targetPath = path.join(parentDir, finalDirName);
-    const normalizedTarget = path.resolve(targetPath).toLowerCase();
+    const targetPath = path.resolve(parentDir, finalDirName);
+    const relFromParent = path.relative(path.resolve(parentDir), targetPath);
+    if (!relFromParent || relFromParent.startsWith("..") || path.isAbsolute(relFromParent)) {
+      skippedCount += 1;
+      results.push({
+        fullName: item.spec.fullName,
+        name: item.desiredName,
+        targetPath: "",
+        status: "skipped",
+        projectId: null,
+        message: "Target directory escapes selected parent folder.",
+      });
+      continue;
+    }
+    const normalizedTarget = targetPath.toLowerCase();
 
     try {
       let mode: "cloned" | "linked" = "cloned";
@@ -410,12 +431,15 @@ export async function importGithubRepos(
       }
 
       if (mode === "cloned") {
+        if (item.spec.fullName.startsWith("-") || targetPath.startsWith("-")) {
+          throw new Error("Invalid repository or target path argument.");
+        }
         if (ghStatus.authenticated) {
-          await runCommand("gh", ["repo", "clone", item.spec.fullName, targetPath], {
+          await runCommand("gh", ["repo", "clone", "--", item.spec.fullName, targetPath, "--", "-c", "core.hooksPath=/dev/null"], {
             timeoutMs: 180_000,
           });
         } else if (ghStatus.gitInstalled) {
-          await runCommand("git", ["clone", item.spec.cloneUrl, targetPath], {
+          await runCommand("git", ["-c", "core.hooksPath=/dev/null", "clone", "--", item.spec.cloneUrl, targetPath], {
             timeoutMs: 180_000,
           });
         } else {

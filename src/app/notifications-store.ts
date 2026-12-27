@@ -57,7 +57,16 @@ export function useAwareness(): AwarenessState {
 }
 
 function normalizeKind(raw: unknown): CcAwarenessKind {
-  if (raw === "escalation" || raw === "milestone" || raw === "team") return raw;
+  if (
+    raw === "escalation" ||
+    raw === "takeover" ||
+    raw === "interaction" ||
+    raw === "milestone" ||
+    raw === "team" ||
+    raw === "harness"
+  ) {
+    return raw;
+  }
   return "approval";
 }
 

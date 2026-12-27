@@ -5,13 +5,18 @@ import {
   type ExecutiveBrief,
   type TaskItem,
 } from "../shared/model";
+import { wrapUntrustedData } from "./prompt-guard";
 import type { CommandCenterDb } from "./db";
+import { selectCrossProviderCriticHint } from "./adaptive-router";
+import { buildTaskExecutionReceipt } from "./verification-harness";
 
 export type CriticDecision = {
   verdict: Exclude<CriticVerdict, "none">;
   confidence: number;
   summary: string;
   gaps: string[];
+  deterministicFailed?: boolean;
+  failureOutput?: string;
 };
 
 const CRITIC_OUTPUT_SCHEMA = {
@@ -76,12 +81,47 @@ export async function evaluateTaskWithCritic(
     };
   }
 
+  let currentTask = task;
+  if (!currentTask.environmentId && currentTask.activeThreadId && typeof room.sdk?.threads?.get === "function") {
+    try {
+      const th = await room.sdk.threads.get({ threadId: currentTask.activeThreadId });
+      const envId = (th as { environmentId?: string | null } | null)?.environmentId ?? null;
+      const envBranch =
+        (th as { environmentBranchName?: string | null } | null)?.environmentBranchName ?? null;
+      if (envId) {
+        currentTask = db.updateTask(
+          currentTask.id,
+          { environmentId: envId, ...(envBranch ? { branchName: envBranch } : {}) },
+          "owner",
+        );
+      }
+    } catch {
+      // Optional hydration.
+    }
+  }
+
+  // Stage 1: Deterministic Verification Harness (0 LLM tokens on hard failure).
+  const receipt = await buildTaskExecutionReceipt(room, db, currentTask, {
+    runHarness: true,
+  });
+  if (receipt.harnessPassed === false) {
+    const failCmd = receipt.commands.find((c) => c.source === "harness" && c.exitCode !== 0);
+    return {
+      verdict: "revise",
+      confidence: 100,
+      summary: `Deterministic verification failed: ${receipt.harnessSummary}`.slice(0, 580),
+      gaps: [receipt.harnessSummary],
+      deterministicFailed: true,
+      failureOutput: failCmd?.outputTail ?? receipt.harnessSummary,
+    };
+  }
+
   let diffCount = 0;
   let diffPreview = "No git diff environment linked.";
-  if (task.environmentId) {
+  if (currentTask.environmentId) {
     try {
       const diff = await room.sdk.environments.diffFiles({
-        environmentId: task.environmentId,
+        environmentId: currentTask.environmentId,
         target: "uncommitted",
       });
       if ("files" in diff && Array.isArray(diff.files)) {
@@ -99,7 +139,7 @@ export async function evaluateTaskWithCritic(
     }
   }
 
-  if (evidence.length === 0 && diffCount === 0) {
+  if (evidence.length === 0 && diffCount === 0 && receipt.commands.length === 0) {
     return {
       verdict: "escalate_owner",
       confidence: 100,
@@ -118,15 +158,35 @@ export async function evaluateTaskWithCritic(
     };
   }
 
+  const projectMemory = db.getProjectMemory(currentTask.projectId);
+  const altProviderHint = selectCrossProviderCriticHint(
+    db,
+    db.getSeat(currentTask.assignedSeatId ?? "seat_builder")?.providerId,
+  );
+  const receiptLines = receipt.commands
+    .slice(0, 10)
+    .map((c) => `- [${c.source}] exit=${c.exitCode ?? "?"} ${c.command}`);
+  const latestHandoff = currentTask.handoffPackets?.[currentTask.handoffPackets.length - 1] ?? null;
+
   const prompt = [
-    "You are an independent strict QA Critic for Cloudroom Command Center.",
+    "You are an independent strict QA Critic for Cloudroom Command Center (Stage 2 review).",
+    altProviderHint ? `Cross-provider diversity note: alternate healthy provider available (${altProviderHint}).` : "",
     "Decide whether this task can pass autonomously, needs concrete revision, or must escalate to the human owner.",
-    `Task: ${task.title}`,
-    `Risk level: ${task.riskLevel}`,
-    task.targetOutcome ? `Target outcome: ${task.targetOutcome}` : "",
+    `Task: ${currentTask.title}`,
+    `Risk level: ${currentTask.riskLevel}`,
+    currentTask.targetOutcome ? `Target outcome: ${currentTask.targetOutcome}` : "",
     subtasks.length > 0
       ? `Subtasks:\n${subtasks.map((s) => `- [${s.status}] (${s.ownerKind}) ${s.title}`).join("\n")}`
       : "Subtasks: none.",
+    receiptLines.length > 0
+      ? `Execution receipt (harness=${receipt.harnessPassed === true ? "PASS" : receipt.harnessPassed === false ? "FAIL" : "none"}):\n${receiptLines.join("\n")}`
+      : "Execution receipt: no command events captured.",
+    latestHandoff && latestHandoff.acceptanceCriteria.length > 0
+      ? `Handoff acceptance criteria:\n${latestHandoff.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}`
+      : "",
+    projectMemory && projectMemory.doNotBreak.length > 0
+      ? `Do-Not-Break rules:\n${projectMemory.doNotBreak.slice(0, 5).map((r) => `- ${r}`).join("\n")}`
+      : "",
     evidence.length > 0
       ? `Evidence:\n${evidence
           .slice(0, 6)
@@ -146,22 +206,28 @@ export async function evaluateTaskWithCritic(
           })
           .join("\n")}`
       : "Evidence: none.",
-    `Git diff summary:\n${diffPreview}`,
+    `Git diff summary:\n${wrapUntrustedData("git_diff", diffPreview, 1800)}`,
     "Rules:",
     "- confidence MUST be an integer from 0 to 100 (e.g. 92, NOT 0.92).",
     "- Never invent passing checks. If checks are missing or failed, return verdict='revise' with specific gaps.",
-    "- If the task is an internal engineering/build/test/audit task with passing factual evidence and no failing checks, return verdict='pass' (confidence 85-100) — even if the evidence notes that actual public release stays HOLD for a separate later release task.",
-    "- Only return verdict='escalate_owner' when the task itself requires real financial spend, live public/store launch, physical hardware/signing keys, legal sign-off, or unresolved HOLD/failing checks.",
+    "- If the task is an internal engineering/build/test/audit task OR a staging/preview/dev/sandbox/QA deploy with passing factual evidence and no failing checks, return verdict='pass' (confidence 85-100) — even if the evidence notes that actual live production/store release stays HOLD for a separate later release task.",
+    "- Downstream release HOLD disclaimers in historical notes or caveats must NOT trigger verdict='escalate_owner' or verdict='revise' when this scoped task's own checks passed.",
+    "- Only return verdict='escalate_owner' when the task itself requires real financial spend/billing, live public/production/store launch, physical hardware/signing keys/2FA, legal sign-off, or unresolved failing checks in this task.",
     "- Keep summary <= 180 chars and gaps <= 5 short items.",
   ]
     .filter(Boolean)
     .join("\n\n");
 
+  const reasoningEffort =
+    currentTask.riskLevel === "high" || currentTask.riskLevel === "critical"
+      ? "medium"
+      : "low";
+
   try {
     const raw = await aiComplete({
       prompt,
       outputSchema: CRITIC_OUTPUT_SCHEMA as unknown as Record<string, never>,
-      reasoningEffort: "low",
+      reasoningEffort,
       timeoutMs: 25_000,
     });
     const obj = (raw ?? {}) as Record<string, unknown>;

@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { CommandCenterDb } from "./db";
+import { isSafeAbsoluteLocalPath, isSensitiveLocalFile } from "./evidence-media";
 import { notifyDynamicPlanSync, publishSnapshot } from "./orchestrator";
+import { syncProjectMemory } from "./project-memory";
 
 export const ALWAYS_EXCLUDED_DIRS = new Set([".git"]);
 
@@ -105,20 +107,36 @@ function shouldSkipDir(name: string, excludeHeavyDirs: boolean): boolean {
 }
 
 function isSameOrNestedPath(parent: string, child: string): boolean {
-  const p = path.resolve(parent).toLowerCase();
-  const c = path.resolve(child).toLowerCase();
-  if (p === c) return true;
-  const rel = path.relative(p, c);
+  let p = path.resolve(parent);
+  let c = path.resolve(child);
+  try {
+    if (fs.existsSync(p)) p = fs.realpathSync(p);
+  } catch {
+    // Keep resolved path
+  }
+  try {
+    if (fs.existsSync(c)) c = fs.realpathSync(c);
+  } catch {
+    // Keep resolved path
+  }
+  const pLow = p.toLowerCase();
+  const cLow = c.toLowerCase();
+  if (pLow === cLow) return true;
+  const rel = path.relative(pLow, cLow);
   return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
 }
+
+const MAX_MERGE_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_MERGE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
 
 function walkDirectoryFiles(
   rootDir: string,
   excludeHeavyDirs: boolean,
   maxFiles = 50_000,
-): Array<{ absPath: string; relPath: string; size: number }> {
-  if (!fs.existsSync(rootDir)) return [];
+): { files: Array<{ absPath: string; relPath: string; size: number }>; skippedSensitive: number } {
+  if (!fs.existsSync(rootDir)) return { files: [], skippedSensitive: 0 };
   const results: Array<{ absPath: string; relPath: string; size: number }> = [];
+  let skippedSensitive = 0;
   const stack: string[] = [rootDir];
 
   while (stack.length > 0 && results.length < maxFiles) {
@@ -143,12 +161,16 @@ function walkDirectoryFiles(
         if (shouldSkipDir(entry.name, excludeHeavyDirs)) continue;
         stack.push(fullPath);
       } else if (stat.isFile()) {
+        if (isSensitiveLocalFile(fullPath)) {
+          skippedSensitive += 1;
+          continue;
+        }
         const relPath = path.relative(rootDir, fullPath);
         results.push({ absPath: fullPath, relPath, size: stat.size });
       }
     }
   }
-  return results;
+  return { files: results, skippedSensitive };
 }
 
 function chooseUniqueSubdir(baseRoot: string, slug: string): string {
@@ -275,7 +297,11 @@ export async function previewMergeProjects(
     let destinationPath: string | null = null;
 
     if (src.sourcePath && target.sourcePath) {
-      if (
+      if (!isSafeAbsoluteLocalPath(src.sourcePath) || !isSafeAbsoluteLocalPath(target.sourcePath)) {
+        warnings.push(
+          `Skipped file copy for "${src.name}" (unsafe or non-absolute source/target path).`,
+        );
+      } else if (
         isSameOrNestedPath(src.sourcePath, target.sourcePath) ||
         isSameOrNestedPath(target.sourcePath, src.sourcePath)
       ) {
@@ -283,7 +309,13 @@ export async function previewMergeProjects(
           `Project "${src.name}" shares or nests the target folder; file copy will be skipped while chats and board data merge.`,
         );
       } else if (fs.existsSync(src.sourcePath)) {
-        const files = walkDirectoryFiles(src.sourcePath, excludeHeavyDirs);
+        const scanned = walkDirectoryFiles(src.sourcePath, excludeHeavyDirs);
+        const files = scanned.files;
+        if (scanned.skippedSensitive > 0) {
+          warnings.push(
+            `Skipped ${scanned.skippedSensitive} sensitive/secret file(s) from "${src.name}" for safety.`,
+          );
+        }
         fileCount = files.length;
         totalBytes = files.reduce((acc, f) => acc + f.size, 0);
         if (fileMode === "subfolder") {
@@ -391,6 +423,10 @@ export async function executeMergeProjects(
     if (!src) continue;
     const slug = sanitizeSlug(src.name);
     if (!src.sourcePath || !target.sourcePath) continue;
+    if (!isSafeAbsoluteLocalPath(src.sourcePath) || !isSafeAbsoluteLocalPath(target.sourcePath)) {
+      warnings.push(`Skipped file copy for "${src.name}" (unsafe source/target directory path).`);
+      continue;
+    }
     if (
       isSameOrNestedPath(src.sourcePath, target.sourcePath) ||
       isSameOrNestedPath(target.sourcePath, src.sourcePath)
@@ -403,7 +439,13 @@ export async function executeMergeProjects(
       continue;
     }
 
-    const files = walkDirectoryFiles(src.sourcePath, excludeHeavyDirs);
+    const scanned = walkDirectoryFiles(src.sourcePath, excludeHeavyDirs);
+    const files = scanned.files;
+    if (scanned.skippedSensitive > 0) {
+      warnings.push(
+        `Skipped ${scanned.skippedSensitive} sensitive/secret file(s) from "${src.name}" for safety (e.g. .env, keys, credentials).`,
+      );
+    }
     const destBase =
       fileMode === "subfolder"
         ? chooseUniqueSubdir(path.join(target.sourcePath, subfolderPrefix), slug)
@@ -416,13 +458,39 @@ export async function executeMergeProjects(
     });
 
     for (const f of files) {
+      if (f.size > MAX_MERGE_FILE_BYTES) {
+        warnings.push(`Skipped oversized file (>100 MiB) ${f.relPath} from "${src.name}".`);
+        continue;
+      }
+      if (copiedBytes + f.size > MAX_MERGE_TOTAL_BYTES) {
+        warnings.push(`Stopped copying further files from "${src.name}" after hitting 2 GiB safety limit.`);
+        break;
+      }
       const rawDest = path.join(destBase, f.relPath);
-      fs.mkdirSync(path.dirname(rawDest), { recursive: true });
+      const destParent = path.dirname(rawDest);
+      fs.mkdirSync(destParent, { recursive: true });
+      let realDestBase = destBase;
+      let realDestParent = destParent;
+      try {
+        realDestBase = fs.realpathSync(destBase);
+        realDestParent = fs.realpathSync(destParent);
+      } catch {
+        warnings.push(`Skipped ${f.relPath} from "${src.name}" (could not verify target directory).`);
+        continue;
+      }
+      if (!isSameOrNestedPath(realDestBase, realDestParent)) {
+        warnings.push(`Skipped ${f.relPath} from "${src.name}" (target symlink escapes destination root).`);
+        continue;
+      }
       const resolved =
         fileMode === "root"
           ? chooseNonConflictingFile(rawDest, slug)
           : { path: rawDest, renamed: false };
       try {
+        if (fs.existsSync(resolved.path) && fs.lstatSync(resolved.path).isSymbolicLink()) {
+          warnings.push(`Skipped ${f.relPath} from "${src.name}" (destination is a symlink).`);
+          continue;
+        }
         fs.copyFileSync(f.absPath, resolved.path);
         copiedFiles += 1;
         copiedBytes += f.size;
@@ -482,6 +550,7 @@ export async function executeMergeProjects(
     }
   }
 
+  await syncProjectMemory(room, db, target.projectId, { force: true }).catch(() => undefined);
   publishSnapshot(room, db);
   void notifyDynamicPlanSync(
     room,

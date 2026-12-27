@@ -46,15 +46,15 @@ export type HumanPolicyEvaluation = {
 const AI_DOABLE_RULES: ReadonlyArray<{ id: string; re: RegExp }> = [
   {
     id: "cli_scripts_builds",
-    re: /\b(npm|npx|node|python|pytest|vitest|bash|powershell|df\s+-h|audit\.mjs|verify-media|run-loadtest|oci-isolated-harness|vm-telemetry|package_windows|bundle\.py|compile\.ps1|stage\.cjs|compile|build|lint|typecheck|unit\s+test)\b|سكريبت|سكربت|اختبار\s+آلي|تغليف|بناء|فحص\s+df/i,
+    re: /\b(npm|npx|node|python|pytest|vitest|bash|powershell|df\s+-h|run-loadtest|verify-media|compile|build|lint|typecheck|unit\s+test|[a-z0-9_-]+\.(?:mjs|cjs|py|ps1|sh))\b|سكريبت|سكربت|اختبار\s+آلي|تغليف|بناء|فحص\s+df/i,
   },
   {
     id: "uploads_backups_storage",
-    re: /\b(object\s+storage|oci\s+object\s+storage|s3|gcs|upload|rsync|scp|backup|sha256sums|zip64|[a-z0-9_]+_(?:downloads_json|media_root)|env\s+var)\b|نسخة\s+احتياطية|رفع\s+(?:حزمة|ملف|dist|release|android|windows)|تثبيت\s+[A-Z0-9_]+/i,
+    re: /\b(object\s+storage|s3|gcs|upload|rsync|scp|backup|sha256sums|zip64|env\s+var)\b|نسخة\s+احتياطية|رفع\s+(?:حزمة|ملف|dist|release|android|windows)|تثبيت\s+[A-Z0-9_]+/i,
   },
   {
     id: "live_http_verification_evidence",
-    re: /\b(curl|http|https|wss|endpoint|health\s*check|smoke\s*test|\/api\/|\/ten-media\/|80\/443|443|save\s+evidence|document\s+evidence|write\s+report)\b|التحقق\s+الحي|تأكيد\s+80\/443|حفظ\s+الدليل|توثيق\s+(?:الأدلة|التقرير|السعة)|فحص\s+443|دمج\s+القياسات/i,
+    re: /\b(curl|http|https|wss|endpoint|health\s*check|smoke\s*test|\/api\/|80\/443|443|save\s+evidence|document\s+evidence|write\s+report)\b|التحقق\s+الحي|تأكيد\s+80\/443|حفظ\s+الدليل|توثيق\s+(?:الأدلة|التقرير|السعة)|فحص\s+443|دمج\s+القياسات/i,
   },
   {
     id: "local_windows_desktop_run",
@@ -63,6 +63,22 @@ const AI_DOABLE_RULES: ReadonlyArray<{ id: string; re: RegExp }> = [
   {
     id: "code_and_git",
     re: /\b(refactor|git\s+|diff|commit|patch|migration|sqlite|css|html|typescript|javascript|fix\s+bug|code\s+review)\b|تعديل\s+الشيفرة|إصلاح\s+خلل|قاعدة\s+بيانات/i,
+  },
+  {
+    id: "web_browser_qa",
+    re: /\b(browser[\s-]?harness|playwright|puppeteer|web\s+(?:ui|qa|test|flow|scrape|check)|dom\s+check|click\s+button|open\s+localhost|screenshot\s+page|browser\s+tab)\b|اختبار\s+(?:المتصفح|الويب|الواجهة)|تصفح\s+الموقع|فحص\s+الصفحة/i,
+  },
+  {
+    id: "desktop_gui_automation",
+    re: /\b(computer[\s-]?use|desktop\s+(?:gui|app|window)\s+(?:test|qa|check|click)|ui\s+automation|electron\s+window|winui|cua\s+driver)\b|اختبار\s+تطبيق\s+سطح\s+المكتب|فحص\s+النافذة|أتمتة\s+الواجهة/i,
+  },
+  {
+    id: "mcp_connector_ops",
+    re: /\b(mcp\s+(?:tool|server|connector)|room-cli\s+connectors|higgsfield|elevenlabs|supabase\s+mcp|vercel\s+mcp|linear\s+mcp|notion\s+mcp|context7)\b|موصّل\s+mcp|أدوات\s+mcp/i,
+  },
+  {
+    id: "persistent_dev_server",
+    re: /\b(dev\s+server|start\s+server|room-cli\s+terminal|pty\s+terminal|vite\s+dev|next\s+dev|watch\s+mode)\b|خادم\s+التطوير|طرفية\s+دائمة/i,
   },
 ];
 

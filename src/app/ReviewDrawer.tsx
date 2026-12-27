@@ -2,10 +2,11 @@ import { useEffect, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   Markdown,
-  ThreadChat,
   experimental_Diff as DiffViewer,
+  useRoomNavigate,
   useRpc,
 } from "@cloudroom-dev/plugin-sdk/app";
+import { InteractiveLinkBoundary, InteractiveThreadChat } from "./InteractiveThreadChat";
 import { toast } from "sonner";
 import type { rpcContract } from "../../server";
 import {
@@ -17,12 +18,14 @@ import {
   STAGE_LABELS_EN,
   SUBTASK_STATUS_LABELS_AR,
   SUBTASK_STATUS_LABELS_EN,
+  buildClientFallbackInteractionUiSpec,
   computeTaskProgress,
   detectHoldOrIncompleteEvidence,
   evaluateHumanOnlyClaim,
   nextSubtaskStatus,
   resolveTextDir,
   type AgentSeat,
+  type AgentSeatThread,
   type EscalationItem,
   type EvidenceItem,
   type PipelineTemplate,
@@ -31,15 +34,25 @@ import {
   type TaskItem,
 } from "../shared/ui-model";
 import { projectAccentHex } from "../shared/project-identity";
+import { AgentChatTabs } from "./AgentChatTabs";
 import { ApprovalEvidenceView } from "./ApprovalEvidenceView";
+import { GenerativeInteractionRenderer } from "./GenerativeInteractionRenderer";
 import { NeedsYouCard } from "./NeedsYouCard";
 import { ProjectAvatar } from "./ProjectAvatar";
-import { applySnapshot } from "./store";
+import {
+  applySnapshot,
+  clearTasksPatchedOptimistic,
+  markTasksPatchedOptimistic,
+} from "./store";
 
 type ReviewDrawerProps = {
   task: TaskItem | null;
   project?: ProjectProfile | null;
   seat: AgentSeat | null;
+  seats?: readonly AgentSeat[];
+  seatThreads?: readonly AgentSeatThread[];
+  selectedProjectId?: string | null;
+  onSelectSeat?: (seatId: string) => void;
   subtasks: readonly SubtaskItem[];
   evidence: readonly EvidenceItem[];
   pipeline: PipelineTemplate | null;
@@ -65,6 +78,10 @@ export function ReviewDrawer({
   task,
   project = null,
   seat,
+  seats = [],
+  seatThreads = [],
+  selectedProjectId = null,
+  onSelectSeat,
   subtasks,
   evidence,
   pipeline,
@@ -72,6 +89,7 @@ export function ReviewDrawer({
   locale,
 }: ReviewDrawerProps) {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useRoomNavigate();
   const ar = locale === "ar";
   const [innerTab, setInnerTab] = useState<"review" | "diff" | "chat">("review");
   const [diffView, setDiffView] = useState<"unified" | "split">("unified");
@@ -85,6 +103,69 @@ export function ReviewDrawer({
   const [feedback, setFeedback] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
   const [noteOpen, setNoteOpen] = useState(false);
+  const [chatMode, setChatMode] = useState<"task" | "seat">(
+    task?.activeThreadId ? "task" : "seat",
+  );
+  const [seatChatStarting, setSeatChatStarting] = useState(false);
+  const [fullEvidence, setFullEvidence] = useState<readonly EvidenceItem[] | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [mergeBusy, setMergeBusy] = useState(false);
+
+  const activeNonGmSeats = seats.filter(
+    (s) => !s.archived && !s.isGm && s.lifecycleStatus !== "retired",
+  );
+  const effectiveSeat = seat ?? activeNonGmSeats[0] ?? null;
+  const effectiveSeatProjectId =
+    effectiveSeat?.scope === "project" && effectiveSeat.projectId
+      ? effectiveSeat.projectId
+      : task?.projectId ?? selectedProjectId ?? null;
+  const seatThreadEntry = effectiveSeat
+    ? seatThreads.find(
+        (st) =>
+          st.seatId === effectiveSeat.id &&
+          (st.projectId ?? null) === effectiveSeatProjectId,
+      ) ?? null
+    : null;
+  const seatThreadId = seatThreadEntry?.threadId ?? null;
+
+  useEffect(() => {
+    setChatMode(task?.activeThreadId ? "task" : "seat");
+  }, [task?.id, task?.activeThreadId]);
+
+  const startOrRefreshSeatChat = async (forceRecreate = false) => {
+    if (!effectiveSeat) return;
+    setSeatChatStarting(true);
+    try {
+      const res = await rpc.call("ensureAgentSeatThread", {
+        seatId: effectiveSeat.id,
+        projectId: effectiveSeatProjectId,
+        forceRecreate,
+      });
+      applySnapshot(res.snapshot);
+      toast.success(
+        res.created
+          ? ar
+            ? `تم فتح محادثة دائمة مع ${effectiveSeat.name}`
+            : `Opened persistent chat with ${effectiveSeat.name}`
+          : ar
+            ? `تم الاتصال بمحادثة ${effectiveSeat.name}`
+            : `Connected to ${effectiveSeat.name} chat`,
+      );
+    } catch (err) {
+      toast.error(
+        `${ar ? "تعذّر فتح محادثة الوكيل" : "Could not open agent chat"}: ${String(err).slice(0, 100)}`,
+      );
+    } finally {
+      setSeatChatStarting(false);
+    }
+  };
+
+  const evidenceSig = evidence
+    .map(
+      (e) =>
+        `${e.id}:${e.attachments?.length ?? 0}:${e.highlights?.length ?? 0}:${e.caveats?.length ?? 0}`,
+    )
+    .join("|");
 
   useEffect(() => {
     setDiffFiles([]);
@@ -94,7 +175,21 @@ export function ReviewDrawer({
     setDiffStatus("idle");
     setNoteOpen(false);
     setMenuOpen(false);
-  }, [task?.id]);
+    setFullEvidence(null);
+    if (!task) return;
+    let cancelled = false;
+    void rpc
+      .call("getTaskEvidenceDetails", { taskId: task.id })
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.evidence)) {
+          setFullEvidence(res.evidence);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [task?.id, evidenceSig, rpc]);
 
   useEffect(() => {
     if (!task || innerTab !== "diff") return;
@@ -143,16 +238,101 @@ export function ReviewDrawer({
 
   if (!task) {
     return (
-      <div className="cc-inspector-empty">
-        <p className="cc-empty-state">
-          {seat
-            ? ar
-              ? `المقعد المحدد: ${seat.name} (${seat.role}). لا توجد مهمة نشطة مرتبطة به حالياً.`
-              : `Selected seat: ${seat.name} (${seat.role}). No active task linked yet.`
-            : ar
-              ? "اختر مهمة من لوحة القيادة لعرض ملخّصها واعتمادها."
-              : "Pick a task from Command Center to review its summary."}
-        </p>
+      <div className="cc-inspector-shell" dir={ar ? "rtl" : "ltr"}>
+        <div className="cc-seat-chat-bar">
+          {activeNonGmSeats.length > 0 ? (
+            <AgentChatTabs
+              seats={seats}
+              tasks={[]}
+              seatThreads={seatThreads}
+              project={project}
+              activeValue={effectiveSeat?.id ?? ""}
+              includeGmTabs={false}
+              locale={locale}
+              onSelect={(seatId, tabItem) => {
+                onSelectSeat?.(seatId);
+                if (tabItem && !tabItem.seatThreadId) {
+                  void startOrRefreshSeatChat(false);
+                }
+              }}
+            />
+          ) : null}
+          {effectiveSeat ? (
+            <div className="cc-row-actions">
+              <button
+                type="button"
+                className={seatThreadId ? "cc-btn cc-btn-sm" : "cc-btn cc-btn-sm cc-btn-primary"}
+                disabled={seatChatStarting}
+                onClick={() => void startOrRefreshSeatChat(false)}
+              >
+                {seatChatStarting
+                  ? ar
+                    ? "جاري الفتح..."
+                    : "Opening..."
+                  : seatThreadId
+                    ? ar
+                      ? "تحقق من الجلسة"
+                      : "Reconnect"
+                    : ar
+                      ? `بدء محادثة ${effectiveSeat.name}`
+                      : `Start ${effectiveSeat.name} chat`}
+              </button>
+              {seatThreadId ? (
+                <>
+                  <button
+                    type="button"
+                    className="cc-btn cc-btn-sm"
+                    onClick={() => navigate.toThread(seatThreadId, { split: true })}
+                  >
+                    {ar ? "فتح في Cloudroom" : "Open in Cloudroom"}
+                  </button>
+                  <button
+                    type="button"
+                    className="cc-btn cc-btn-sm"
+                    disabled={seatChatStarting}
+                    onClick={() => void startOrRefreshSeatChat(true)}
+                  >
+                    {ar ? "تحديث الجلسة" : "Refresh"}
+                  </button>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+        {effectiveSeat && seatThreadId ? (
+          <div className="cc-inspector-chat">
+            <InteractiveThreadChat
+              threadId={seatThreadId}
+              projectId={effectiveSeatProjectId}
+              locale={locale}
+              variant="compact"
+              layout="contained"
+              permissionPolicy="editable"
+            />
+          </div>
+        ) : (
+          <div className="cc-inspector-empty">
+            <p className="cc-empty-state">
+              {effectiveSeat
+                ? ar
+                  ? `المقعد المحدد: ${effectiveSeat.name} (${effectiveSeat.role}). افتح محادثة دائمة مستقلة معه أدناه.`
+                  : `Selected seat: ${effectiveSeat.name} (${effectiveSeat.role}). Start a persistent chat below.`
+                : ar
+                  ? "اختر مهمة أو وكيلاً من لوحة القيادة."
+                  : "Pick a task or agent from Command Center."}
+            </p>
+            {effectiveSeat ? (
+              <button
+                type="button"
+                className="cc-btn cc-btn-primary"
+                disabled={seatChatStarting}
+                onClick={() => void startOrRefreshSeatChat(false)}
+              >
+                {ar ? `بدء محادثة ${effectiveSeat.name}` : `Start ${effectiveSeat.name} chat`}
+              </button>
+            ) : null}
+          </div>
+        )}
       </div>
     );
   }
@@ -165,15 +345,21 @@ export function ReviewDrawer({
   const projectAccent = project ? projectAccentHex(project.name) : undefined;
   const reasonLabels = ar ? HUMAN_ONLY_REASON_LABELS_AR : HUMAN_ONLY_REASON_LABELS_EN;
   const stageLabels = ar ? STAGE_LABELS_AR : STAGE_LABELS_EN;
+  const resolvedEvidence = fullEvidence ?? evidence;
   const isGmReview = task.stage === "review" && task.reviewLane !== "owner";
   const holdInfo = detectHoldOrIncompleteEvidence({
     title: task.title,
     criticSummary: task.criticSummary,
     criticVerdict: task.criticVerdict,
-    evidenceSummaries: evidence.map((e) => e.summary),
-    caveats: evidence.flatMap((e) => e.caveats),
+    evidenceSummaries: resolvedEvidence.map((e) => e.summary),
+    caveats: resolvedEvidence.flatMap((e) => e.caveats),
     ar,
   });
+  const latestReceipt = task.lastExecutionReceipt ?? null;
+  const latestHandoff =
+    task.handoffPackets && task.handoffPackets.length > 0
+      ? task.handoffPackets[task.handoffPackets.length - 1]
+      : null;
   const stageChipText = isGmReview
     ? task.reviewLane === "executive_review"
       ? ar ? "مراجعة Executive GM" : "Executive GM"
@@ -392,12 +578,26 @@ export function ReviewDrawer({
                         className="cc-btn cc-btn-sm cc-btn-danger"
                         onClick={() => {
                           setMenuOpen(false);
+                          markTasksPatchedOptimistic([task.id], {
+                            stage: "done",
+                            progressPct: 100,
+                          });
                           void runAction(
-                            () =>
-                              rpc.call("approveTask", {
-                                taskId: task.id,
-                                note: approvalNote.trim() || undefined,
-                              }),
+                            async () => {
+                              try {
+                                return await rpc.call("approveTask", {
+                                  taskId: task.id,
+                                  note: approvalNote.trim() || undefined,
+                                });
+                              } catch (err) {
+                                clearTasksPatchedOptimistic([task.id]);
+                                void rpc
+                                  .call("getBoardSnapshot", null)
+                                  .then((r) => applySnapshot(r.snapshot, { source: "rpc" }))
+                                  .catch(() => undefined);
+                                throw err;
+                              }
+                            },
                             ar ? "تم اعتماد المهمة استثنائياً (100%)" : "Task approved manually (100%)",
                             ar ? "تعذّر الاعتماد" : "Approval blocked",
                           );
@@ -529,15 +729,143 @@ export function ReviewDrawer({
           ) : null}
 
           {/* Open Rich Approval Dossier (Summary, Critic, Caveats, Highlights, Images, Videos, Files, Reports) */}
+          {(task.stage === "review" || task.ownerKind === "human") ? (
+            <GenerativeInteractionRenderer
+              spec={buildClientFallbackInteractionUiSpec({
+                title: task.title,
+                summary: task.criticSummary || task.targetOutcome || task.description,
+                locale,
+                isReview: task.stage === "review",
+                risk: task.riskLevel,
+                metrics: [
+                  {
+                    label: ar ? "المهام الفرعية" : "Subtasks",
+                    value: `${doneSubtasksCount}/${subtasks.length}`,
+                    tone: doneSubtasksCount === subtasks.length && subtasks.length > 0 ? "good" : "neutral",
+                  },
+                  {
+                    label: ar ? "التقدم" : "Progress",
+                    value: `${task.progressPct}%`,
+                    tone: task.progressPct >= 80 ? "good" : "neutral",
+                  },
+                ],
+              })}
+              locale={locale}
+              hiddenBlockTypes={["summary_header", "comparison_matrix", "quick_reply_chips"]}
+              compact
+            />
+          ) : null}
           <ApprovalEvidenceView
             task={task}
-            evidence={evidence}
+            evidence={resolvedEvidence}
             subtaskCounts={{ done: doneSubtasksCount, total: subtasks.length }}
             reviewLane={task.reviewLane}
             isHold={holdInfo.isHold}
             mode="drawer"
             locale={locale}
           />
+
+          {/* Deterministic Verification Receipt & Handoff Packet Card */}
+          <div className="cc-receipt-card">
+            <div className="cc-row-between">
+              <span className="cc-label">
+                {ar ? "إيصال التحقق الحتمي والتسليم" : "Execution Receipt & Handoff"}
+              </span>
+              <div className="cc-chip-row">
+                <span
+                  className={`cc-meta-chip ${
+                    latestReceipt?.harnessPassed === true
+                      ? "cc-cap-ok"
+                      : latestReceipt?.harnessPassed === false
+                        ? "cc-pill cc-stage-blocked"
+                        : ""
+                  }`}
+                >
+                  {latestReceipt?.harnessPassed === true
+                    ? ar ? "نجح التحقق" : "Harness pass"
+                    : latestReceipt?.harnessPassed === false
+                      ? ar ? "فشل التحقق" : "Harness fail"
+                      : ar ? "لم يُشغّل بعد" : "Not run yet"}
+                </span>
+                {task.mergeStatus && task.mergeStatus !== "none" ? (
+                  <span className="cc-meta-chip">{task.mergeStatus}</span>
+                ) : null}
+              </div>
+            </div>
+            {latestReceipt ? (
+              <>
+                <p className="cc-item-notes" dir="auto">{latestReceipt.harnessSummary}</p>
+                <div className="cc-chip-row">
+                  <span className="cc-meta-chip">
+                    {ar ? "الأوامر: " : "Commands: "}
+                    <span className="cc-ltr-num">{latestReceipt.commands.length}</span>
+                  </span>
+                  <span className="cc-meta-chip">
+                    {ar ? "الملفات المعدّلة: " : "Changed files: "}
+                    <span className="cc-ltr-num">{latestReceipt.changedFiles.length}</span>
+                  </span>
+                </div>
+              </>
+            ) : null}
+            {latestHandoff ? (
+              <p className="cc-item-notes" dir="auto">
+                {ar ? "آخر تسليم: " : "Latest handoff: "}
+                {latestHandoff.stepName} — {latestHandoff.summary}
+              </p>
+            ) : null}
+            <div className="cc-row-actions">
+              <button
+                type="button"
+                className="cc-btn cc-btn-sm"
+                disabled={verifyBusy}
+                onClick={() => {
+                  setVerifyBusy(true);
+                  void rpc
+                    .call("runTaskVerificationNow", { taskId: task.id })
+                    .then((res) => {
+                      applySnapshot(res.snapshot);
+                      if (res.passed) {
+                        toast.success(ar ? "نجح التحقق الحتمي" : "Verification passed");
+                      } else {
+                        toast.warning(res.summary || (ar ? "لم ينجح التحقق" : "Verification incomplete"));
+                      }
+                    })
+                    .catch((err) => toast.error(String(err).slice(0, 100)))
+                    .finally(() => setVerifyBusy(false));
+                }}
+              >
+                {verifyBusy
+                  ? ar ? "يفحص..." : "Verifying..."
+                  : ar ? "تحقق حتمي الآن" : "Verify now"}
+              </button>
+              {task.branchName || task.environmentId ? (
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm cc-btn-primary"
+                  disabled={mergeBusy}
+                  onClick={() => {
+                    setMergeBusy(true);
+                    void rpc
+                      .call("triggerTaskMergeNow", { taskId: task.id })
+                      .then((res) => {
+                        applySnapshot(res.snapshot);
+                        toast.success(
+                          ar
+                            ? `حالة الدمج: ${res.status}`
+                            : `Merge status: ${res.status}`,
+                        );
+                      })
+                      .catch((err) => toast.error(String(err).slice(0, 100)))
+                      .finally(() => setMergeBusy(false));
+                  }}
+                >
+                  {mergeBusy
+                    ? ar ? "يدمج..." : "Merging..."
+                    : ar ? "دمج الآن" : "Merge now"}
+                </button>
+              ) : null}
+            </div>
+          </div>
 
           {/* Primary Owner Gate (Hides bright Approve button on GM/HOLD tasks) */}
           {task.stage !== "done" ? (
@@ -563,20 +891,34 @@ export function ReviewDrawer({
                   <button
                     type="button"
                     className="cc-btn cc-btn-primary"
-                    onClick={() =>
+                    onClick={() => {
+                      markTasksPatchedOptimistic([task.id], {
+                        stage: "done",
+                        progressPct: 100,
+                      });
                       void runAction(
-                        () =>
-                          rpc.call("approveTask", {
-                            taskId: task.id,
-                            note: approvalNote.trim() || undefined,
-                          }),
+                        async () => {
+                          try {
+                            return await rpc.call("approveTask", {
+                              taskId: task.id,
+                              note: approvalNote.trim() || undefined,
+                            });
+                          } catch (err) {
+                            clearTasksPatchedOptimistic([task.id]);
+                            void rpc
+                              .call("getBoardSnapshot", null)
+                              .then((r) => applySnapshot(r.snapshot, { source: "rpc" }))
+                              .catch(() => undefined);
+                            throw err;
+                          }
+                        },
                         ar ? "تم اعتماد المهمة (100%)" : "Task approved (100%)",
                         ar ? "تعذّر الاعتماد" : "Approval blocked",
                       ).then(() => {
                         setApprovalNote("");
                         setNoteOpen(false);
-                      })
-                    }
+                      });
+                    }}
                   >
                     {ar ? "اعتماد المهمة (Done)" : "Approve task (Done)"}
                   </button>
@@ -596,6 +938,7 @@ export function ReviewDrawer({
                   <input
                     type="text"
                     className="cc-input"
+                    dir={resolveTextDir(approvalNote, locale)}
                     placeholder={ar ? "ملاحظة اعتماد اختيارية..." : "Optional approval note..."}
                     value={approvalNote}
                     onChange={(e) => setApprovalNote(e.target.value)}
@@ -604,6 +947,7 @@ export function ReviewDrawer({
                     <input
                       type="text"
                       className="cc-input cc-grow"
+                      dir={resolveTextDir(feedback, locale)}
                       placeholder={
                         ar ? "ملاحظات التعديل لإعادتها للوكيل..." : "Revision feedback for worker..."
                       }
@@ -615,12 +959,23 @@ export function ReviewDrawer({
                       className="cc-btn"
                       onClick={() => {
                         if (!feedback.trim()) return;
+                        markTasksPatchedOptimistic([task.id], { stage: "doing" });
                         void runAction(
-                          () =>
-                            rpc.call("requestTaskChanges", {
-                              taskId: task.id,
-                              feedback: feedback.trim(),
-                            }),
+                          async () => {
+                            try {
+                              return await rpc.call("requestTaskChanges", {
+                                taskId: task.id,
+                                feedback: feedback.trim(),
+                              });
+                            } catch (err) {
+                              clearTasksPatchedOptimistic([task.id]);
+                              void rpc
+                                .call("getBoardSnapshot", null)
+                                .then((r) => applySnapshot(r.snapshot, { source: "rpc" }))
+                                .catch(() => undefined);
+                              throw err;
+                            }
+                          },
                           ar ? "تم طلب التعديل وإعادة التشغيل" : "Revision sent to worker",
                           ar ? "تعذّر الإرسال" : "Could not send revision",
                         ).then(() => {
@@ -671,8 +1026,8 @@ export function ReviewDrawer({
             <summary className="cc-calm-summary">
               <span className="cc-calm-summary-text">
                 {ar
-                  ? `عرض التفاصيل التقنية والأدلة (${evidence.length}) · المهام الفرعية (${subtasks.length})`
-                  : `Show technical details & evidence (${evidence.length}) · Subtasks (${subtasks.length})`}
+                  ? `عرض التفاصيل التقنية والأدلة (${resolvedEvidence.length}) · المهام الفرعية (${subtasks.length})`
+                  : `Show technical details & evidence (${resolvedEvidence.length}) · Subtasks (${subtasks.length})`}
               </span>
             </summary>
             <div className="cc-calm-details-body cc-section-block">
@@ -757,6 +1112,7 @@ export function ReviewDrawer({
                   <input
                     type="text"
                     className="cc-input cc-grow"
+                    dir={resolveTextDir(evidenceSummary, locale)}
                     placeholder={ar ? "إضافة دليل أو نتيجة اختبار..." : "Attach factual evidence..."}
                     value={evidenceSummary}
                     onChange={(e) => setEvidenceSummary(e.target.value)}
@@ -766,18 +1122,27 @@ export function ReviewDrawer({
                   </button>
                 </form>
 
-                {evidence.length === 0 ? (
+                {resolvedEvidence.length === 0 ? (
                   <p className="cc-empty-inline">
                     {ar ? "لا يوجد دليل مرفق بعد." : "No evidence attached yet."}
                   </p>
                 ) : (
-                  evidence.map((ev) => (
+                  resolvedEvidence.map((ev) => (
                     <div key={ev.id} className="cc-evidence-item">
                       <div className="cc-chip-row">
                         <span className="cc-meta-chip">{ev.kind}</span>
                         <span className="cc-item-notes">{ev.summary}</span>
                       </div>
-                      {ev.details ? <Markdown content={ev.details} /> : null}
+                      {ev.details ? (
+                        <InteractiveLinkBoundary
+                          projectId={task.projectId}
+                          threadId={task.activeThreadId}
+                          environmentId={task.environmentId}
+                          locale={locale}
+                        >
+                          <Markdown content={ev.details} />
+                        </InteractiveLinkBoundary>
+                      ) : null}
                     </div>
                   ))
                 )}
@@ -843,14 +1208,121 @@ export function ReviewDrawer({
       ) : null}
 
       {innerTab === "chat" ? (
-        <div className="cc-inspector-chat">
-          {task.activeThreadId ? (
-            <ThreadChat
-              threadId={task.activeThreadId}
-              variant="compact"
-              layout="contained"
-              permissionPolicy="inherit"
-            />
+        <div className="cc-inspector-chat cc-inspector-chat-col">
+          {effectiveSeat ? (
+            <div className="cc-seat-chat-bar">
+              <div className="cc-seat-chat-toggle" role="group" aria-label={ar ? "نوع المحادثة" : "Chat thread"}>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm"
+                  aria-pressed={chatMode === "task"}
+                  onClick={() => setChatMode("task")}
+                >
+                  {ar ? "خيط المهمة" : "Task thread"}
+                </button>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm"
+                  aria-pressed={chatMode === "seat"}
+                  onClick={() => setChatMode("seat")}
+                >
+                  {ar ? `محادثة ${effectiveSeat.name}` : `${effectiveSeat.name} chat`}
+                </button>
+              </div>
+              {chatMode === "seat" ? (
+                <div className="cc-row-actions">
+                  <button
+                    type="button"
+                    className={seatThreadId ? "cc-btn cc-btn-sm" : "cc-btn cc-btn-sm cc-btn-primary"}
+                    disabled={seatChatStarting}
+                    onClick={() => void startOrRefreshSeatChat(false)}
+                  >
+                    {seatChatStarting
+                      ? ar
+                        ? "جاري..."
+                        : "Opening..."
+                      : seatThreadId
+                        ? ar
+                          ? "اتصال"
+                          : "Reconnect"
+                        : ar
+                          ? `بدء محادثة ${effectiveSeat.name}`
+                          : `Start ${effectiveSeat.name} chat`}
+                  </button>
+                  {seatThreadId ? (
+                    <>
+                      <button
+                        type="button"
+                        className="cc-btn cc-btn-sm"
+                        onClick={() => navigate.toThread(seatThreadId, { split: true })}
+                      >
+                        {ar ? "فتح في Cloudroom" : "Open in Cloudroom"}
+                      </button>
+                      <button
+                        type="button"
+                        className="cc-btn cc-btn-sm"
+                        disabled={seatChatStarting}
+                        onClick={() => void startOrRefreshSeatChat(true)}
+                      >
+                        {ar ? "تحديث" : "Refresh"}
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+              ) : task.activeThreadId ? (
+                <div className="cc-row-actions">
+                  <button
+                    type="button"
+                    className="cc-btn cc-btn-sm"
+                    onClick={() => navigate.toThread(task.activeThreadId!, { split: true })}
+                  >
+                    {ar ? "فتح في Cloudroom" : "Open in Cloudroom"}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {chatMode === "seat" && effectiveSeat ? (
+            seatThreadId ? (
+              <div className="cc-fixed-chat">
+                <InteractiveThreadChat
+                  threadId={seatThreadId}
+                  projectId={effectiveSeatProjectId}
+                  locale={locale}
+                  variant="compact"
+                  layout="contained"
+                  permissionPolicy="editable"
+                />
+              </div>
+            ) : (
+              <div className="cc-inspector-empty">
+                <p className="cc-empty-state">
+                  {ar
+                    ? `هذه محادثة دائمة مستقلة مع ${effectiveSeat.name} (منفصلة عن خيوط Swarm الموازية للمهمة).`
+                    : `Persistent direct chat with ${effectiveSeat.name} (separate from isolated Swarm worktree threads).`}
+                </p>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-primary"
+                  disabled={seatChatStarting}
+                  onClick={() => void startOrRefreshSeatChat(false)}
+                >
+                  {ar ? `بدء محادثة ${effectiveSeat.name}` : `Start ${effectiveSeat.name} chat`}
+                </button>
+              </div>
+            )
+          ) : task.activeThreadId ? (
+            <div className="cc-fixed-chat">
+              <InteractiveThreadChat
+                threadId={task.activeThreadId}
+                projectId={task.projectId}
+                environmentId={task.environmentId}
+                locale={locale}
+                variant="compact"
+                layout="contained"
+                permissionPolicy="inherit"
+              />
+            </div>
           ) : (
             <p className="cc-empty-state">
               {ar

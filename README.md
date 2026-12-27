@@ -1,24 +1,25 @@
-# Command Center (`room-plugin-command-center`) `v1.0.0`
+# Command Center (`room-plugin-command-center`) `v1.0.4`
 
-An autonomous Executive GM mission board for **Cloudroom** (`>=221.0`, Plugin SDK `>=0.6.65`). Coordinate all projects through one persistent Executive GM, track honest progress backed by factual evidence, run automatic Swarms, and shield non-technical owners from routine engineering noise.
+An autonomous Executive GM orchestration board for **Cloudroom** (`>=221.0`, Plugin SDK `>=0.6.65`). Coordinate every project through isolated GM and specialist chats, track honest evidence-backed progress, run Swarm pipelines with DAG dependency locks, and use full host capabilities with bidirectional Live Takeover.
 
 ## Highlights
 
-- **Single Executive GM + Operational Project GMs:** One persistent GM chat coordinates milestones, tasks, subtasks, and dynamic project-scoped specialist agents (hired and auto-retired cleanly when tasks/milestones finish).
-- **3 Autonomy Modes (per project):**
-  - `Supervised` — Owner approves every step and retries blocked tasks manually.
-  - `Autopilot + Gates` — AI Critic auto-approves verified internal work within the configured risk cap; higher-risk tasks pause for approval.
-  - `Full Autonomous` — Executive Technical Shield & Zero-Restart Shield keep internal reviews, `HOLD` items, and routine dependency holds under GM supervision without interrupting the owner.
-- **5 Exclusive Owner Gates:** Even in `Full Autonomous`, GM tools are hard-blocked (`OWNER_GATE_PROTECTED`) from bypassing:
-  1. Financial spend / billing
-  2. Live public / store releases
-  3. Physical hardware / signing keys / `2FA`
-  4. Legal or licensing decisions
-  5. Final launch sign-off
-- **Zero-Restart Blocked-Task Shield:** Intentional dependency holds stay out of the **Now** badge inside a calm collapsible **Under GM Watch** drawer. When sibling tasks or milestones finish, GM automatically receives a cooled-down (`5 min`) `[GM DEPENDENCY UNBLOCK CHECK]` to unblock and resume ready work.
-- **Rich Evidence Previews & Safe Path Boundaries:** Inline image gallery with Lightbox, HTTP `206` streaming video preview, sandboxed report viewer, and Explorer/Finder reveal — strictly constrained to registered project roots, plugin references, and recorded evidence attachments while blocking sensitive secret files (`.env`, `*.pem`, `*.key`, `id_rsa`, `cloudroom.db`, etc.).
-- **Bilingual (`EN / AR`) with Western Numerals (`0-9`):** Full English & Arabic UI, server notifications, `resolveTextDir()` mixed-script `BiDi` handling, and `30` studio-tuned awareness sound samples (`10` approval, `10` escalation, `10` milestone) with cross-plugin deduplication.
-- **First-Run Onboarding:** Fresh empty boards display a calm 3-step quick start instead of a blank screen.
+- **Smart AI Harness, Multi-Account Rotation & Safety Fallback:** Enabled by default (`conserve` / `balanced` / `redeem_surplus` pacing by quota reset window), multi-account switching (`accounts.list` / `accounts.use`), 5-level manual override hierarchy, auto effort upgrade on technical struggle, and automatic safety-refusal failover to alternate providers or Cloudroom `uncensored`.
+- **Safe Declarative Generative UI & Decision Focus Deck:** Task-adaptive interactive cards (`7` archetypes, `12` composable zero-XSS blocks, `Trusted Chrome` protection for critical gates) across all `5` human-interaction surfaces, keyboard triage (`1`/`2`/`3`/`Enter`/`Esc`, `Shift+Ctrl/Cmd+K`, `6.5s` Undo), and live Quota Radar KPI strip.
+
+- **Executive GM + Per-Project GM + Persistent Agent Chats:** One Golden Executive GM boardroom (with real-time live follow-ups and `1-Click Project Quick-Ignite` for dormant repos) oversees the portfolio while every project has its own isolated GM chat and every specialist seat has its own persistent chat.
+- **Command Palette (`Ctrl+K`), Pre-Flight Doctor & Velocity Sparkline:** Instant fuzzy navigation (`Ctrl+K` / `Cmd+K`), read-only `Pre-Flight` DAG wave & `ownedPaths` conflict forecaster with `1-Click Self-Heal`, pure-SVG `7`-day Velocity Sparkline + Morning Storyboard, and interactive `Before/After` Visual Diff Slider inside the evidence Lightbox.
+- **Project Memory (Brownfield Continuity):** Automatically absorbs achieved work, user preferences, pinned owner rules, architecture notes, and recent Git history into `Project Memory` (with secret redaction and symlink-safe reads).
+- **AI Agent Orchestration (`v2.0` -> `v4.0`):**
+  - **DAG + `ownedPaths` Locks & Merge Train:** Dependency-aware task dispatch, isolated `managed-worktree` execution (with project `hostId`), safe conflict resolution, and pre-rollback dirty-tree protection.
+  - **Deterministic Verification Harness & 2-Stage Critic:** Strict allowlist verification runner with redacted execution receipts (`ExecutionReceipt`) and handoff packets (`HandoffPacket`).
+  - **Loop Guard, Context Hygiene & Playbook:** Detects silent stalls/doom loops, auto-compacts bloated contexts, and injects learned project lessons.
+  - **Adaptive Router & Local Model Fallback:** Health/quota-aware routing with optional local model fallback (`Ollama` / `LM Studio` discovery).
+- **Full Capabilities & Live Takeover (`Capabilities & MCP Hub`):** Discover host permissions, built-in browser, `browser-harness`, `Computer Use`, `MCP` connectors (`OAuth`/custom HTTPS), and persistent `PTY` terminals. Approve pending interactions live (fail-closed with truncation warnings) and hand control back and forth without killing agent tabs or threads.
+- **FinOps Budget, Scheduled QA & Phone Push Alerts:** Daily delta token ledger per project (`task_cost_daily`), soft alerts (`80%`), optional hard auto-pause (`100%`), scheduled QA verification loops, and `Phone Push` relay (urgent events ON by default; milestones OFF).
+- **GitHub Import, Merge Projects & Universal References:** Scan/import GitHub repositories into per-repo folders, merge projects cleanly, and attach docs, PDFs, JSON, links, notes, or local files.
+- **3 Autonomy Modes & 5 Exclusive Owner Gates:** `Supervised`, `Autopilot + Gates`, and `Full Autonomous` — always hard-protecting spend, live public releases, physical hardware/keys/`2FA`, legal decisions, and final launch sign-off.
+- **Bilingual (`EN / AR`) with Western Numerals (`0-9`):** Full English (`LTR`) and Arabic (`RTL`) UI, `Light` / `Dark` WCAG AA contrast, `30` awareness sounds, and interactive chat link preview/recovery.
 
 ## Installation
 
@@ -30,11 +31,9 @@ An autonomous Executive GM mission board for **Cloudroom** (`>=221.0`, Plugin SD
    ```text
    https://github.com/walduae101/room-plugin-command-center
    ```
-4. Click **Install**. Cloudroom compiles the plugin locally from source using its built-in toolchain.
+4. Click **Install**. Cloudroom compiles the plugin locally from source.
 
 ### Install via CLI
-
-Track `main`:
 
 ```sh
 room-cli plugin install https://github.com/walduae101/room-plugin-command-center --yes
@@ -54,15 +53,12 @@ npm run build
 room-cli plugin install path:/absolute/path/to/room-plugin-command-center --yes
 ```
 
-> **Optional Companion:** Works standalone or alongside `room-plugin-chat-personas` (shared cross-plugin audio deduplication bus `cc-cp-sound-bus:v1`).
-
 ## Switching Language (English / Arabic)
 
 Fresh installs start in **English (`LTR`)** and switch instantly between English and Arabic (`RTL` with Western `0-9` numerals) with no restart required:
 
-1. **Header bar:** Click the 1-click **`EN / عربي`** button right beside the notification bell and **GM Chat**.
+1. **More menu (`⋯`):** Click **`Switch to English`** / **`التبديل للعربية`**.
 2. **Settings tab:** Choose **`English (LTR)`** or **`العربية (RTL)`** under **Interface language**.
-3. **More menu (`⋯`):** Click **`Switch to English`** / **`التبديل للعربية`**.
 
 ## CLI Reference
 
@@ -76,13 +72,15 @@ room-cli command-center gm
 room-cli command-center audit-human [projectId]
 room-cli command-center defaults
 room-cli command-center apply-defaults --file ./defaults.json
+room-cli command-center sweep [--unblock <projectId>]
 ```
 
 ## Security & Data Storage
 
-- All board state lives locally in SQLite (`<dataDir>/plugins/command-center/data.db`).
+- All board state lives locally in SQLite (`<dataDir>/plugins/command-center/data.db`), and browser captures are stored outside user Git repositories (`<dataDir>/plugins/command-center/browser-evidence/`).
 - No telemetry or third-party cloud endpoints are embedded in this plugin.
-- Local media/report endpoints (`/evidence-media`, `/evidence-text`, `/preview-image`) require `{ auth: "local" }`, block sensitive secret/key basenames, reject UNC/relative/null-byte paths, sandbox SVGs (`Content-Security-Policy: sandbox`), and enforce registered project/evidence path boundaries.
+- HTTP media/report/icon routes enforce `{ auth: "local" }`, `realpath` root containment, sensitive-file blocking (`.env`, `.ssh`, `.aws`, `.npmrc`, `*.pem`, `*.key`, `*.sqlite*`, etc.), UNC blocking, `SVG` namespace sanitization, and `Content-Security-Policy: sandbox; default-src 'none'`.
+- Agent tool handlers enforce caller role and project scope (`fail-closed`) and block public `*.cloudroom.page` publishing without explicit owner confirmation.
 
 ## Development & Verification
 
@@ -96,12 +94,12 @@ npm run build
 
 ## البدء السريع (العربية)
 
-لوحة قيادة تنفيذية موحّدة لـ **Cloudroom** تدير جميع مشاريعك عبر مدير عام تنفيذي واحد (`Executive GM`) مع أسراب تلقائية، وحوكمة تحجب المراجعة التقنية والانتظار المقصود عنك حتى لا تصلك إلا بوابات المالك الـ `5` الحصرية.
+لوحة قيادة تنفيذية متكاملة لـ **Cloudroom** تنسّق جميع مشاريعك عبر مدير عام تنفيذي واحد (`Executive GM`) مع محادثة مستقلة لكل مدير مشروع ولكل وكيل، وتضم **Smart AI Harness** مع تعدد الحسابات وموازنة الحصص تلقائيًا (`conserve` / `balanced` / `redeem_surplus`)، وواجهة **Generative UI** التفاعلية الآمنة مع **Decision Focus Deck** (`Shift+Ctrl/Cmd+K` وتراجع `6.5s`)، ومحرك تنسيق `v4.0` يشمل `DAG` و`Merge Train` و`Verification Harness` و`Live Takeover` و`Capabilities & MCP Hub` و`FinOps` وإشعارات الجوال (`Phone Push`).
 
 - **التثبيت المباشر من Cloudroom Desktop:** افتح **Plugins** ثم أيقونة التحميل (**Install plugin from a link**)، والصق الرابط `https://github.com/walduae101/room-plugin-command-center` واضغط **Install**.
 - **التثبيت عبر CLI:** `room-cli plugin install https://github.com/walduae101/room-plugin-command-center --yes` (أو متابعة إصدارات `v1.x`: `room-cli plugin install git:https://github.com/walduae101/room-plugin-command-center.git@semver:^1.0.0 --yes`).
-- **تبديل اللغة الفوري (`EN / AR`):** ابدأ من الإنجليزية (`LTR`) أو بدّل فوراً إلى العربية (`RTL` بأرقام غربية `0-9`) بنقرة واحدة عبر زر **`EN / عربي`** في الشريط العلوي، أو من تبويب **الإعدادات -> لغة الواجهة**، أو من قائمة **`⋯`**.
-- **اللغة والأرقام:** دعم كامل للعربية (`RTL`) والإنجليزية (`LTR`) مع أرقام غربية (`0-9`) فقط و`30` نغمة تنبيه استوديوية قابلة للتخصيص.
+- **تبديل اللغة الفوري (`EN / AR`):** عبر قائمة **`⋯`** (**`التبديل للعربية`** / **`Switch to English`**) أو من تبويب **الإعدادات -> لغة الواجهة**، بدعم كامل لـ `RTL` وأرقام غربية `0-9` فقط وتباين `WCAG AA` في الوضعين الفاتح والداكن.
+- **الحوكمة والأمان:** `3` أوضاع استقلالية مع حماية صلبة لبوابات المالك الـ `5`، وعزل لقطات المتصفح خارج مستودع `Git`، وحجب شامل للأسرار والمسارات الحساسة وروابط `UNC`.
 
 ## License
 

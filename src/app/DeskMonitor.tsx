@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { useRpc } from "@cloudroom-dev/plugin-sdk/app";
+import { useEffect, useMemo, useState } from "react";
+import { useRealtime, useRoomNavigate, useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../../server";
 import {
@@ -9,6 +9,7 @@ import {
   OWNER_GATE_LABELS_AR,
   OWNER_GATE_LABELS_EN,
   auditSnapshotHumanItems,
+  buildClientFallbackInteractionUiSpec,
   classifyBlockedTaskHandling,
   classifyOwnerBusinessGate,
   computeProjectProgress,
@@ -21,18 +22,34 @@ import {
   type EscalationItem,
   type EvidenceItem,
   type ExecutiveBrief,
+  type PendingInteractionSummary,
   type ProjectProfile,
   type ProviderHealthEntry,
   type RiskLevel,
   type SubtaskItem,
+  type SwarmChildThread,
+  type TakeoverSession,
   type TaskItem,
+  type TaskRuntimeResources,
 } from "../shared/ui-model";
 import { projectAccentHex } from "../shared/project-identity";
 import { ApprovalEvidenceView } from "./ApprovalEvidenceView";
 import { ClarificationCards } from "./ClarificationCards";
+import { DecisionFocusDeck } from "./DecisionFocusDeck";
+import { GenerativeInteractionRenderer } from "./GenerativeInteractionRenderer";
+import { LiveTakeoverTray } from "./LiveTakeoverTray";
 import { NeedsYouCard } from "./NeedsYouCard";
 import { ProjectAvatar, ProjectBadge } from "./ProjectAvatar";
-import { applySnapshot, setActiveTab, setPlanView } from "./store";
+import { ScorecardPanel } from "./ScorecardPanel";
+import {
+  applySnapshot,
+  clearProjectsPatchedOptimistic,
+  clearTasksPatchedOptimistic,
+  markProjectsPatchedOptimistic,
+  markTasksPatchedOptimistic,
+  setActiveTab,
+  setPlanView,
+} from "./store";
 
 type LiveSwarmRow = {
   taskId: string;
@@ -47,6 +64,7 @@ type LiveSwarmRow = {
   activeThreadId: string | null;
   descendantCount: number;
   descendantIds: string[];
+  descendants?: SwarmChildThread[];
   elapsedSec: number;
   lastHeartbeatAt: number | null;
   riskLevel: RiskLevel;
@@ -58,6 +76,8 @@ type DeskMonitorProps = {
   locale: "ar" | "en";
   onInspectTask: (taskId: string) => void;
   onSelectProject?: (projectId: string) => void;
+  onOpenProjectGm?: (projectId: string) => void;
+  onFilterProject?: (projectId: string | null) => void;
 };
 
 const MODE_LABELS_AR: Record<AutonomyMode, string> = {
@@ -117,6 +137,8 @@ type ProjectGroupBucket = {
   liveSwarms: LiveSwarmRow[];
   needsYouCount: number;
   gmReviewCount: number;
+  gmWaitingCount: number;
+  realBlockedCount: number;
 };
 
 /**
@@ -133,9 +155,16 @@ export function DeskMonitor({
   locale,
   onInspectTask,
   onSelectProject,
+  onOpenProjectGm,
+  onFilterProject,
 }: DeskMonitorProps) {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useRoomNavigate();
   const ar = locale === "ar";
+  const [runtimeOpenId, setRuntimeOpenId] = useState<string | null>(null);
+  const [runtimeByTask, setRuntimeByTask] = useState<Record<string, TaskRuntimeResources>>({});
+  const [v3BusyKey, setV3BusyKey] = useState<string | null>(null);
+  const [migrateBusy, setMigrateBusy] = useState(false);
   const modeLabels = ar ? MODE_LABELS_AR : MODE_LABELS_EN;
   const riskLabels = ar ? RISK_LABELS_AR : RISK_LABELS_EN;
   const reasonLabels = ar ? HUMAN_ONLY_REASON_LABELS_AR : HUMAN_ONLY_REASON_LABELS_EN;
@@ -161,6 +190,18 @@ export function DeskMonitor({
   const [onboardingGmBusy, setOnboardingGmBusy] = useState(false);
   const [delegatingId, setDelegatingId] = useState<string | null>(null);
   const [autoAdvanceBusy, setAutoAdvanceBusy] = useState(false);
+  const [focusDeckOpen, setFocusDeckOpen] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && e.shiftKey) {
+        e.preventDefault();
+        setFocusDeckOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const scopeId = selectedProject?.projectId ?? null;
 
@@ -168,13 +209,21 @@ export function DeskMonitor({
     setFilterProjectId(null);
   }, [scopeId]);
 
+  const doingSignature = snapshot.tasks
+    .filter((t) => t.stage === "doing" && (!scopeId || t.projectId === scopeId))
+    .map((t) => `${t.id}:${t.activeThreadId ?? ""}:${t.currentStepIndex}`)
+    .sort()
+    .join("|");
+
   useEffect(() => {
-    let cancelled = false;
     const scopedInitial = scopeId
       ? snapshot.executiveBriefs.find((b) => b.projectId === scopeId) ?? null
       : snapshot.executiveBriefs.find((b) => b.projectId === null) ?? null;
     setLatestBrief(scopedInitial);
+  }, [scopeId, snapshot.executiveBriefs]);
 
+  useEffect(() => {
+    let cancelled = false;
     const load = () => {
       void rpc
         .call("getLiveDeskSnapshot", { projectId: scopeId })
@@ -193,8 +242,12 @@ export function DeskMonitor({
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [rpc, scopeId, snapshot.updatedAt]);
+  }, [rpc, scopeId, doingSignature]);
 
+  const visibleProjects = useMemo(
+    () => snapshot.projects.filter((p) => !p.hidden),
+    [snapshot.projects],
+  );
   const scopedTasks = scopeId
     ? snapshot.tasks.filter((t) => t.projectId === scopeId)
     : snapshot.tasks;
@@ -312,6 +365,35 @@ export function DeskMonitor({
   const recentActivity = snapshot.activity
     .filter((a) => !scopeId || a.projectId === scopeId)
     .slice(0, 10);
+  const OVERNIGHT_AUTO_KINDS = new Set([
+    "interaction_auto_approved",
+    "interaction_auto_answered",
+    "autonomous_continuation_sent",
+    "code_bug_self_heal",
+    "autonomous_project_auto_healed",
+    "task_auto_approved_heal",
+    "decision_auto_proceeded",
+  ]);
+  const overnightAutoCount = snapshot.activity.filter(
+    (a) => (!scopeId || a.projectId === scopeId) && OVERNIGHT_AUTO_KINDS.has(a.kind),
+  ).length;
+  const projectSilentlyPaused = Boolean(
+    selectedProject &&
+      !selectedProject.pausedByOwner &&
+      selectedProject.status === "paused",
+  );
+  const isOvernightActive = Boolean(
+    selectedProject
+      ? !selectedProject.pausedByOwner &&
+          selectedProject.status === "active" &&
+          selectedProject.autonomyMode === "full_autonomous"
+      : visibleProjects.some(
+          (p) =>
+            !p.pausedByOwner &&
+            p.status === "active" &&
+            p.autonomyMode === "full_autonomous",
+        ),
+  );
 
   const degradedProviders = liveProviders.filter(
     (p) => p.status === "blocked" || p.status === "warning",
@@ -327,7 +409,19 @@ export function DeskMonitor({
   const blockingDecisionsCount = openDecisions.filter(
     (d) => d.blocking && d.category === "requirements",
   ).length;
+  const scopedPendingInteractions: PendingInteractionSummary[] = (
+    snapshot.pendingInteractions ?? []
+  ).filter((item) => !scopeId || !item.projectId || item.projectId === scopeId);
+  const scopedTakeovers: TakeoverSession[] = (
+    snapshot.takeoverSessions ?? []
+  ).filter(
+    (s) =>
+      (s.status === "waiting_human" || s.status === "human_active") &&
+      (!scopeId || s.projectId === scopeId),
+  );
   const needsYouCount =
+    scopedPendingInteractions.length +
+    scopedTakeovers.length +
     humanEscalations.length +
     reviewTasks.length +
     ownerManualBlockedTasks.length +
@@ -336,7 +430,7 @@ export function DeskMonitor({
 
   const projectPaused = selectedProject
     ? selectedProject.pausedByOwner
-    : snapshot.projects.length > 0 && snapshot.projects.every((p) => p.pausedByOwner);
+    : visibleProjects.length > 0 && visibleProjects.every((p) => p.pausedByOwner);
 
   const progress = selectedProject
     ? computeProjectProgress(selectedProject.projectId, snapshot.tasks, snapshot.subtasks)
@@ -347,19 +441,23 @@ export function DeskMonitor({
     scopedTasks.length === 0 ? 0 : Math.round((doneCount / scopedTasks.length) * 100);
   const activePct = progress ? progress.activePct : verifiedPct;
   const runningCount = Math.max(liveSwarms.length, doingTasks.length);
-  const blockedTotal = scopedTasks.filter((t) => t.stage === "blocked").length;
+  const gmWaitingCount = gmWaitingBlockedTasks.length;
+  const realBlockedCount = ownerManualBlockedTasks.length + gmRecoveringBlockedTasks.length;
+  const gmReviewCount = gmReviewTasks.length;
 
   // Build colored per-project buckets for `جميع المشاريع` view (Plan decision 1A).
   const projectBuckets: ProjectGroupBucket[] = [];
   const quietProjects: ProjectProfile[] = [];
   if (!scopeId) {
-    for (const proj of snapshot.projects) {
+    for (const proj of visibleProjects) {
       const pid = proj.projectId;
       const pHumanEsc = humanEscalations.filter((e) => e.projectId === pid);
       const pGmEsc = gmEscalations.filter((e) => e.projectId === pid);
       const pReview = reviewTasks.filter((t) => t.projectId === pid);
       const pGmReview = gmReviewTasks.filter((t) => t.projectId === pid);
       const pBlocked = ownerManualBlockedTasks.filter((t) => t.projectId === pid);
+      const pGmWaiting = gmWaitingBlockedTasks.filter((t) => t.projectId === pid);
+      const pGmRecovering = gmRecoveringBlockedTasks.filter((t) => t.projectId === pid);
       const pHumanTasks = humanTasks.filter((t) => t.projectId === pid);
       const pHumanSubs = humanSubtasks.filter(
         (s) => taskById.get(s.taskId)?.projectId === pid,
@@ -369,7 +467,11 @@ export function DeskMonitor({
       const pBlockingDecs = pDecs.filter(
         (d) => d.blocking && d.category === "requirements",
       ).length;
+      const pInteractions = scopedPendingInteractions.filter((i) => i.projectId === pid);
+      const pTakeovers = scopedTakeovers.filter((s) => s.projectId === pid);
       const pNeeds =
+        pInteractions.length +
+        pTakeovers.length +
         pHumanEsc.length +
         pReview.length +
         pBlocked.length +
@@ -400,6 +502,8 @@ export function DeskMonitor({
         liveSwarms: pSwarms,
         needsYouCount: pNeeds,
         gmReviewCount: pGmReview.length,
+        gmWaitingCount: pGmWaiting.length,
+        realBlockedCount: pBlocked.length + pGmRecovering.length,
       });
     }
     projectBuckets.sort(
@@ -422,27 +526,38 @@ export function DeskMonitor({
 
   const handleSetMode = async (mode: AutonomyMode) => {
     if (!selectedProject) return;
+    const pid = selectedProject.projectId;
+    markProjectsPatchedOptimistic([pid], { autonomyMode: mode });
     try {
       const res = await rpc.call("setProjectAutonomy", {
-        projectId: selectedProject.projectId,
+        projectId: pid,
         autonomyMode: mode,
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(ar ? `تم التحويل إلى: ${modeLabels[mode]}` : `Switched to ${modeLabels[mode]}`);
     } catch (err) {
+      clearProjectsPatchedOptimistic([pid]);
+      void rpc
+        .call("getBoardSnapshot", null)
+        .then((r) => applySnapshot(r.snapshot, { source: "rpc" }))
+        .catch(() => undefined);
       toast.error(String(err).slice(0, 100));
     }
   };
 
   const handleTogglePause = async () => {
     setPauseBusy(true);
+    const nextPaused = !projectPaused;
+    const targetIds = scopeId
+      ? [scopeId]
+      : visibleProjects.map((p) => p.projectId);
+    markProjectsPatchedOptimistic(targetIds, { pausedByOwner: nextPaused });
     try {
-      const nextPaused = !projectPaused;
       const res = await rpc.call("pauseOrResumeProject", {
         projectId: scopeId,
         paused: nextPaused,
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(
         nextPaused
           ? ar
@@ -453,6 +568,11 @@ export function DeskMonitor({
             : "Autonomous execution resumed",
       );
     } catch (err) {
+      clearProjectsPatchedOptimistic(targetIds);
+      void rpc
+        .call("getBoardSnapshot", null)
+        .then((r) => applySnapshot(r.snapshot, { source: "rpc" }))
+        .catch(() => undefined);
       toast.error(String(err).slice(0, 100));
     } finally {
       setPauseBusy(false);
@@ -461,18 +581,23 @@ export function DeskMonitor({
 
   const handleBatchApprove = async (tasksToApprove: TaskItem[] = reviewTasks) => {
     if (tasksToApprove.length === 0) return;
+    const ids = tasksToApprove.map((t) => t.id);
     setBatchBusy(true);
+    markTasksPatchedOptimistic(ids, { stage: "done", progressPct: 100 });
     try {
-      const res = await rpc.call("approveTasksBatch", {
-        taskIds: tasksToApprove.map((t) => t.id),
-      });
-      applySnapshot(res.snapshot);
+      const res = await rpc.call("approveTasksBatch", { taskIds: ids });
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(
         ar
           ? `تم اعتماد ${res.approvedIds.length} مهمة دفعة واحدة`
           : `Approved ${res.approvedIds.length} task(s)`,
       );
     } catch (err) {
+      clearTasksPatchedOptimistic(ids);
+      void rpc
+        .call("getBoardSnapshot", null)
+        .then((r) => applySnapshot(r.snapshot, { source: "rpc" }))
+        .catch(() => undefined);
       toast.error(String(err).slice(0, 100));
     } finally {
       setBatchBusy(false);
@@ -503,13 +628,19 @@ export function DeskMonitor({
   const handleRequestChanges = async (taskId: string) => {
     const feedback = (reviseDrafts[taskId] ?? "").trim();
     if (!feedback) return;
+    markTasksPatchedOptimistic([taskId], { stage: "doing" });
     try {
       const res = await rpc.call("requestTaskChanges", { taskId, feedback });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       setReviseDrafts((prev) => ({ ...prev, [taskId]: "" }));
       setReviseOpenId(null);
       toast.success(ar ? "أُعيدت المهمة للتعديل" : "Sent back for changes");
     } catch (err) {
+      clearTasksPatchedOptimistic([taskId]);
+      void rpc
+        .call("getBoardSnapshot", null)
+        .then((r) => applySnapshot(r.snapshot, { source: "rpc" }))
+        .catch(() => undefined);
       toast.error(String(err).slice(0, 100));
     }
   };
@@ -687,6 +818,7 @@ export function DeskMonitor({
             <input
               type="text"
               className="cc-input cc-grow"
+              dir={resolveTextDir(reviseDrafts[t.id] ?? "", locale)}
               placeholder={
                 ar ? "اكتب ملاحظة التعديل المطلوبة..." : "Write revision feedback..."
               }
@@ -804,7 +936,18 @@ export function DeskMonitor({
             </button>
           </div>
         </div>
-        <strong className="cc-item-title" dir="auto">{task.title}</strong>
+        <strong className="cc-item-title" dir={resolveTextDir(task.title, locale)}>{task.title}</strong>
+        <GenerativeInteractionRenderer
+          spec={buildClientFallbackInteractionUiSpec({
+            title: task.title,
+            summary: task.targetOutcome || task.description || task.title,
+            locale,
+            risk: task.riskLevel,
+          })}
+          locale={locale}
+          hiddenBlockTypes={["summary_header", "comparison_matrix", "quick_reply_chips"]}
+          compact
+        />
       </article>
     );
   };
@@ -870,8 +1013,82 @@ export function DeskMonitor({
     );
   };
 
+  useRealtime("runtime-changed", (payload) => {
+    if (!runtimeOpenId || !payload || typeof payload !== "object") return;
+    const evt = payload as { threadId?: string };
+    const openSwarm = liveSwarms.find((s) => s.taskId === runtimeOpenId);
+    if (!openSwarm) return;
+    if (evt.threadId && openSwarm.activeThreadId && evt.threadId !== openSwarm.activeThreadId) {
+      return;
+    }
+    void rpc
+      .call("inspectTaskRuntimeResources", { taskId: runtimeOpenId })
+      .then((res) => {
+        setRuntimeByTask((prev) => ({ ...prev, [runtimeOpenId]: res.resources }));
+      })
+      .catch(() => undefined);
+  });
+
+  const handleTakeOverLive = async (taskId: string) => {
+    setV3BusyKey(`tko_start_${taskId}`);
+    try {
+      const res = await rpc.call("takeOverTaskLive", { taskId });
+      applySnapshot(res.snapshot);
+      if (res.threadId && !res.threadId.startsWith("detached_")) {
+        navigate.toThread(res.threadId, { split: true });
+      }
+      toast.success(
+        ar
+          ? "أصبحت تتحكم بالجلسة مباشرة — اضغط «أنهيت — استئناف الوكيل» عند الانتهاء"
+          : "Live takeover active — click Resume when ready",
+      );
+    } catch (err) {
+      toast.error(String(err).slice(0, 100));
+    } finally {
+      setV3BusyKey(null);
+    }
+  };
+
+  const handleStopChildThread = async (threadId: string) => {
+    setV3BusyKey(`stop_child_${threadId}`);
+    try {
+      const res = await rpc.call("stopChildThread", { threadId });
+      toast.success(
+        res.ok
+          ? ar
+            ? `تم إيقاف الوكيل الفرعي (${res.stoppedIds.length})`
+            : `Stopped sub-agent (${res.stoppedIds.length})`
+          : ar
+            ? "الوكيل الفرعي متوقف بالفعل"
+            : "Sub-agent already stopped",
+      );
+      const desk = await rpc.call("getLiveDeskSnapshot", { projectId: scopeId });
+      setLiveSwarms(desk.activeSwarms);
+    } catch (err) {
+      toast.error(String(err).slice(0, 100));
+    } finally {
+      setV3BusyKey(null);
+    }
+  };
+
+  const handleToggleRuntime = async (taskId: string) => {
+    if (runtimeOpenId === taskId) {
+      setRuntimeOpenId(null);
+      return;
+    }
+    setRuntimeOpenId(taskId);
+    try {
+      const res = await rpc.call("inspectTaskRuntimeResources", { taskId });
+      setRuntimeByTask((prev) => ({ ...prev, [taskId]: res.resources }));
+    } catch (err) {
+      toast.error(String(err).slice(0, 100));
+    }
+  };
+
   const renderSwarmRow = (sw: LiveSwarmRow, showProjectChip: boolean) => {
     const steerOpen = steerOpenId === sw.taskId;
+    const runtimeOpen = runtimeOpenId === sw.taskId;
+    const runtime = runtimeByTask[sw.taskId] ?? null;
     const proj = projectById.get(sw.projectId);
     return (
       <div key={sw.taskId} className="cc-swarm-compact-row">
@@ -894,15 +1111,153 @@ export function DeskMonitor({
             </span>
             <span className="cc-swarm-row-title" dir={resolveTextDir(sw.title, locale)}>{sw.title}</span>
           </button>
-          <button
-            type="button"
-            className="cc-btn cc-btn-sm cc-swarm-inspect-btn"
-            aria-expanded={steerOpen}
-            onClick={() => setSteerOpenId((prev) => (prev === sw.taskId ? null : sw.taskId))}
-          >
-            {ar ? "توجيه" : "Steer"}
-          </button>
+          <div className="cc-row-actions">
+            <button
+              type="button"
+              className="cc-btn cc-btn-sm cc-btn-primary"
+              disabled={v3BusyKey === `tko_start_${sw.taskId}`}
+              onClick={() => void handleTakeOverLive(sw.taskId)}
+            >
+              {ar ? "تولّي مباشر" : "Take over"}
+            </button>
+            <button
+              type="button"
+              className="cc-btn cc-btn-sm"
+              aria-expanded={runtimeOpen}
+              onClick={() => void handleToggleRuntime(sw.taskId)}
+            >
+              {ar ? "موارد حية" : "Runtime"}
+            </button>
+            <button
+              type="button"
+              className="cc-btn cc-btn-sm cc-swarm-inspect-btn"
+              aria-expanded={steerOpen}
+              onClick={() => setSteerOpenId((prev) => (prev === sw.taskId ? null : sw.taskId))}
+            >
+              {ar ? "توجيه" : "Steer"}
+            </button>
+          </div>
         </div>
+
+        {runtimeOpen ? (
+          <div className="cc-runtime-strip">
+            {!runtime ? (
+              <span className="cc-muted">{ar ? "جاري فحص التبويبات والطرفيات..." : "Inspecting tabs & terminals..."}</span>
+            ) : (
+              <>
+                <div className="cc-chip-row">
+                  <span className="cc-meta-chip cc-ltr-num">
+                    {ar
+                      ? `تبويبات المتصفح: ${runtime.browserTabs.length}`
+                      : `Browser tabs: ${runtime.browserTabs.length}`}
+                  </span>
+                  <span className="cc-meta-chip cc-ltr-num">
+                    {ar
+                      ? `الطرفيات: ${runtime.terminals.length}`
+                      : `Terminals: ${runtime.terminals.length}`}
+                  </span>
+                  {runtime.computerUseActive ? (
+                    <span className="cc-meta-chip cc-cap-ok">
+                      {ar
+                        ? `Computer Use نشط${runtime.computerUseAppName ? `: ${runtime.computerUseAppName}` : ""}`
+                        : `Computer Use active${runtime.computerUseAppName ? `: ${runtime.computerUseAppName}` : ""}`}
+                    </span>
+                  ) : null}
+                </div>
+                {runtime.browserTabs.map((tab) => (
+                  <div key={tab.tabId} className="cc-row-between">
+                    <span className="cc-meta-chip cc-ltr-num">{tab.title || tab.url}</span>
+                    <div className="cc-row-actions">
+                      <button
+                        type="button"
+                        className="cc-btn cc-btn-sm"
+                        onClick={() =>
+                          void rpc
+                            .call("revealOrReleaseTaskBrowser", {
+                              taskId: sw.taskId,
+                              tabId: tab.tabId,
+                              releaseLease: tab.controlled,
+                            })
+                            .then((r) => {
+                              if (r.threadId) navigate.toThread(r.threadId, { split: true });
+                            })
+                            .catch((err) => toast.error(String(err).slice(0, 100)))
+                        }
+                      >
+                        {ar ? "كشف التبويب" : "Reveal tab"}
+                      </button>
+                      <button
+                        type="button"
+                        className="cc-btn cc-btn-sm"
+                        onClick={() =>
+                          void rpc
+                            .call("captureTaskBrowserEvidence", {
+                              taskId: sw.taskId,
+                              tabId: tab.tabId,
+                            })
+                            .then((r) => {
+                              applySnapshot(r.snapshot);
+                              toast.success(
+                                r.ok
+                                  ? ar
+                                    ? "تم التقاط صورة التبويب وإرفاقها كدليل"
+                                    : "Captured browser screenshot as evidence"
+                                  : ar
+                                    ? "تعذّر التقاط التبويب"
+                                    : "Capture failed",
+                              );
+                            })
+                            .catch((err) => toast.error(String(err).slice(0, 100)))
+                        }
+                      >
+                        {ar ? "التقاط دليل" : "Capture"}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {runtime.terminals.map((term) => (
+                  <div key={term.terminalId} className="cc-terminal-tail">
+                    <span className="cc-meta-chip">{term.title} ({term.status})</span>
+                    {term.tailText ? <pre dir="ltr">{term.tailText.slice(-360)}</pre> : null}
+                  </div>
+                ))}
+              </>
+            )}
+          </div>
+        ) : null}
+
+        {(sw.descendants ?? []).length > 0 ? (
+          <div className="cc-swarm-tree">
+            {(sw.descendants ?? []).map((child) => (
+              <div key={child.threadId} className="cc-swarm-child-row">
+                <div className="cc-chip-row">
+                  <span className="cc-meta-chip">{child.status}</span>
+                  <span className="cc-subtask-title" dir={resolveTextDir(child.title, locale)}>
+                    {child.title}
+                  </span>
+                  {child.model ? (
+                    <span className="cc-meta-chip cc-ltr-num" dir="ltr">
+                      {child.model}
+                    </span>
+                  ) : null}
+                  {child.elapsedSec > 0 ? (
+                    <span className="cc-meta-chip cc-ltr-num">
+                      {formatElapsed(child.elapsedSec)}
+                    </span>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm cc-btn-danger"
+                  disabled={v3BusyKey === `stop_child_${child.threadId}`}
+                  onClick={() => void handleStopChildThread(child.threadId)}
+                >
+                  {ar ? "إيقاف فرعي" : "Stop child"}
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
 
         {steerOpen ? (
           <form
@@ -915,6 +1270,7 @@ export function DeskMonitor({
             <input
               type="text"
               className="cc-input cc-grow"
+              dir={resolveTextDir(steerDrafts[sw.taskId] ?? "", locale)}
               placeholder={
                 ar ? "أرسل توجيهاً فورياً لهذا السرب..." : "Send instant steering to this Swarm..."
               }
@@ -935,7 +1291,7 @@ export function DeskMonitor({
   const isFirstRun =
     !scopeId &&
     snapshot.tasks.length === 0 &&
-    snapshot.projects.every((p) => !p.ultimateGoal.trim()) &&
+    visibleProjects.every((p) => !p.ultimateGoal.trim()) &&
     humanEscalations.length === 0 &&
     openDecisions.length === 0;
 
@@ -963,11 +1319,11 @@ export function DeskMonitor({
   const briefScopeLabel = selectedProject
     ? selectedProject.name
     : ar
-      ? `جميع المشاريع (${snapshot.projects.length})`
-      : `All projects (${snapshot.projects.length})`;
+      ? `جميع المشاريع (${visibleProjects.length})`
+      : `All projects (${visibleProjects.length})`;
   const liveBriefSummary = ar
-    ? `${briefScopeLabel}: ${runningCount} قيد التنفيذ، ${needsYouCount} بانتظار اعتمادك${gmReviewTasks.length > 0 ? `، ${gmReviewTasks.length} مراجعة GM` : ""}، ${blockedTotal} متوقفة${idleBacklogAgentTasks.length > 0 ? `، ${idleBacklogAgentTasks.length} في الانتظار` : ""}، ${autoApprovedTotal} معتمدة آلياً.`
-    : `${briefScopeLabel}: ${runningCount} running, ${needsYouCount} awaiting you${gmReviewTasks.length > 0 ? `, ${gmReviewTasks.length} GM review` : ""}, ${blockedTotal} blocked${idleBacklogAgentTasks.length > 0 ? `, ${idleBacklogAgentTasks.length} queued` : ""}, ${autoApprovedTotal} auto-approved.`;
+    ? `${briefScopeLabel}: ${runningCount} قيد التنفيذ، ${needsYouCount} بانتظارك${gmReviewCount > 0 ? `، ${gmReviewCount} مراجعة GM` : ""}${gmWaitingCount > 0 ? `، ${gmWaitingCount} مؤجّل (GM)` : ""}، ${realBlockedCount} متوقفة${idleBacklogAgentTasks.length > 0 ? `، ${idleBacklogAgentTasks.length} في الانتظار` : ""}، ${autoApprovedTotal} معتمدة آلياً.`
+    : `${briefScopeLabel}: ${runningCount} running, ${needsYouCount} awaiting you${gmReviewCount > 0 ? `, ${gmReviewCount} GM review` : ""}${gmWaitingCount > 0 ? `, ${gmWaitingCount} deferred (GM)` : ""}, ${realBlockedCount} blocked${idleBacklogAgentTasks.length > 0 ? `, ${idleBacklogAgentTasks.length} queued` : ""}, ${autoApprovedTotal} auto-approved.`;
 
   const selectedAccent = selectedProject ? projectAccentHex(selectedProject.name) : undefined;
 
@@ -992,30 +1348,69 @@ export function DeskMonitor({
                 {selectedProject
                   ? selectedProject.name
                   : ar
-                    ? `جميع المشاريع (${snapshot.projects.length})`
-                    : `All Projects (${snapshot.projects.length})`}
+                    ? `جميع المشاريع (${visibleProjects.length})`
+                    : `All Projects (${visibleProjects.length})`}
               </h2>
               {projectPaused ? (
                 <span className="cc-pill cc-stage-blocked">
                   {ar ? "متوقف مؤقتاً" : "Paused"}
                 </span>
-              ) : (
-                <span className="cc-pill cc-stage-doing">
-                  <span className="cc-ltr-num">{runningCount}</span>{" "}
-                  {ar ? "يعمل تلقائياً" : "live"}
+              ) : projectSilentlyPaused ? (
+                <span className="cc-pill cc-stage-blocked">
+                  {ar ? "متوقف (يتطلب استعادة)" : "Paused (recovering)"}
                 </span>
+              ) : (
+                <>
+                  <span className="cc-pill cc-stage-doing">
+                    <span className="cc-ltr-num">{runningCount}</span>{" "}
+                    {ar ? "يعمل تلقائياً" : "live"}
+                  </span>
+                  {isOvernightActive ? (
+                    <span className="cc-pill cc-stage-done">
+                      {ar ? "وضع ليلي نشط" : "Overnight auto"}
+                      {overnightAutoCount > 0 ? (
+                        <>
+                          {" "}
+                          <span className="cc-ltr-num">({overnightAutoCount})</span>
+                        </>
+                      ) : null}
+                    </span>
+                  ) : null}
+                </>
               )}
               <span className="cc-meta-chip">
                 <span className="cc-ltr-num">{formatAgo(lastWatchdog, ar)}</span>
               </span>
             </div>
 
-            <div className="cc-pulse-strip">
-              <span className="cc-ltr-num">
-                {ar
-                  ? `جاري: ${runningCount} · بانتظارك: ${needsYouCount} · متوقف: ${blockedTotal} · مكتمل: ${doneCount}/${scopedTasks.length}`
-                  : `Running: ${runningCount} · Needs you: ${needsYouCount} · Blocked: ${blockedTotal} · Done: ${doneCount}/${scopedTasks.length}`}
-              </span>
+            <div className="cc-pulse-strip" dir={ar ? "rtl" : "ltr"}>
+              {ar ? (
+                <>
+                  <span className="cc-pulse-item">جاري: <span className="cc-ltr-num">{runningCount}</span></span>
+                  <span className="cc-pulse-item">بانتظارك: <span className="cc-ltr-num">{needsYouCount}</span></span>
+                  {gmReviewCount > 0 ? (
+                    <span className="cc-pulse-item">مراجعة <bdi>GM</bdi>: <span className="cc-ltr-num">{gmReviewCount}</span></span>
+                  ) : null}
+                  {gmWaitingCount > 0 ? (
+                    <span className="cc-pulse-item">مؤجّل (<bdi>GM</bdi>): <span className="cc-ltr-num">{gmWaitingCount}</span></span>
+                  ) : null}
+                  <span className="cc-pulse-item">متوقف: <span className="cc-ltr-num">{realBlockedCount}</span></span>
+                  <span className="cc-pulse-item">مكتمل: <span className="cc-ltr-num">{doneCount}/{scopedTasks.length}</span></span>
+                </>
+              ) : (
+                <>
+                  <span className="cc-pulse-item cc-ltr-num">{`Running: ${runningCount}`}</span>
+                  <span className="cc-pulse-item cc-ltr-num">{`Needs you: ${needsYouCount}`}</span>
+                  {gmReviewCount > 0 ? (
+                    <span className="cc-pulse-item cc-ltr-num">{`GM review: ${gmReviewCount}`}</span>
+                  ) : null}
+                  {gmWaitingCount > 0 ? (
+                    <span className="cc-pulse-item cc-ltr-num">{`Deferred (GM): ${gmWaitingCount}`}</span>
+                  ) : null}
+                  <span className="cc-pulse-item cc-ltr-num">{`Blocked: ${realBlockedCount}`}</span>
+                  <span className="cc-pulse-item cc-ltr-num">{`Done: ${doneCount}/${scopedTasks.length}`}</span>
+                </>
+              )}
             </div>
 
             <div className="cc-prog-row">
@@ -1127,7 +1522,7 @@ export function DeskMonitor({
                     .then((res) => applySnapshot(res.snapshot))
                 }
               >
-                {[1, 2, 3, 4].map((n) => (
+                {[1, 2, 3, 4, 6, 8].map((n) => (
                   <option key={n} value={String(n)}>{n}</option>
                 ))}
               </select>
@@ -1162,10 +1557,22 @@ export function DeskMonitor({
                 type="button"
                 className="cc-proj-filter-chip"
                 aria-pressed={filterProjectId === null}
-                onClick={() => setFilterProjectId(null)}
+                onClick={() => {
+                  setFilterProjectId(null);
+                  onFilterProject?.(null);
+                }}
               >
-                <span>{ar ? "الكل" : "All"}</span>
-                <span className="cc-meta-chip cc-ltr-num">{projectBuckets.length}</span>
+                <span>
+                  {ar ? (
+                    <>
+                      الكل (<span className="cc-ltr-num">{projectBuckets.length}</span> مشاريع)
+                    </>
+                  ) : (
+                    <>
+                      All (<span className="cc-ltr-num">{projectBuckets.length}</span>)
+                    </>
+                  )}
+                </span>
               </button>
               {projectBuckets.map((bucket) => (
                 <button
@@ -1174,11 +1581,14 @@ export function DeskMonitor({
                   className="cc-proj-filter-chip"
                   style={{ "--cc-proj-accent": bucket.accent } as React.CSSProperties}
                   aria-pressed={filterProjectId === bucket.project.projectId}
-                  onClick={() =>
-                    setFilterProjectId((prev) =>
-                      prev === bucket.project.projectId ? null : bucket.project.projectId,
-                    )
-                  }
+                  onClick={() => {
+                    const next =
+                      filterProjectId === bucket.project.projectId
+                        ? null
+                        : bucket.project.projectId;
+                    setFilterProjectId(next);
+                    onFilterProject?.(next);
+                  }}
                 >
                   <ProjectAvatar
                     projectId={bucket.project.projectId}
@@ -1187,19 +1597,63 @@ export function DeskMonitor({
                   />
                   <span dir="auto">{bucket.project.name}</span>
                   {bucket.needsYouCount > 0 ? (
-                    <span className="cc-proj-count-amber cc-ltr-num">{bucket.needsYouCount}</span>
-                  ) : bucket.liveSwarms.length > 0 ? (
-                    <span className="cc-proj-count-green cc-ltr-num">{bucket.liveSwarms.length}</span>
+                    <span className="cc-proj-count-amber">
+                      {ar ? (
+                        <>
+                          <span className="cc-ltr-num">{bucket.needsYouCount}</span> بانتظارك
+                        </>
+                      ) : (
+                        <span className="cc-ltr-num">{bucket.needsYouCount} pending</span>
+                      )}
+                    </span>
+                  ) : null}
+                  {bucket.liveSwarms.length > 0 ? (
+                    <span className="cc-proj-count-green">
+                      {ar ? (
+                        <>
+                          <span className="cc-ltr-num">{bucket.liveSwarms.length}</span> يعمل
+                        </>
+                      ) : (
+                        <span className="cc-ltr-num">{bucket.liveSwarms.length} live</span>
+                      )}
+                    </span>
+                  ) : null}
+                  {bucket.needsYouCount === 0 &&
+                  bucket.liveSwarms.length === 0 &&
+                  bucket.gmReviewCount > 0 ? (
+                    <span className="cc-meta-chip">
+                      {ar ? (
+                        <>
+                          <span className="cc-ltr-num">{bucket.gmReviewCount}</span> مراجعة <bdi>GM</bdi>
+                        </>
+                      ) : (
+                        <span className="cc-ltr-num">{bucket.gmReviewCount} GM</span>
+                      )}
+                    </span>
                   ) : null}
                 </button>
               ))}
             </div>
           ) : null}
 
+          {needsYouCount > 0 ? (
+            <div className="cc-row-actions cc-focus-deck-launch-row">
+              <button
+                type="button"
+                className="cc-btn cc-btn-primary cc-genui-touch-btn"
+                onClick={() => setFocusDeckOpen(true)}
+              >
+                {ar
+                  ? `غرفة القرار التفاعلية (${needsYouCount})`
+                  : `Decision Focus Deck (${needsYouCount})`}
+              </button>
+            </div>
+          ) : null}
+
           {globalOpenDecisions.length > 0 ? (
             <ClarificationCards
               cards={globalOpenDecisions}
-              projects={snapshot.projects}
+              projects={visibleProjects}
               locale={locale}
               title={
                 ar
@@ -1208,6 +1662,13 @@ export function DeskMonitor({
               }
             />
           ) : null}
+
+          <LiveTakeoverTray
+            pendingInteractions={scopedPendingInteractions}
+            takeovers={scopedTakeovers}
+            locale={locale}
+            onInspectTask={onInspectTask}
+          />
 
           {showIdleQueueBanner ? (
             <div className="cc-calm-empty">
@@ -1268,7 +1729,7 @@ export function DeskMonitor({
                   type="button"
                   className="cc-btn cc-btn-primary"
                   onClick={() => {
-                    const firstProj = snapshot.projects[0];
+                    const firstProj = visibleProjects[0];
                     if (firstProj && onSelectProject) {
                       onSelectProject(firstProj.projectId);
                       setPlanView("list");
@@ -1305,12 +1766,16 @@ export function DeskMonitor({
               </div>
             </div>
           ) : visibleBuckets.length === 0 ? (
-            <div className="cc-calm-empty">
-              <span className="cc-item-title">
-                {ar
-                  ? "كل شيء يعمل تلقائياً — لا إجراء مطلوب منك الآن"
-                  : "Everything is running autonomously — no action needed right now"}
-              </span>
+            <div className="cc-section-block">
+              {scopedPendingInteractions.length === 0 && scopedTakeovers.length === 0 ? (
+                <div className="cc-calm-empty">
+                  <span className="cc-item-title">
+                    {ar
+                      ? "كل شيء يعمل تلقائياً — لا إجراء مطلوب منك الآن"
+                      : "Everything is running autonomously — no action needed right now"}
+                  </span>
+                </div>
+              ) : null}
             </div>
           ) : (
             <div className="cc-proj-groups-stack">
@@ -1351,23 +1816,69 @@ export function DeskMonitor({
                               {bucket.project.name}
                             </h3>
                             {bucket.needsYouCount > 0 ? (
-                              <span className="cc-pill cc-stage-review cc-ltr-num">
-                                {ar ? `بانتظارك: ${bucket.needsYouCount}` : `Needs you: ${bucket.needsYouCount}`}
+                              <span className="cc-pill cc-stage-review">
+                                {ar ? (
+                                  <>
+                                    بانتظارك: <span className="cc-ltr-num">{bucket.needsYouCount}</span>
+                                  </>
+                                ) : (
+                                  <span className="cc-ltr-num">Needs you: {bucket.needsYouCount}</span>
+                                )}
                               </span>
                             ) : null}
                             {bucket.liveSwarms.length > 0 ? (
-                              <span className="cc-pill cc-stage-doing cc-ltr-num">
-                                {ar ? `يعمل: ${bucket.liveSwarms.length}` : `Live: ${bucket.liveSwarms.length}`}
+                              <span className="cc-pill cc-stage-doing">
+                                {ar ? (
+                                  <>
+                                    يعمل: <span className="cc-ltr-num">{bucket.liveSwarms.length}</span>
+                                  </>
+                                ) : (
+                                  <span className="cc-ltr-num">Live: {bucket.liveSwarms.length}</span>
+                                )}
                               </span>
                             ) : null}
                             {bucket.gmEscalations.length > 0 ? (
-                              <span className="cc-meta-chip cc-ltr-num">
-                                {ar ? `معالجة GM: ${bucket.gmEscalations.length}` : `GM: ${bucket.gmEscalations.length}`}
+                              <span className="cc-meta-chip">
+                                {ar ? (
+                                  <>
+                                    معالجة <bdi>GM</bdi>: <span className="cc-ltr-num">{bucket.gmEscalations.length}</span>
+                                  </>
+                                ) : (
+                                  <span className="cc-ltr-num">GM: {bucket.gmEscalations.length}</span>
+                                )}
                               </span>
                             ) : null}
                             {bucket.gmReviewCount > 0 ? (
-                              <span className="cc-pill cc-stage-gm-review cc-ltr-num">
-                                {ar ? `مراجعة GM: ${bucket.gmReviewCount}` : `GM review: ${bucket.gmReviewCount}`}
+                              <span className="cc-pill cc-stage-gm-review">
+                                {ar ? (
+                                  <>
+                                    مراجعة <bdi>GM</bdi>: <span className="cc-ltr-num">{bucket.gmReviewCount}</span>
+                                  </>
+                                ) : (
+                                  <span className="cc-ltr-num">GM review: {bucket.gmReviewCount}</span>
+                                )}
+                              </span>
+                            ) : null}
+                            {bucket.gmWaitingCount > 0 ? (
+                              <span className="cc-meta-chip">
+                                {ar ? (
+                                  <>
+                                    مؤجّل <bdi>GM</bdi>: <span className="cc-ltr-num">{bucket.gmWaitingCount}</span>
+                                  </>
+                                ) : (
+                                  <span className="cc-ltr-num">Deferred GM: {bucket.gmWaitingCount}</span>
+                                )}
+                              </span>
+                            ) : null}
+                            {bucket.realBlockedCount > 0 ? (
+                              <span className="cc-pill cc-stage-blocked">
+                                {ar ? (
+                                  <>
+                                    متوقف: <span className="cc-ltr-num">{bucket.realBlockedCount}</span>
+                                  </>
+                                ) : (
+                                  <span className="cc-ltr-num">Blocked: {bucket.realBlockedCount}</span>
+                                )}
                               </span>
                             ) : null}
                           </div>
@@ -1398,6 +1909,21 @@ export function DeskMonitor({
                               : ar
                                 ? `اعتماد الكل (${bucket.reviewTasks.length})`
                                 : `Approve all (${bucket.reviewTasks.length})`}
+                          </button>
+                        ) : null}
+                        {onOpenProjectGm ? (
+                          <button
+                            type="button"
+                            className="cc-btn cc-btn-sm"
+                            onClick={() => onOpenProjectGm(pid)}
+                          >
+                            {ar ? (
+                              <>
+                                محادثة <bdi>GM</bdi>
+                              </>
+                            ) : (
+                              "GM Chat"
+                            )}
                           </button>
                         ) : null}
                         {onSelectProject ? (
@@ -1452,7 +1978,7 @@ export function DeskMonitor({
                             {bucket.openDecisions.length > 0 ? (
                               <ClarificationCards
                                 cards={bucket.openDecisions}
-                                projects={snapshot.projects}
+                                projects={visibleProjects}
                                 locale={locale}
                                 title={
                                   ar
@@ -1605,6 +2131,13 @@ export function DeskMonitor({
               </div>
             </div>
 
+            <LiveTakeoverTray
+              pendingInteractions={scopedPendingInteractions}
+              takeovers={scopedTakeovers}
+              locale={locale}
+              onInspectTask={onInspectTask}
+            />
+
             {showAutoAdvanceDisabledBanner && selectedProject ? (
               <div className="cc-calm-empty">
                 <span className="cc-item-title">
@@ -1642,7 +2175,7 @@ export function DeskMonitor({
               </div>
             ) : null}
 
-            {showIdleQueueBanner ? (
+          {showIdleQueueBanner ? (
               <div className="cc-calm-empty">
                 <span className="cc-item-title">
                   {ar
@@ -1726,7 +2259,7 @@ export function DeskMonitor({
           {openDecisions.length > 0 ? (
             <ClarificationCards
               cards={openDecisions}
-              projects={snapshot.projects}
+              projects={visibleProjects}
               locale={locale}
               title={
                 ar
@@ -1854,30 +2387,58 @@ export function DeskMonitor({
                   ? "يتولى Project GM / Executive GM فكّ الحجب أو الاسترداد تلقائياً دون تدخلك."
                   : "Project GM / Executive GM automatically unblock or recover these tasks."}
               </span>
-              <button
-                type="button"
-                className="cc-btn cc-btn-sm"
-                disabled={blockedTriageBusy}
-                onClick={() => {
-                  setBlockedTriageBusy(true);
-                  void rpc
-                    .call("requestGmBlockedTriage", { projectId: scopeId })
-                    .then((res) => {
-                      applySnapshot(res.snapshot);
-                      toast.success(
-                        ar
-                          ? `مراجعة GM: مؤجلة ${res.parkedHoldIds.length}، قيد الاسترداد ${res.escalatedRecoverIds.length}، إشعار ${res.notifiedProjects.length} مشروع`
-                          : `GM review: ${res.parkedHoldIds.length} parked, ${res.escalatedRecoverIds.length} recovering, ${res.notifiedProjects.length} notified`,
-                      );
-                    })
-                    .catch((err) => toast.error(String(err).slice(0, 100)))
-                    .finally(() => setBlockedTriageBusy(false));
-                }}
-              >
-                {blockedTriageBusy
-                  ? ar ? "يراجع..." : "Reviewing..."
-                  : ar ? "مراجعة عبر GM الآن" : "Review via GM now"}
-              </button>
+              <div className="cc-row-actions">
+                {gmWaitingCount > 0 ? (
+                  <button
+                    type="button"
+                    className="cc-btn cc-btn-sm cc-btn-primary"
+                    disabled={migrateBusy}
+                    onClick={() => {
+                      setMigrateBusy(true);
+                      void rpc
+                        .call("migrateLegacyHoldsToDag", { projectId: scopeId })
+                        .then((res) => {
+                          applySnapshot(res.snapshot);
+                          toast.success(
+                            ar
+                              ? `تمت ترقية ${res.migratedCount} مهمة إلى DAG وفُكّ ${res.unblockedCount}`
+                              : `Migrated ${res.migratedCount} holds to DAG (${res.unblockedCount} unblocked)`,
+                          );
+                        })
+                        .catch((err) => toast.error(String(err).slice(0, 100)))
+                        .finally(() => setMigrateBusy(false));
+                    }}
+                  >
+                    {migrateBusy
+                      ? ar ? "جاري الترقية..." : "Migrating..."
+                      : ar ? "ترقية المؤجلة إلى DAG" : "Migrate holds to DAG"}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm"
+                  disabled={blockedTriageBusy}
+                  onClick={() => {
+                    setBlockedTriageBusy(true);
+                    void rpc
+                      .call("requestGmBlockedTriage", { projectId: scopeId })
+                      .then((res) => {
+                        applySnapshot(res.snapshot);
+                        toast.success(
+                          ar
+                            ? `مراجعة GM: مؤجلة ${res.parkedHoldIds.length}، قيد الاسترداد ${res.escalatedRecoverIds.length}، إشعار ${res.notifiedProjects.length} مشروع`
+                            : `GM review: ${res.parkedHoldIds.length} parked, ${res.escalatedRecoverIds.length} recovering, ${res.notifiedProjects.length} notified`,
+                        );
+                      })
+                      .catch((err) => toast.error(String(err).slice(0, 100)))
+                      .finally(() => setBlockedTriageBusy(false));
+                  }}
+                >
+                  {blockedTriageBusy
+                    ? ar ? "يراجع..." : "Reviewing..."
+                    : ar ? "مراجعة عبر GM الآن" : "Review via GM now"}
+                </button>
+              </div>
             </div>
             {gmManagedBlockedTasks.map((t) => {
               const proj = projectById.get(t.projectId);
@@ -1968,14 +2529,20 @@ export function DeskMonitor({
               <>
                 <bdi>{briefScopeLabel}</bdi>:{" "}
                 <span className="cc-ltr-num">{runningCount}</span> قيد التنفيذ،{" "}
-                <span className="cc-ltr-num">{needsYouCount}</span> بانتظار اعتمادك
-                {gmReviewTasks.length > 0 ? (
+                <span className="cc-ltr-num">{needsYouCount}</span> بانتظارك
+                {gmReviewCount > 0 ? (
                   <>
-                    ، <span className="cc-ltr-num">{gmReviewTasks.length}</span> مراجعة{" "}
+                    ، <span className="cc-ltr-num">{gmReviewCount}</span> مراجعة{" "}
                     <bdi>GM</bdi>
                   </>
                 ) : null}
-                ، <span className="cc-ltr-num">{blockedTotal}</span> متوقفة
+                {gmWaitingCount > 0 ? (
+                  <>
+                    ، <span className="cc-ltr-num">{gmWaitingCount}</span> مؤجّل (
+                    <bdi>GM</bdi>)
+                  </>
+                ) : null}
+                ، <span className="cc-ltr-num">{realBlockedCount}</span> متوقفة
                 {idleBacklogAgentTasks.length > 0 ? (
                   <>
                     ، <span className="cc-ltr-num">{idleBacklogAgentTasks.length}</span> في الانتظار
@@ -2006,7 +2573,14 @@ export function DeskMonitor({
         ) : null}
       </div>
 
-      {/* 4. Secondary Telemetry Collapsed by Default */}
+      {/* 4. Orchestration Scorecard, Merge Train & FinOps Budget Meter */}
+      <ScorecardPanel
+        snapshot={snapshot}
+        selectedProject={selectedProject}
+        locale={locale}
+      />
+
+      {/* 5. Secondary Telemetry Collapsed by Default */}
       {autoApprovedTasks.length > 0 || liveProviders.length > 0 || recentActivity.length > 0 ? (
         <details className="cc-calm-details">
           <summary className="cc-calm-summary">
@@ -2096,6 +2670,14 @@ export function DeskMonitor({
           </div>
         </details>
       ) : null}
+      <DecisionFocusDeck
+        open={focusDeckOpen}
+        onClose={() => setFocusDeckOpen(false)}
+        snapshot={snapshot}
+        projectId={scopeId ?? filterProjectId}
+        locale={locale}
+        onInspectTask={onInspectTask}
+      />
     </section>
   );
 }

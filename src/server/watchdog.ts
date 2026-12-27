@@ -4,19 +4,45 @@ import {
   breakAutonomousProjectDeadlock,
   checkGmWaitingHoldsForProject,
   dispatchTaskStep,
-  ensureExecutiveGmThread,
   ensureProjectGmThread,
   evaluateAndRouteReviewTask,
+  healFullAutonomousProjects,
   kickAutoSwarmQueue,
   publishSnapshot,
   resolveStaleExecutiveReviews,
   rotateStaleGmThreadsIfIdle,
+  verifyGoalCompletionOrContinue,
 } from "./orchestrator";
 import { raiseWorkerObstacle, sweepTimedOutEscalations } from "./escalations";
+import { maybeCompactThreadContext } from "./context-hygiene";
+import { checkSilentStall, handleLoopGuardIntervention } from "./loop-guard";
+import {
+  hydrateTaskEnvironmentFromThread,
+  processMergeQueueForProject,
+  recoverStaleConflictResolvers,
+} from "./merge-train";
+import { extractAndRecordSupportThreadTokenUsage } from "./cost-governor";
+import { tickOvernightMissionLifecycle } from "./overnight-mission";
 import { classifyBlockedTaskHandling } from "../shared/model";
 import { publishBoardSite } from "./site-publisher";
+import { discoverHostCapabilities } from "./capability-registry";
+import { refreshProviderTelemetry } from "./provider-telemetry";
+import {
+  autoResolveAutonomousInteractions,
+  syncAllActivePendingInteractions,
+} from "./interaction-bridge";
+import { sendPhonePushAlert } from "./phone-push";
+import {
+  detectProjectVerifyCommands,
+  runProjectVerificationHarness,
+} from "./verification-harness";
 
 export const STALE_WORKER_MS = 15 * 60 * 1000;
+const qaInFlightByProject = new Set<string>();
+
+export function clearWatchdogState(): void {
+  qaInFlightByProject.clear();
+}
 
 /**
  * Checks whether any milestone in `projectId` now has all tasks completed and,
@@ -73,6 +99,12 @@ export async function checkAndCloseCompletedMilestones(
         : `All tasks finished (${tasks.length})`,
       createdAt: Date.now(),
     });
+    void sendPhonePushAlert(room, db, {
+      category: "milestone",
+      threadId: project.gmThreadId ?? db.getGmThreadId(),
+      title: ar ? `اكتمل المعلم: ${ms.title}` : `Milestone completed: ${ms.title}`,
+      text: `${project.name} (${tasks.length} tasks done)`,
+    }).catch(() => undefined);
     closed.push(ms.id);
 
     // Decision 3. أ: quietly auto-retire dynamic GM-hired agents tied to this completed milestone.
@@ -169,7 +201,7 @@ export async function checkAndCloseCompletedMilestones(
 export async function runWatchdogSweep(
   room: RoomPluginApi,
   db: CommandCenterDb,
-  opts?: { now?: number; staleThresholdMs?: number },
+  opts?: { now?: number; staleThresholdMs?: number; isDisposed?: () => boolean },
 ): Promise<{
   recoveredTasks: string[];
   kickedTasks: string[];
@@ -181,12 +213,73 @@ export async function runWatchdogSweep(
   deadlockBrokenProjects: string[];
   rotatedGmThreads: string[];
 }> {
+  const isDisposed = opts?.isDisposed ?? (() => false);
   const now = opts?.now ?? Date.now();
   const staleMs = opts?.staleThresholdMs ?? STALE_WORKER_MS;
+  if (isDisposed()) {
+    return {
+      recoveredTasks: [],
+      kickedTasks: [],
+      auditedMilestones: [],
+      retiredSeats: [],
+      escalatedToL2: [],
+      escalatedToHuman: [],
+      autoResolvedReviews: [],
+      deadlockBrokenProjects: [],
+      rotatedGmThreads: [],
+    };
+  }
   db.setLastWatchdogRunAt(now);
 
-  // 0. Rotate any idle GM threads whose registered tool-manifest fingerprint is outdated.
+  // 0. Refresh provider telemetry & clear expired blocks BEFORE spawning/kicking queues.
+  await refreshProviderTelemetry(room, db).catch(() => undefined);
+  if (isDisposed()) {
+    return {
+      recoveredTasks: [],
+      kickedTasks: [],
+      auditedMilestones: [],
+      retiredSeats: [],
+      escalatedToL2: [],
+      escalatedToHuman: [],
+      autoResolvedReviews: [],
+      deadlockBrokenProjects: [],
+      rotatedGmThreads: [],
+    };
+  }
+
+  // 0a. Rotate any idle GM threads whose registered tool-manifest fingerprint is outdated.
   const rotatedGmThreads = await rotateStaleGmThreadsIfIdle(room, db);
+  if (isDisposed()) {
+    return {
+      recoveredTasks: [],
+      kickedTasks: [],
+      auditedMilestones: [],
+      retiredSeats: [],
+      escalatedToL2: [],
+      escalatedToHuman: [],
+      autoResolvedReviews: [],
+      deadlockBrokenProjects: [],
+      rotatedGmThreads,
+    };
+  }
+
+  // 0b. Clear expired provider rate-limit blocks so recovered providers immediately serve traffic.
+  const clearedProviders = db.clearExpiredProviderBlocks(now);
+  if (clearedProviders.length > 0) {
+    db.logActivity({
+      projectId: null,
+      taskId: null,
+      actorSeatId: "seat_gm",
+      kind: "provider_block_expired",
+      summary: `Cleared expired provider block(s): ${clearedProviders.join(", ")}`,
+    });
+    try {
+      (room as unknown as { experimental_hooks?: { recheck?: (name: string) => void } })
+        .experimental_hooks?.recheck?.("message.dispatch");
+    } catch {
+      // Optional in older SDKs / test doubles.
+    }
+  }
 
   const snap = db.getSnapshot();
   const recoveredTasks: string[] = [];
@@ -198,7 +291,26 @@ export async function runWatchdogSweep(
   const deadlockEscalatedToHuman: string[] = [];
 
   for (const project of snap.projects) {
-    if (project.status !== "active" || project.pausedByOwner) continue;
+    if (project.pausedByOwner) continue;
+    if (project.status === "paused" && project.autonomyMode === "full_autonomous") {
+      db.updateProjectProfile({
+        projectId: project.projectId,
+        status: "active",
+        autoAdvancePipeline: true,
+        autopilotEnabled: true,
+      });
+      db.logActivity({
+        projectId: project.projectId,
+        taskId: null,
+        actorSeatId: "seat_gm",
+        kind: "autonomous_project_auto_healed",
+        summary: `Watchdog restored silently paused full_autonomous project: ${project.name}`,
+      });
+      deadlockBrokenProjects.push(project.projectId);
+      project.status = "active";
+      project.autoAdvancePipeline = true;
+    }
+    if (project.status !== "active") continue;
 
     // 1. Stale worker recovery
     const activeTasks = snap.tasks.filter(
@@ -210,8 +322,30 @@ export async function runWatchdogSweep(
     );
 
     for (const task of activeTasks) {
+      if (db.findOpenTakeoverByTask(task.id)) continue;
+      if (!task.environmentId && task.activeThreadId) {
+        await hydrateTaskEnvironmentFromThread(room, db, task.id, task.activeThreadId).catch(
+          () => undefined,
+        );
+      }
       const lastSeen = task.lastHeartbeatAt ?? task.updatedAt;
-      if (now - lastSeen < staleMs) continue;
+      if (now - lastSeen < staleMs) {
+        if (project.autonomyMode !== "supervised" && task.activeThreadId) {
+          const stall = checkSilentStall(task.activeThreadId, lastSeen, now);
+          if (stall) {
+            await handleLoopGuardIntervention(room, db, task, stall, {
+              onEscalateOrRetry: async (tid, reason) => {
+                await raiseWorkerObstacle(room, db, {
+                  taskId: tid,
+                  summary: reason,
+                  source: "watchdog",
+                });
+              },
+            });
+          }
+        }
+        continue;
+      }
 
       let inactive = false;
       try {
@@ -383,41 +517,60 @@ export async function runWatchdogSweep(
             summary: `Escalated stale gm_review to executive_review: ${rev.title}`,
           });
           try {
-            const exec = await ensureExecutiveGmThread(room, db);
+            const gm = await ensureProjectGmThread(room, db, project.projectId);
             await room.sdk.threads.send({
-              threadId: exec.threadId,
+              threadId: gm.threadId,
               mode: "auto",
               input: [
                 {
                   type: "text",
-                  text: `[EXECUTIVE GM TECHNICAL REVIEW] Project GM did not resolve ${rev.id} (${rev.title}) within 4m. Call hq_gm_review_task (approve_technical / request_revision / defer_waiting / escalate_owner_decision).`,
+                  text: `[PROJECT GM TECHNICAL REVIEW] Review ${rev.id} (${rev.title}) stalled in gm_review over 4m. Call hq_gm_review_task (approve_technical / request_revision / defer_waiting / escalate_owner_decision).`,
                   mentions: [],
                 },
               ],
             });
           } catch (err) {
-            room.log.warn(`Could not escalate gm_review ${rev.id} to executive GM: ${String(err)}`);
+            room.log.warn(`Could not escalate gm_review ${rev.id} to Project GM: ${String(err)}`);
           }
         }
       }
 
-      try {
-        const autoRes = await resolveStaleExecutiveReviews(
-          room,
-          db,
-          project.projectId,
-          { now },
+      if (project.autonomyMode === "full_autonomous") {
+        const healed = await healFullAutonomousProjects(room, db, {
+          projectId: project.projectId,
+          now,
+        }).catch((err) => {
+          room.log.warn(
+            `Full autonomous heal failed for ${project.projectId}: ${String(err)}`,
+          );
+          return null;
+        });
+        if (healed) {
+          kickedTasks.push(...healed.kickedTaskIds);
+          autoResolvedReviews.push(...healed.autoResolvedIds, ...healed.approvedHeldTaskIds);
+        }
+        await verifyGoalCompletionOrContinue(room, db, project.projectId, now).catch(
+          () => undefined,
         );
-        autoResolvedReviews.push(
-          ...autoRes.autoApprovedIds,
-          ...autoRes.autoDeferredIds,
-          ...autoRes.autoEscalatedIds,
-          ...autoRes.autoRevisedIds,
-        );
-      } catch (err) {
-        room.log.warn(
-          `Autonomous review resolution failed for ${project.projectId}: ${String(err)}`,
-        );
+      } else {
+        try {
+          const autoRes = await resolveStaleExecutiveReviews(
+            room,
+            db,
+            project.projectId,
+            { now },
+          );
+          autoResolvedReviews.push(
+            ...autoRes.autoApprovedIds,
+            ...autoRes.autoDeferredIds,
+            ...autoRes.autoEscalatedIds,
+            ...autoRes.autoRevisedIds,
+          );
+        } catch (err) {
+          room.log.warn(
+            `Autonomous review resolution failed for ${project.projectId}: ${String(err)}`,
+          );
+        }
       }
 
       try {
@@ -473,6 +626,191 @@ export async function runWatchdogSweep(
   // 6. Promote timed-out L1 -> L2 -> L3 escalations
   const escSweep = await sweepTimedOutEscalations(room, db, now);
 
+  // 7. Process Merge Train queues + Context Hygiene + Capabilities & Interactions sync
+  if (isDisposed()) {
+    return {
+      recoveredTasks,
+      kickedTasks,
+      auditedMilestones,
+      retiredSeats,
+      escalatedToL2: escSweep.escalatedToL2,
+      escalatedToHuman: escSweep.escalatedToHuman,
+      autoResolvedReviews,
+      deadlockBrokenProjects,
+      rotatedGmThreads,
+    };
+  }
+  await discoverHostCapabilities(room).catch(() => undefined);
+  await syncAllActivePendingInteractions(room, db).catch(() => undefined);
+  await autoResolveAutonomousInteractions(room, db).catch(() => undefined);
+  await maybeCompactThreadContext(room, db, {
+    threadId: db.getGmThreadId(),
+    projectId: null,
+    role: "gm",
+    thresholdPct: 75,
+    now,
+  });
+  await maybeCompactThreadContext(room, db, {
+    threadId: db.getExecutiveOpsThreadId(),
+    projectId: null,
+    role: "gm",
+    thresholdPct: 75,
+    now,
+  });
+  const freshSnap = db.getSnapshot();
+  for (const project of freshSnap.projects) {
+    if (project.pausedByOwner || project.status !== "active") continue;
+    if (project.gmThreadId) {
+      await maybeCompactThreadContext(room, db, {
+        threadId: project.gmThreadId,
+        projectId: project.projectId,
+        role: "project_gm",
+        thresholdPct: project.autoCompactPct ?? 75,
+        now,
+      });
+      await extractAndRecordSupportThreadTokenUsage(room, db, {
+        projectId: project.projectId,
+        threadId: project.gmThreadId,
+        modelKey: "project_gm",
+        now,
+      }).catch(() => undefined);
+    }
+    // Expand context compaction & token visibility to persistent seat threads + long-running workers
+    const projSeatThreads = (freshSnap.seatThreads ?? []).filter(
+      (st) => st.projectId === project.projectId,
+    );
+    for (const st of projSeatThreads) {
+      await maybeCompactThreadContext(room, db, {
+        threadId: st.threadId,
+        projectId: project.projectId,
+        role: "seat_agent",
+        thresholdPct: project.autoCompactPct ?? 75,
+        now,
+      });
+      await extractAndRecordSupportThreadTokenUsage(room, db, {
+        projectId: project.projectId,
+        threadId: st.threadId,
+        modelKey: "seat_agent",
+        now,
+      }).catch(() => undefined);
+    }
+    const longWorkers = freshSnap.tasks.filter(
+      (t) =>
+        t.projectId === project.projectId &&
+        t.stage === "doing" &&
+        t.ownerKind === "agent" &&
+        Boolean(t.activeThreadId) &&
+        now - t.createdAt >= 15 * 60 * 1000,
+    );
+    for (const lw of longWorkers) {
+      await maybeCompactThreadContext(room, db, {
+        threadId: lw.activeThreadId,
+        projectId: project.projectId,
+        role: "worker",
+        thresholdPct: project.autoCompactPct ?? 75,
+        now,
+      });
+    }
+    await recoverStaleConflictResolvers(room, db, project.projectId, now).catch(() => undefined);
+    await processMergeQueueForProject(room, db, project.projectId).catch((err) =>
+      room.log.warn(`Merge train sweep failed for ${project.projectId}: ${String(err)}`),
+    );
+    const qaHours = project.scheduledQaIntervalHours ?? 0;
+    if (
+      qaHours > 0 &&
+      project.sourcePath &&
+      !qaInFlightByProject.has(project.projectId) &&
+      now - (project.lastScheduledQaAt ?? 0) >= qaHours * 3_600_000
+    ) {
+      const qaCommands =
+        project.verifyCommands && project.verifyCommands.length > 0
+          ? project.verifyCommands
+          : detectProjectVerifyCommands(project.sourcePath);
+      if (qaCommands.length > 0) {
+        db.updateProjectProfile({
+          projectId: project.projectId,
+          lastScheduledQaAt: now,
+        });
+        qaInFlightByProject.add(project.projectId);
+        const qaProjId = project.projectId;
+        const qaProjName = project.name;
+        const qaSourcePath = project.sourcePath;
+        const qaAutonomy = project.autonomyMode;
+        // Detach Scheduled QA so long npm/flutter tests never block watchdog recovery loops.
+        void runProjectVerificationHarness(qaSourcePath, qaCommands)
+          .then(async (harness) => {
+            if (isDisposed()) return;
+            if (harness && harness.ran && !harness.passed) {
+              db.logActivity({
+                projectId: qaProjId,
+                taskId: null,
+                actorSeatId: "seat_qa",
+                kind: "scheduled_qa_failed",
+                summary: `Scheduled QA failed: ${harness.summary.slice(0, 240)}`,
+              });
+              if (qaAutonomy === "full_autonomous") {
+                const existingFix = db
+                  .getSnapshot()
+                  .tasks.find(
+                    (t) =>
+                      t.projectId === qaProjId &&
+                      t.stage !== "done" &&
+                      t.title.startsWith("[Auto QA Fix]"),
+                  );
+                if (!existingFix) {
+                  const fixTask = db.createTask({
+                    projectId: qaProjId,
+                    title: `[Auto QA Fix] ${qaProjName}`,
+                    targetOutcome: "Restore passing project verification checks.",
+                    description: `Scheduled QA verification failed:\n${harness.summary.slice(0, 1200)}`,
+                    assignedSeatId: "seat_builder",
+                    ownerKind: "agent",
+                    priority: 1,
+                    useSwarm: false,
+                    riskLevel: "low",
+                  });
+                  await dispatchTaskStep(room, db, fixTask.id, { force: true }).catch(() => undefined);
+                  db.logActivity({
+                    projectId: qaProjId,
+                    taskId: fixTask.id,
+                    actorSeatId: "seat_qa",
+                    kind: "scheduled_qa_fix_dispatched",
+                    summary: `Created & dispatched P0 [Auto QA Fix] for ${qaProjName}.`,
+                  });
+                }
+              }
+              const ar = db.getLocale() === "ar";
+              room.realtime.publish("owner-attention", {
+                kind: "escalation",
+                projectId: qaProjId,
+                projectName: qaProjName,
+                taskId: null,
+                title: ar ? `فشل الفحص الدوري لـ ${qaProjName}` : `Scheduled QA failed: ${qaProjName}`,
+                reason: harness.summary.slice(0, 220),
+                createdAt: Date.now(),
+              });
+              publishSnapshot(room, db);
+            }
+          })
+          .catch((err) => {
+            room.log.warn(`Scheduled QA background run failed for ${qaProjId}: ${String(err)}`);
+          })
+          .finally(() => {
+            qaInFlightByProject.delete(qaProjId);
+          });
+      }
+    }
+  }
+
+  await tickOvernightMissionLifecycle(room, db, now).catch((err) =>
+    room.log.warn(`Overnight mission lifecycle tick failed: ${String(err)}`),
+  );
+
+  const lastPruneAt = Number(db.getMeta("last_retention_prune_at") ?? "0");
+  if (!Number.isFinite(lastPruneAt) || now - lastPruneAt >= 60 * 60_000) {
+    db.pruneOldOperationalRecords();
+    db.setMeta("last_retention_prune_at", String(now));
+  }
   publishSnapshot(room, db);
   return {
     recoveredTasks,

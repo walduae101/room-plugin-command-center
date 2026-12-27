@@ -15,19 +15,38 @@ function escapeXml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
+const UNSAFE_SVG_RE =
+  /<!\s*(?:DOCTYPE|ENTITY)\b|<\?(?!xml(?:\s|\?>))|<\s*\/?\s*(?!svg\b)[a-z0-9_-]+:[a-z0-9_-]+|<\s*\/?\s*(?:[a-z0-9_-]+:)?(?:script|foreignobject|iframe|object|embed|audio|video|image|feimage|handler|listener|discard|meta|link|base|a|style|use|animate|animatemotion|animatetransform|set)\b|(?:^|[\s"'/])on[a-z][a-z0-9_-]*\s*=|\s+xml:base\s*=|@import|expression\s*\(|javascript\s*:|vbscript\s*:|data\s*:|-moz-binding/i;
+
 export function sanitizeSvgMarkup(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed.toLowerCase().includes("<svg")) return null;
-  let cleaned = trimmed
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "")
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, "")
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/(?:href|xlink:href)\s*=\s*(?:"\s*(?:javascript|data:text\/html)[^"]*"|'\s*(?:javascript|data:text\/html)[^']*')/gi, "");
-  if (!/xmlns\s*=/i.test(cleaned)) {
-    cleaned = cleaned.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  const stripped = trimmed
+    .replace(/^\uFEFF/, "")
+    .replace(/<\?xml[\s\S]*?\?>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .trim();
+  if (!/^<svg[\s>]/i.test(stripped)) return null;
+  if (UNSAFE_SVG_RE.test(trimmed)) return null;
+  const hrefRe = /(?:^|\s)(?:[a-z0-9_-]+:)?(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  let m: RegExpExecArray | null;
+  while ((m = hrefRe.exec(trimmed)) !== null) {
+    const val = (m[1] ?? m[2] ?? "").trim();
+    if (/&#/.test(val) || (val.length > 0 && !val.startsWith("#"))) return null;
   }
-  return cleaned;
+  const urlCalls = trimmed.match(/url\s*\(([^)]*)\)/gi) ?? [];
+  const rawUrlCount = trimmed.match(/url\s*\(/gi)?.length ?? 0;
+  if (rawUrlCount !== urlCalls.length) return null;
+  for (const call of urlCalls) {
+    const inner = call
+      .slice(call.indexOf("(") + 1, -1)
+      .trim()
+      .replace(/^(['"])(.*)\1$/, "$2");
+    if (!inner.startsWith("#")) return null;
+  }
+  if (!/xmlns\s*=/i.test(trimmed)) {
+    return trimmed.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+  return trimmed;
 }
 
 export function toSvgDataUri(svg: string): string {

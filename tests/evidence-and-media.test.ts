@@ -11,7 +11,9 @@ import {
   buildEvidenceTextResponse,
   isPathWithinPolicy,
   isSafeAbsoluteLocalPath,
+  isSafeExternalWorkerArtifactPath,
   isSensitiveLocalFile,
+  mirrorExternalEvidenceFile,
   openOrRevealLocalAsset,
   parseByteRangeHeader,
 } from "../src/server/evidence-media";
@@ -177,5 +179,174 @@ describe("evidence-media security & HTTP 206 streaming", () => {
     const blockedOpen = await openOrRevealLocalAsset(outsideReport, true, process.platform, policy);
     expect(blockedOpen.ok).toBe(false);
     expect(blockedOpen.error).toContain("outside allowed project roots");
+  });
+
+  it("allows safe Cloudroom/Gemini artifact subtrees while strictly blocking secrets and databases", () => {
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\command-center\\references\\ref1.png",
+      ),
+    ).toBe(false);
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\command-center\\browser-evidence\\cap.jpg",
+      ),
+    ).toBe(false);
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\command-center\\evidence-cache\\evc_1234.png",
+      ),
+    ).toBe(false);
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Aryoon\\android\\qa\\home.png",
+      ),
+    ).toBe(false);
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gemini\\antigravity-cli\\brain\\7fe357ef-d06d-43cf-9e13-27cff064c8eb\\scratch\\a31\\api37-01-home.png",
+      ),
+    ).toBe(false);
+    expect(
+      isSafeExternalWorkerArtifactPath(
+        "C:\\Users\\PC\\.gemini\\antigravity-cli\\brain\\7fe357ef-d06d-43cf-9e13-27cff064c8eb\\scratch\\a31\\api37-01-home.png",
+      ),
+    ).toBe(true);
+
+    // Strictly blocked secrets/internals even inside allowed roots or subtrees
+    expect(
+      isSensitiveLocalFile("C:\\Users\\PC\\.gui-cloudroom\\plugins\\command-center\\data.db"),
+    ).toBe(true);
+    expect(isSensitiveLocalFile("C:\\Users\\PC\\.gui-cloudroom\\cloudroom.db")).toBe(true);
+    expect(isSensitiveLocalFile("C:\\Users\\PC\\.gemini\\antigravity\\mcp_config.json")).toBe(true);
+    expect(isSensitiveLocalFile("C:\\Users\\PC\\.gemini\\config\\auth.json")).toBe(true);
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gemini\\antigravity-cli\\brain\\7fe357ef-d06d-43cf-9e13-27cff064c8eb\\.system_generated\\logs\\transcript.jsonl",
+      ),
+    ).toBe(true);
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Aryoon\\.env",
+      ),
+    ).toBe(true);
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Aryoon\\.git\\config",
+      ),
+    ).toBe(true);
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Aryoon\\release.keystore",
+      ),
+    ).toBe(true);
+    expect(
+      isSensitiveLocalFile(
+        "C:\\Users\\PC\\.gemini\\antigravity-cli\\brain\\7fe357ef-d06d-43cf-9e13-27cff064c8eb\\scratch\\credentials.json",
+      ),
+    ).toBe(true);
+    expect(
+      isSafeExternalWorkerArtifactPath("C:\\Windows\\System32\\notepad.exe"),
+    ).toBe(false);
+  });
+
+  it("mirrors external evidence to evidence-cache, serves fallback after deletion, prunes LRU, and handles ETag 304", async () => {
+    const extDir = makeTmpDir();
+    const stableDir = makeTmpDir();
+    const cacheDir = makeTmpDir();
+
+    const extImg = path.join(extDir, "shot.png");
+    const stableImg = path.join(stableDir, "stable.png");
+    const bytes1 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const bytes2 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6, 5]);
+    fs.writeFileSync(extImg, bytes1);
+    fs.writeFileSync(stableImg, bytes1);
+
+    // Skips stable roots
+    expect(
+      await mirrorExternalEvidenceFile(stableImg, {
+        cacheRoot: cacheDir,
+        stableRoots: [stableDir],
+      }),
+    ).toBeNull();
+
+    // Mirrors external file
+    const cachedPath = await mirrorExternalEvidenceFile(extImg, {
+      cacheRoot: cacheDir,
+      stableRoots: [stableDir],
+    });
+    expect(cachedPath).toBeTruthy();
+    expect(fs.existsSync(cachedPath!)).toBe(true);
+
+    const policy = {
+      allowedRoots: [stableDir],
+      allowedExactFiles: [extImg],
+      evidenceCacheRoot: cacheDir,
+      stableRoots: [stableDir],
+    };
+
+    // ETag + 304 Not Modified on live file, then fresh 200 after overwrite
+    const firstRes = await buildEvidenceMediaResponse(
+      new Request("http://localhost/evidence-media"),
+      extImg,
+      policy,
+    );
+    expect(firstRes.status).toBe(200);
+    expect(firstRes.headers.get("cache-control")).toBe("private, no-cache");
+    const etag1 = firstRes.headers.get("etag");
+    expect(etag1).toBeTruthy();
+
+    const notModRes = await buildEvidenceMediaResponse(
+      new Request("http://localhost/evidence-media", {
+        headers: { "if-none-match": etag1! },
+      }),
+      extImg,
+      policy,
+    );
+    expect(notModRes.status).toBe(304);
+
+    fs.writeFileSync(extImg, bytes2);
+    const futureTime = new Date(Date.now() + 2_000);
+    fs.utimesSync(extImg, futureTime, futureTime);
+    const updatedRes = await buildEvidenceMediaResponse(
+      new Request("http://localhost/evidence-media", {
+        headers: { "if-none-match": etag1! },
+      }),
+      extImg,
+      policy,
+    );
+    expect(updatedRes.status).toBe(200);
+    expect(updatedRes.headers.get("etag")).not.toBe(etag1);
+
+    // Delete original external file -> still serves from evidence-cache!
+    fs.unlinkSync(extImg);
+    const fallbackRes = await buildEvidenceMediaResponse(
+      new Request("http://localhost/evidence-media"),
+      extImg,
+      policy,
+    );
+    expect(fallbackRes.status).toBe(200);
+    expect(fallbackRes.headers.get("x-cc-evidence-source")).toBe("cache");
+    expect((await fallbackRes.arrayBuffer()).byteLength).toBe(bytes1.length);
+
+    // LRU pruning evicts oldest when exceeding maxCacheBytes
+    const oldFile = path.join(extDir, "old.png");
+    const newFile = path.join(extDir, "new.png");
+    fs.writeFileSync(oldFile, Buffer.alloc(600, 1));
+    fs.writeFileSync(newFile, Buffer.alloc(600, 2));
+    const oldCache = await mirrorExternalEvidenceFile(oldFile, {
+      cacheRoot: cacheDir,
+      maxCacheBytes: 1_000,
+      pruneTargetBytes: 700,
+    });
+    const tOld = new Date(Date.now() - 100_000);
+    if (oldCache) fs.utimesSync(oldCache, tOld, tOld);
+    const newCache = await mirrorExternalEvidenceFile(newFile, {
+      cacheRoot: cacheDir,
+      maxCacheBytes: 1_000,
+      pruneTargetBytes: 700,
+    });
+    expect(newCache && fs.existsSync(newCache)).toBe(true);
+    expect(oldCache && fs.existsSync(oldCache)).toBe(false);
   });
 });

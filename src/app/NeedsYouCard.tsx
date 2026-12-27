@@ -3,16 +3,30 @@ import { useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../../server";
 import {
+  buildClientFallbackInteractionUiSpec,
   humanizeTechnicalText,
+  resolveTextDir,
   type EscalationItem,
+  type InteractionResponsePayload,
   type RiskLevel,
 } from "../shared/ui-model";
-import { applySnapshot } from "./store";
+import { ApprovalEvidenceView } from "./ApprovalEvidenceView";
+import { GenerativeInteractionRenderer } from "./GenerativeInteractionRenderer";
+import {
+  applySnapshot,
+  clearEscalationResolvedOptimistic,
+  markEscalationResolvedOptimistic,
+} from "./store";
 
 type NeedsYouCardProps = {
   escalation: EscalationItem;
   taskTitle: string;
   projectName?: string;
+  task?: Pick<
+    import("../shared/ui-model").TaskItem,
+    "id" | "projectId" | "criticVerdict" | "criticSummary" | "targetOutcome"
+  >;
+  evidence?: readonly import("../shared/ui-model").EvidenceItem[];
   locale: "ar" | "en";
   onInspectTask?: (taskId: string) => void;
 };
@@ -33,6 +47,8 @@ export function NeedsYouCard({
   escalation,
   taskTitle,
   projectName,
+  task,
+  evidence = [],
   locale,
   onInspectTask,
 }: NeedsYouCardProps) {
@@ -43,6 +59,8 @@ export function NeedsYouCard({
   const [researchBusy, setResearchBusy] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualDraft, setManualDraft] = useState("");
+  const [showEvidence, setShowEvidence] = useState(false);
+  const [genPayload, setGenPayload] = useState<InteractionResponsePayload | null>(null);
   const [elapsedSec, setElapsedSec] = useState(() =>
     escalation.researchStatus === "researching"
       ? Math.max(0, Math.floor((Date.now() - escalation.updatedAt) / 1000))
@@ -76,6 +94,7 @@ export function NeedsYouCard({
     label: string;
   }) => {
     setBusy(true);
+    markEscalationResolvedOptimistic(escalation.id, payload.label);
     try {
       const res = await rpc.call("applyEscalationChoice", {
         escalationId: escalation.id,
@@ -84,9 +103,10 @@ export function NeedsYouCard({
           : {}),
         ...(payload.choice ? { choice: payload.choice } : {}),
         ...(payload.manualGuidance ? { manualGuidance: payload.manualGuidance } : {}),
-        delayDispatchMs: 5000,
+        ...(genPayload ? { responsePayload: genPayload } : {}),
+        delayDispatchMs: 6500,
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       setManualDraft("");
       setManualOpen(false);
       toast.success(
@@ -98,10 +118,11 @@ export function NeedsYouCard({
           action: {
             label: ar ? "تراجع" : "Undo",
             onClick: () => {
+              clearEscalationResolvedOptimistic(escalation.id);
               void rpc
                 .call("undoEscalationChoice", { escalationId: escalation.id })
                 .then((undoRes) => {
-                  applySnapshot(undoRes.snapshot);
+                  applySnapshot(undoRes.snapshot, { source: "rpc" });
                   toast.info(ar ? "تم التراجع وإعادة البطاقة" : "Decision undone");
                 })
                 .catch(() =>
@@ -112,6 +133,11 @@ export function NeedsYouCard({
         },
       );
     } catch (err) {
+      clearEscalationResolvedOptimistic(escalation.id);
+      void rpc
+        .call("getBoardSnapshot", null)
+        .then((r) => applySnapshot(r.snapshot, { source: "rpc" }))
+        .catch(() => undefined);
       toast.error(String(err).slice(0, 100));
     } finally {
       setBusy(false);
@@ -183,12 +209,56 @@ export function NeedsYouCard({
       </div>
 
       <div className="cc-needs-body">
-        <h3 className="cc-item-title" dir={dir}>{taskTitle}</h3>
-        <p className="cc-needs-summary" dir={dir}>{summaryText}</p>
+        <h3 className="cc-item-title" dir={resolveTextDir(taskTitle, locale)}>{taskTitle}</h3>
+        <p className="cc-needs-summary" dir={resolveTextDir(summaryText, locale)}>{summaryText}</p>
         {whyText ? (
-          <p className="cc-item-notes" dir={dir}>{whyText}</p>
+          <p className="cc-item-notes" dir={resolveTextDir(whyText, locale)}>{whyText}</p>
         ) : null}
       </div>
+
+      {/* Adaptive Declarative Generative UI Blocks (Trusted Chrome keeps Top-3/Apply/Undo outside) */}
+      <GenerativeInteractionRenderer
+        spec={
+          escalation.uiSpec ??
+          buildClientFallbackInteractionUiSpec({
+            title: taskTitle,
+            summary: summaryText,
+            whyNeeded: whyText,
+            locale,
+          })
+        }
+        locale={locale}
+        hiddenBlockTypes={
+          hasSolutions
+            ? ["summary_header", "comparison_matrix", "step_timeline"]
+            : ["summary_header", "step_timeline"]
+        }
+        compact
+        disabled={busy}
+        onChangePayload={(p) => setGenPayload(p)}
+        onQuickReply={(val, label) =>
+          void applyChoice({ manualGuidance: val, label })
+        }
+      />
+
+      {showEvidence ? (
+        <div className="cc-needs-inline-evidence">
+          <ApprovalEvidenceView
+            task={
+              task ?? {
+                id: escalation.taskId,
+                projectId: escalation.projectId,
+                criticVerdict: "none",
+                criticSummary: escalation.plainSummary || escalation.obstacleSummary,
+                targetOutcome: escalation.obstacleSummary,
+              }
+            }
+            evidence={evidence}
+            locale={locale}
+            mode="card"
+          />
+        </div>
+      ) : null}
 
       {/* Live Research Progress + Skeletons (never shows a confusing disabled button) */}
       {isResearching ? (
@@ -361,6 +431,35 @@ export function NeedsYouCard({
         <button
           type="button"
           className="cc-btn cc-btn-sm"
+          disabled={busy}
+          onClick={() =>
+            void applyChoice({
+              manualGuidance: ar
+                ? "وفّر المالك الجهاز أو المورد المطلوب في المحادثة — أعد التحقق الآن وحدّث حالة التصعيد فوراً."
+                : "Owner provided the required device or resource — re-verify this task now and update escalation status immediately.",
+              label: ar ? "إعادة التحقق" : "Re-verify",
+            })
+          }
+        >
+          {ar ? "تم التوفير — أعد التحقق الآن" : "Resource ready — re-verify"}
+        </button>
+        <button
+          type="button"
+          className="cc-btn cc-btn-sm"
+          aria-expanded={showEvidence}
+          onClick={() => setShowEvidence((v) => !v)}
+        >
+          {showEvidence
+            ? ar
+              ? "إخفاء الأدلة"
+              : "Hide evidence"
+            : ar
+              ? "معاينة الأدلة"
+              : "Preview evidence"}
+        </button>
+        <button
+          type="button"
+          className="cc-btn cc-btn-sm"
           aria-expanded={manualOpen}
           onClick={() => setManualOpen((v) => !v)}
         >
@@ -394,39 +493,70 @@ export function NeedsYouCard({
         </form>
       ) : null}
 
-      {/* Collapsed Escalation Trail (Zero Noise by Default) */}
-      <details className="cc-calm-details">
-        <summary className="cc-calm-summary">
-          <span className="cc-calm-summary-text">
-            {ar ? (
-              <>
-                مسار التصعيد:{" "}
+      {/* Collapsed Escalation Trail (honest — only shows levels that actually participated) */}
+      {(() => {
+        const hasProjectGm = escalation.attempts.some((a) => a.level === "project_gm");
+        const hasExecutiveGm = escalation.attempts.some((a) => a.level === "executive_gm");
+        const trailNodes: Array<{ key: string; arLabel: string; enLabel: string; latin?: boolean }> = [
+          escalation.workerThreadId || hasProjectGm
+            ? { key: "origin", arLabel: "الوكيل", enLabel: "Worker" }
+            : { key: "origin", arLabel: "المراجعة", enLabel: "Review" },
+        ];
+        if (hasProjectGm) {
+          trailNodes.push({ key: "pgm", arLabel: "Project GM", enLabel: "Project GM", latin: true });
+        }
+        if (hasExecutiveGm) {
+          trailNodes.push({ key: "egm", arLabel: "Executive GM", enLabel: "Executive GM", latin: true });
+        }
+        trailNodes.push({ key: "owner", arLabel: "أنت", enLabel: "You" });
+
+        return (
+          <details className="cc-calm-details">
+            <summary className="cc-calm-summary">
+              <span className="cc-calm-summary-text">
+                {ar ? "مسار التصعيد: " : "Trail: "}
                 <span className="cc-trail-strip">
-                  الوكيل ← <bdi>Project GM</bdi> ← <bdi>Executive GM</bdi> ← أنت
+                  {trailNodes.map((node, idx) => (
+                    <span key={node.key}>
+                      {idx > 0 ? (ar ? " ← " : " -> ") : null}
+                      {node.latin ? <bdi>{node.arLabel}</bdi> : ar ? node.arLabel : node.enLabel}
+                    </span>
+                  ))}
                 </span>
-              </>
-            ) : (
-              <>
-                Trail:{" "}
-                <span className="cc-trail-strip">
-                  Worker -&gt; Project GM -&gt; Executive GM -&gt; You
-                </span>
-              </>
-            )}
-          </span>
-        </summary>
+              </span>
+            </summary>
         <div className="cc-calm-details-body">
           {escalation.attempts.length === 0 ? (
             <p className="cc-empty-inline">
               {ar ? "لا توجد محاولات مسجّلة." : "No recorded attempts."}
             </p>
           ) : (
-            escalation.attempts.map((att, idx) => (
-              <div key={idx} className="cc-feed-row">
-                <span className="cc-meta-chip">{att.level}</span>
-                <span className="cc-subtask-title" dir={dir}>{att.summary}</span>
-              </div>
-            ))
+            escalation.attempts.map((att, idx) => {
+              const levelLabel =
+                att.level === "project_gm"
+                  ? ar
+                    ? "مدير المشروع"
+                    : "Project GM"
+                  : att.level === "executive_gm"
+                    ? ar
+                      ? "المدير التنفيذي"
+                      : "Executive GM"
+                    : att.level === "research_advisor"
+                      ? ar
+                        ? "مستشار البحث"
+                        : "Research Advisor"
+                      : att.level === "owner"
+                        ? ar
+                          ? "أنت"
+                          : "Owner"
+                        : att.level;
+              return (
+                <div key={idx} className="cc-feed-row">
+                  <span className="cc-meta-chip">{levelLabel}</span>
+                  <span className="cc-subtask-title" dir={dir}>{att.summary}</span>
+                </div>
+              );
+            })
           )}
           {escalation.rawDetails ? (
             <details className="cc-tech-evidence-details">
@@ -438,6 +568,8 @@ export function NeedsYouCard({
           ) : null}
         </div>
       </details>
+        );
+      })()}
     </article>
   );
 }

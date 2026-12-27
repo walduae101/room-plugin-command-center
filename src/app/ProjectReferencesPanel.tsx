@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { UrlLink, useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../../server";
@@ -30,6 +31,21 @@ const BLOCKED_EXTS = new Set([
   ".lnk",
   ".reg",
   ".hta",
+  ".url",
+  ".wsf",
+  ".wsh",
+  ".jse",
+  ".js",
+  ".chm",
+  ".msc",
+  ".cpl",
+  ".jar",
+  ".iso",
+  ".img",
+  ".vhd",
+  ".vhdx",
+  ".html",
+  ".htm",
 ]);
 
 function getExt(name: string): string {
@@ -77,6 +93,9 @@ export function ProjectReferencesPanel({
   const [uploading, setUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [lightbox, setLightbox] = useState<ProjectReferenceImage | null>(null);
+  const [failedRefIds, setFailedRefIds] = useState<Record<string, boolean>>({});
+  const [refRetryById, setRefRetryById] = useState<Record<string, number>>({});
+  const [lightboxZoomed, setLightboxZoomed] = useState(false);
 
   const [addMode, setAddMode] = useState<"none" | "link" | "note">("none");
   const [linkUrls, setLinkUrls] = useState("");
@@ -86,13 +105,39 @@ export function ProjectReferencesPanel({
   const [savingInline, setSavingInline] = useState(false);
 
   useEffect(() => {
+    setFailedRefIds({});
+    setRefRetryById({});
+    setLightbox(null);
+    setLightboxZoomed(false);
+  }, [projectId]);
+
+  useEffect(() => {
     if (!lightbox) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLightbox(null);
+      if (e.key === "Escape") {
+        setLightbox(null);
+        setLightboxZoomed(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [lightbox]);
+
+  const refImageSrc = (img: ProjectReferenceImage) => {
+    const base = buildPreviewImageUrl(img.filePath);
+    const retry = refRetryById[img.id] ?? 0;
+    return retry > 0 ? `${base}&r=${retry}` : base;
+  };
+
+  const handleRetryRef = (id: string) => {
+    setFailedRefIds((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setRefRetryById((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+  };
 
   const handleFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -374,37 +419,61 @@ export function ProjectReferencesPanel({
         <div className="cc-section-block">
           {imageRefs.length > 0 ? (
             <div className="cc-ref-grid">
-              {imageRefs.map((img) => (
-                <div key={img.id} className="cc-ref-card">
-                  <img
-                    src={buildPreviewImageUrl(img.filePath)}
-                    alt={img.label}
-                    className="cc-ref-thumb"
-                  />
-                  <div className="cc-ref-meta">
-                    <span className="cc-ref-label" title={img.label} dir="auto">
-                      {img.label}
-                    </span>
-                    <div className="cc-ref-actions">
-                      <button
-                        type="button"
-                        className="cc-btn cc-btn-sm cc-ref-action-btn"
-                        onClick={() => setLightbox(img)}
-                      >
-                        {ar ? "تكبير" : "View"}
-                      </button>
-                      <button
-                        type="button"
-                        className="cc-btn cc-btn-sm cc-btn-danger cc-ref-action-btn"
-                        aria-label={ar ? `حذف ${img.label}` : `Remove ${img.label}`}
-                        onClick={() => void handleDelete(img.id)}
-                      >
-                        ×
-                      </button>
+              {imageRefs.map((img) => {
+                const isBroken = Boolean(failedRefIds[img.id]);
+                return (
+                  <div key={img.id} className="cc-ref-card">
+                    {isBroken ? (
+                      <div className="cc-ref-thumb-fallback" role="status">
+                        <span className="cc-ev-fallback-title">
+                          {ar ? "تعذّر عرض الصورة" : "Image unavailable"}
+                        </span>
+                        <button
+                          type="button"
+                          className="cc-btn cc-btn-sm cc-ev-mini-btn"
+                          onClick={() => handleRetryRef(img.id)}
+                        >
+                          {ar ? "إعادة المحاولة" : "Retry"}
+                        </button>
+                      </div>
+                    ) : (
+                      <img
+                        src={refImageSrc(img)}
+                        alt={img.label}
+                        className="cc-ref-thumb"
+                        onError={() =>
+                          setFailedRefIds((prev) => ({ ...prev, [img.id]: true }))
+                        }
+                      />
+                    )}
+                    <div className="cc-ref-meta">
+                      <span className="cc-ref-label" title={img.label} dir="auto">
+                        {img.label}
+                      </span>
+                      <div className="cc-ref-actions">
+                        <button
+                          type="button"
+                          className="cc-btn cc-btn-sm cc-ref-action-btn"
+                          onClick={() => {
+                            setLightboxZoomed(false);
+                            setLightbox(img);
+                          }}
+                        >
+                          {ar ? "تكبير" : "View"}
+                        </button>
+                        <button
+                          type="button"
+                          className="cc-btn cc-btn-sm cc-btn-danger cc-ref-action-btn"
+                          aria-label={ar ? `حذف ${img.label}` : `Remove ${img.label}`}
+                          onClick={() => void handleDelete(img.id)}
+                        >
+                          ×
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : null}
 
@@ -525,43 +594,105 @@ export function ProjectReferencesPanel({
         </div>
       )}
 
-      {lightbox ? (
-        <div
-          className="cc-lightbox-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={lightbox.label}
-          onClick={() => setLightbox(null)}
-        >
-          <div className="cc-lightbox-dialog" onClick={(e) => e.stopPropagation()}>
-            <div className="cc-row-between">
-              <strong className="cc-card-title" dir="auto">{lightbox.label}</strong>
-              <button
-                type="button"
-                className="cc-btn cc-btn-sm cc-lightbox-close"
-                onClick={() => setLightbox(null)}
+      {(() => {
+        if (!lightbox) return null;
+        const isBroken = Boolean(failedRefIds[lightbox.id]);
+        const node = (
+          <div
+            className="cc-lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={lightbox.label}
+            dir={ar ? "rtl" : "ltr"}
+            onClick={() => {
+              setLightbox(null);
+              setLightboxZoomed(false);
+            }}
+          >
+            <div
+              className="cc-lightbox-dialog cc-lightbox-dialog-wide"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="cc-row-between">
+                <strong className="cc-card-title" dir="auto">{lightbox.label}</strong>
+                <div className="cc-row-actions">
+                  {!isBroken ? (
+                    <button
+                      type="button"
+                      className="cc-btn cc-btn-sm"
+                      aria-pressed={lightboxZoomed}
+                      onClick={() => setLightboxZoomed((z) => !z)}
+                    >
+                      {lightboxZoomed
+                        ? ar
+                          ? "ملاءمة للشاشة"
+                          : "Fit screen"
+                        : "100%"}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="cc-btn cc-btn-sm cc-lightbox-close"
+                    onClick={() => {
+                      setLightbox(null);
+                      setLightboxZoomed(false);
+                    }}
+                  >
+                    {ar ? "إغلاق" : "Close"}
+                  </button>
+                </div>
+              </div>
+              <div
+                className={
+                  lightboxZoomed
+                    ? "cc-lightbox-stage cc-lightbox-stage-zoomed"
+                    : "cc-lightbox-stage"
+                }
               >
-                {ar ? "إغلاق" : "Close"}
-              </button>
-            </div>
-            <img
-              src={buildPreviewImageUrl(lightbox.filePath)}
-              alt={lightbox.label}
-              className="cc-lightbox-img"
-            />
-            <div className="cc-row-between">
-              <span className="cc-meta-chip">{lightbox.mimeType}</span>
-              <button
-                type="button"
-                className="cc-btn cc-btn-sm cc-btn-danger"
-                onClick={() => void handleDelete(lightbox.id)}
-              >
-                {ar ? "حذف المرجع" : "Delete reference"}
-              </button>
+                {isBroken ? (
+                  <div className="cc-lightbox-fallback" role="status">
+                    <span className="cc-ev-fallback-title">
+                      {ar ? "تعذّر عرض الصورة المرجعية" : "Reference image unavailable"}
+                    </span>
+                    <button
+                      type="button"
+                      className="cc-btn cc-btn-sm cc-ev-mini-btn"
+                      onClick={() => handleRetryRef(lightbox.id)}
+                    >
+                      {ar ? "إعادة المحاولة" : "Retry"}
+                    </button>
+                  </div>
+                ) : (
+                  <img
+                    src={refImageSrc(lightbox)}
+                    alt={lightbox.label}
+                    className={
+                      lightboxZoomed
+                        ? "cc-lightbox-img cc-lightbox-img-zoomed"
+                        : "cc-lightbox-img"
+                    }
+                    onClick={() => setLightboxZoomed((z) => !z)}
+                    onError={() =>
+                      setFailedRefIds((prev) => ({ ...prev, [lightbox.id]: true }))
+                    }
+                  />
+                )}
+              </div>
+              <div className="cc-row-between">
+                <span className="cc-meta-chip">{lightbox.mimeType}</span>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm cc-btn-danger"
+                  onClick={() => void handleDelete(lightbox.id)}
+                >
+                  {ar ? "حذف المرجع" : "Delete reference"}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      ) : null}
+        );
+        return typeof document !== "undefined" ? createPortal(node, document.body) : node;
+      })()}
     </div>
   );
 }

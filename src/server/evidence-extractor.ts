@@ -7,23 +7,28 @@ import type {
   EvidenceAttachmentKind,
 } from "../shared/ui-model";
 import type { CommandCenterDb } from "./db";
+import { redactSensitiveText } from "./redaction";
 import {
   IMAGE_EXTENSIONS,
   MEDIA_MIME_TYPES,
   TEXT_REPORT_EXTENSIONS,
   VIDEO_EXTENSIONS,
   extractFileExtension,
+  isPathWithinPolicy,
   isSafeAbsoluteLocalPath,
+  isSafeExternalWorkerArtifactPath,
+  isSensitiveLocalFile,
 } from "./evidence-media";
 
 const KNOWN_ASSET_EXT_RE =
-  /\.(?:png|jpe?g|webp|gif|svg|ico|mp4|webm|mov|m4v|ogv|apk|aab|zip|7z|tar\.gz|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)$/i;
+  /\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|apk|aab|zip|7z|tar\.gz|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)$/i;
 
 const MD_IMAGE_RE = /!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))\)/g;
 const MD_LINK_RE = /(?<!!)\[([^\]]+)\]\((?:<([^>]+)>|([^)\s]+))\)/g;
-const ABS_WIN_PATH_RE = /[A-Za-z]:[\\/][^\s"'`<>()[\]{}|,;]+?\.(?:png|jpe?g|webp|gif|svg|ico|mp4|webm|mov|m4v|ogv|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)/gi;
+const ABS_WIN_PATH_RE = /[A-Za-z]:[\\/][^\s"'`<>()[\]{}|,;]+?\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)/gi;
+const ABS_POSIX_PATH_RE = /\/(?:Users|home|tmp|var|private|opt|srv|mnt)\/[^\s"'`<>()[\]{}|,;]+?\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)/gi;
 const REL_CONTEXT_DIR_RE = /(?:^|[\s(`])((?:\.?[A-Za-z0-9_-]+[\\/])+(?:[A-Za-z0-9._-]+[\\/])+)/g;
-const REL_FILE_RE = /(?:^|[\s(`"'،,:])([A-Za-z0-9._-]+(?:[\\/][A-Za-z0-9._-]+)*\.(?:png|jpe?g|webp|gif|svg|ico|mp4|webm|mov|m4v|ogv|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt))(?=$|[\s)`"',.;:،])/gi;
+const REL_FILE_RE = /(?:^|[\s(`"'،,:])([A-Za-z0-9._-]+(?:[\\/][A-Za-z0-9._-]+)*\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt))(?=$|[\s)`"',.;:،])/gi;
 
 const CAVEAT_RE =
   /\b(HOLD|warning|caveat|not tested|simulation only|mock|untested|limitation|blocked|disabled)\b|تحذير|محاكاة|دون أجهزة فعلية|لم يُختبر|غير مكتمل|معطّل|معطلة|توقف|موقوف/i;
@@ -58,12 +63,14 @@ function cleanTarget(raw: string): string {
 function tryResolveLocalFile(
   candidate: string,
   roots: readonly string[],
+  opts?: { allowSafeExternal?: boolean },
 ): { realPath: string; sizeBytes: number } | null {
   const cleaned = cleanTarget(candidate);
   if (!cleaned || cleaned.includes("\0") || /^https?:\/\//i.test(cleaned)) return null;
 
+  const isAbs = isSafeAbsoluteLocalPath(cleaned);
   const probes: string[] = [];
-  if (isSafeAbsoluteLocalPath(cleaned)) {
+  if (isAbs) {
     probes.push(cleaned);
   } else if (!cleaned.startsWith("/") && !cleaned.startsWith("\\") && !cleaned.includes("..")) {
     for (const root of roots) {
@@ -80,6 +87,14 @@ function tryResolveLocalFile(
         : path.normalize(probe);
       if (!fs.existsSync(normalized)) continue;
       const realPath = fs.realpathSync(normalized);
+      if (isSensitiveLocalFile(realPath)) continue;
+      const withinRoots = roots.length > 0 && isPathWithinPolicy(realPath, { allowedRoots: roots });
+      const safeExternal = Boolean(
+        isAbs && opts?.allowSafeExternal && isSafeExternalWorkerArtifactPath(realPath),
+      );
+      if (!withinRoots && !safeExternal) {
+        continue;
+      }
       const st = fs.statSync(realPath);
       if (st.isFile()) {
         return { realPath, sizeBytes: st.size };
@@ -158,7 +173,9 @@ export function extractAttachmentsFromText(
       return;
     }
 
-    const resolved = tryResolveLocalFile(target, roots);
+    const resolved = tryResolveLocalFile(target, roots, {
+      allowSafeExternal: isSafeAbsoluteLocalPath(target),
+    });
     if (!resolved) {
       // Keep explicit Markdown links/images pointing to absolute local paths even if
       // temporarily unverified on disk? No — only show real existing local files
@@ -196,6 +213,12 @@ export function extractAttachmentsFromText(
 
   ABS_WIN_PATH_RE.lastIndex = 0;
   while ((m = ABS_WIN_PATH_RE.exec(text)) !== null) {
+    const p = m[0] ?? "";
+    register(path.basename(p), p, false);
+  }
+
+  ABS_POSIX_PATH_RE.lastIndex = 0;
+  while ((m = ABS_POSIX_PATH_RE.exec(text)) !== null) {
     const p = m[0] ?? "";
     register(path.basename(p), p, false);
   }
@@ -316,6 +339,27 @@ export function extractHighlightsAndCaveats(
   return { highlights, caveats };
 }
 
+const APPROVAL_SDK_TIMEOUT_MS = 3_500;
+
+async function withSoftTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  fallback: T,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise.catch(() => fallback),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 /**
  * Builds a complete, live ApprovalPackage for any task (including historical tasks
  * created before v5.1 structured attachments).
@@ -329,31 +373,76 @@ export async function buildTaskApprovalPackage(
   if (!task) throw new Error(`Task not found: ${taskId}`);
   const project = db.getProject(task.projectId);
   const evidence = db.listEvidenceForTask(task.id);
-  const snap = db.getSnapshot();
-  const subtasks = snap.subtasks.filter((s) => s.taskId === task.id);
+  const subtasks = db.listSubtasksForTask(task.id);
 
-  let projectRoot = project?.sourcePath ?? null;
-  if (!projectRoot && typeof room.sdk.projects.get === "function") {
-    try {
-      const p = await room.sdk.projects.get({ projectId: task.projectId });
-      const src =
-        p.sources?.find((s) => s.isDefault && typeof s.path === "string") ??
-        p.sources?.find((s) => typeof s.path === "string");
-      projectRoot = src?.path ?? null;
-    } catch {
-      projectRoot = null;
-    }
-  }
+  const projectRootPromise =
+    !project?.sourcePath && typeof room.sdk.projects.get === "function"
+      ? withSoftTimeout(
+          room.sdk.projects.get({ projectId: task.projectId }).then((p) => {
+            const src =
+              p.sources?.find((s) => s.isDefault && typeof s.path === "string") ??
+              p.sources?.find((s) => typeof s.path === "string");
+            return src?.path ?? null;
+          }),
+          APPROVAL_SDK_TIMEOUT_MS,
+          null,
+        )
+      : Promise.resolve(project?.sourcePath ?? null);
 
-  let workerReply = "";
-  if (task.activeThreadId && typeof room.sdk.threads.output === "function") {
-    try {
-      const out = await room.sdk.threads.output({ threadId: task.activeThreadId });
-      workerReply = (out?.output ?? "").trim();
-    } catch {
-      workerReply = "";
-    }
-  }
+  const workerReplyPromise =
+    task.activeThreadId && typeof room.sdk.threads.output === "function"
+      ? withSoftTimeout(
+          room.sdk.threads
+            .output({ threadId: task.activeThreadId })
+            .then((out) => (out?.output ?? "").trim()),
+          APPROVAL_SDK_TIMEOUT_MS,
+          "",
+        )
+      : Promise.resolve("");
+
+  const diffSummaryPromise: Promise<ApprovalPackage["diffSummary"]> =
+    task.environmentId && typeof room.sdk.environments.diffFiles === "function"
+      ? withSoftTimeout(
+          room.sdk.environments
+            .diffFiles({
+              environmentId: task.environmentId,
+              target: "uncommitted",
+            })
+            .then((diff) =>
+              "files" in diff && Array.isArray(diff.files)
+                ? {
+                    fileCount: diff.files.length,
+                    additions: diff.files.reduce((acc, f) => acc + (f.additions ?? 0), 0),
+                    deletions: diff.files.reduce((acc, f) => acc + (f.deletions ?? 0), 0),
+                  }
+                : null,
+            ),
+          APPROVAL_SDK_TIMEOUT_MS,
+          null,
+        )
+      : Promise.resolve(null);
+
+  const worktreeRootPromise =
+    task.environmentId && typeof room.sdk.environments?.get === "function"
+      ? withSoftTimeout(
+          room.sdk.environments
+            .get({ environmentId: task.environmentId })
+            .then((env) =>
+              env && typeof env === "object" && typeof (env as { path?: unknown }).path === "string"
+                ? (env as { path: string }).path
+                : null,
+            ),
+          APPROVAL_SDK_TIMEOUT_MS,
+          null,
+        )
+      : Promise.resolve(null);
+
+  const [projectRoot, worktreeRoot, workerReply, diffSummary] = await Promise.all([
+    projectRootPromise,
+    worktreeRootPromise,
+    workerReplyPromise,
+    diffSummaryPromise,
+  ]);
 
   const combinedText = [
     workerReply,
@@ -364,8 +453,29 @@ export async function buildTaskApprovalPackage(
 
   const extractedAttachments = extractAttachmentsFromText(combinedText, {
     projectRoot,
+    worktreeRoot,
   });
-  const explicitAttachments = evidence.flatMap((e) => e.attachments ?? []);
+  const resolveRoots = [worktreeRoot, projectRoot].filter(
+    (r): r is string => Boolean(r && isSafeAbsoluteLocalPath(r)),
+  );
+  const explicitAttachments = evidence.flatMap((e) => e.attachments ?? []).map((att) => {
+    if (!att.path) return att;
+    const rawPath = att.path.trim();
+    if (!rawPath) return att;
+    if (isSafeAbsoluteLocalPath(rawPath)) {
+      const normalizedAbs = /^[A-Za-z]:[\\/]/.test(rawPath)
+        ? path.win32.normalize(rawPath.replaceAll("/", "\\"))
+        : path.normalize(rawPath);
+      return normalizedAbs === att.path ? att : { ...att, path: normalizedAbs };
+    }
+    const resolved = tryResolveLocalFile(rawPath, resolveRoots);
+    if (!resolved) return att;
+    return {
+      ...att,
+      path: resolved.realPath,
+      sizeBytes: att.sizeBytes ?? resolved.sizeBytes,
+    };
+  });
   const attachments = mergeAttachments(explicitAttachments, extractedAttachments);
 
   const autoNotes = extractHighlightsAndCaveats(
@@ -377,25 +487,6 @@ export async function buildTaskApprovalPackage(
 
   const highlights = [...new Set([...explicitHighlights, ...autoNotes.highlights])].slice(0, 8);
   const caveats = [...new Set([...explicitCaveats, ...autoNotes.caveats])].slice(0, 6);
-
-  let diffSummary: ApprovalPackage["diffSummary"] = null;
-  if (task.environmentId && typeof room.sdk.environments.diffFiles === "function") {
-    try {
-      const diff = await room.sdk.environments.diffFiles({
-        environmentId: task.environmentId,
-        target: "uncommitted",
-      });
-      if ("files" in diff && Array.isArray(diff.files)) {
-        diffSummary = {
-          fileCount: diff.files.length,
-          additions: diff.files.reduce((acc, f) => acc + (f.additions ?? 0), 0),
-          deletions: diff.files.reduce((acc, f) => acc + (f.deletions ?? 0), 0),
-        };
-      }
-    } catch {
-      diffSummary = null;
-    }
-  }
 
   const summary =
     task.criticSummary ||
@@ -412,7 +503,7 @@ export async function buildTaskApprovalPackage(
     highlights,
     caveats,
     attachments,
-    workerReplyExcerpt: workerReply.slice(0, 1600),
+    workerReplyExcerpt: redactSensitiveText(workerReply).slice(0, 1600),
     diffSummary,
     subtaskCounts: {
       done: subtasks.filter((s) => s.status === "done").length,

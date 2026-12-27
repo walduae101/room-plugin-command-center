@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
@@ -7,7 +8,10 @@ import {
   type RiskLevel,
 } from "../shared/model";
 import type { CommandCenterDb } from "./db";
-import { isSensitiveLocalFile } from "./evidence-media";
+import { isPathWithinPolicy, isSafeAbsoluteLocalPath, isSensitiveLocalFile } from "./evidence-media";
+import { redactSensitiveText } from "./redaction";
+import { formatProjectMemoryForPrompt } from "./project-memory";
+import { detectProjectVerifyCommands } from "./verification-harness";
 
 const TEXT_EXCERPT_EXTENSIONS = new Set([
   ".md",
@@ -59,6 +63,14 @@ const BOOTSTRAP_PLAN_SCHEMA = {
                   enum: ["low", "medium", "high", "critical"],
                 },
                 seatId: { type: "string" },
+                dependsOnTitles: {
+                  type: "array",
+                  items: { type: "string" },
+                },
+                ownedPaths: {
+                  type: "array",
+                  items: { type: "string" },
+                },
                 subtasks: {
                   type: "array",
                   items: { type: "string" },
@@ -75,15 +87,21 @@ const BOOTSTRAP_PLAN_SCHEMA = {
   required: ["milestones"],
 } as const;
 
-function readSafeExcerpt(filePath: string, maxChars = 2000): string {
+function readSafeExcerpt(filePath: string, maxChars = 2000, allowedRoot?: string | null): string {
   if (!filePath || isSensitiveLocalFile(filePath)) return "";
   const ext = path.extname(filePath).toLowerCase();
   if (!TEXT_EXCERPT_EXTENSIONS.has(ext)) return "";
   try {
-    if (!fs.existsSync(filePath)) return "";
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size === 0 || stat.size > 512 * 1024) return "";
-    const raw = fs.readFileSync(filePath, "utf8");
+    const lst = fs.lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return "";
+    const realFile = fs.realpathSync(filePath);
+    if (isSensitiveLocalFile(realFile)) return "";
+    if (allowedRoot) {
+      const realRoot = fs.realpathSync(allowedRoot);
+      if (!isPathWithinPolicy(realFile, { allowedRoots: [realRoot] })) return "";
+    }
+    if (lst.size === 0 || lst.size > 512 * 1024) return "";
+    const raw = redactSensitiveText(fs.readFileSync(realFile, "utf8"));
     const trimmed = raw.trim();
     if (!trimmed) return "";
     return trimmed.length > maxChars
@@ -187,15 +205,20 @@ export async function enhanceGoalWithAi(
   }
 
   const refBlock = formatProjectReferencesForPrompt(refs, { includeTextExcerpts: true });
+  const memoryBlock = formatProjectMemoryForPrompt(db.getProjectMemory(input.projectId), {
+    maxChars: 2400,
+  });
   const prompt = [
     `Rewrite and clarify this project goal into a crisp, actionable, multiline specification in ${ar ? "Arabic using ONLY Western digits 0-9" : "English using Western digits 0-9"}.`,
     "Rules:",
     "- Preserve EVERY explicit requirement, constraint, platform, and reference mentioned by the user.",
     "- Do NOT invent unrelated features, timelines, metrics, or marketing fluff.",
+    "- Do NOT propose rebuilding or overwriting features already achieved in Project Memory; respect all user preferences and Do Not Break constraints.",
     "- Structure cleanly with short sections/bullets (Objective, Key Deliverables, Constraints & References).",
     "- Keep it concise and practical (max 1800 characters).",
     `Project: ${project?.name ?? input.projectId}`,
     `Raw goal:\n${cleanedRaw}`,
+    memoryBlock,
     refBlock ? `Attached project references:\n${refBlock}` : "",
     topFiles.length > 0 ? `Top-level repo paths:\n${topFiles.join(", ")}` : "",
   ]
@@ -236,6 +259,8 @@ type PlannedTaskDraft = {
   targetOutcome: string;
   riskLevel: RiskLevel;
   seatId?: string;
+  dependsOnTitles?: string[];
+  ownedPaths?: string[];
   subtasks: string[];
 };
 
@@ -307,6 +332,9 @@ function buildFallbackPlan(goal: string, ar: boolean): PlannedMilestoneDraft[] {
           targetOutcome: goal.slice(0, 240),
           riskLevel: "medium",
           seatId: "seat_builder",
+          dependsOnTitles: [
+            ar ? "تحليل الهدف وتحديد نطاق التنفيذ" : "Analyze goal & define execution scope",
+          ],
           subtasks: ar
             ? [
                 "تطبيق التعديلات البرمجية الأساسية",
@@ -326,6 +354,9 @@ function buildFallbackPlan(goal: string, ar: boolean): PlannedMilestoneDraft[] {
             : "Confirm final deliverable works cleanly with factual evidence",
           riskLevel: "low",
           seatId: "seat_qa",
+          dependsOnTitles: [
+            ar ? "تنفيذ المتطلبات الأساسية للهدف" : "Implement core goal deliverables",
+          ],
           subtasks: ar
             ? [
                 "تشغيل الفحوص الشاملة ومراجعة الجودة",
@@ -384,6 +415,9 @@ export async function bootstrapGoalPlan(
   const aiComplete = room.experimental_aiServices?.complete;
   if (typeof aiComplete === "function") {
     const refBlock = formatProjectReferencesForPrompt(refs, { includeTextExcerpts: true });
+    const memoryBlock = formatProjectMemoryForPrompt(db.getProjectMemory(input.projectId), {
+      maxChars: 2400,
+    });
     const protectedTasks = existingTasks.filter(
       (t) => t.stage === "done" || t.stage === "doing" || t.stage === "review",
     );
@@ -395,9 +429,11 @@ export async function bootstrapGoalPlan(
         [...activeSeatIds].join(", ") +
         ").",
       "- Do NOT duplicate any already completed, active, or in-review task listed below.",
+      "- Do NOT propose rebuilding or overwriting features listed under Already Achieved in Project Memory; respect all User Preferences and Do Not Break constraints; only plan incremental remaining work.",
       "- Keep titles concise and outcomes measurable.",
       `Project: ${project.name}`,
       `Goal:\n${cleanGoal}`,
+      memoryBlock,
       refBlock ? `Project references:\n${refBlock}` : "",
       protectedTasks.length > 0
         ? `Existing completed/active tasks (DO NOT recreate or alter):\n${protectedTasks.map((t) => `- [${t.stage}] ${t.title}`).join("\n")}`
@@ -445,6 +481,18 @@ export async function bootstrapGoalPlan(
                         typeof to.seatId === "string" && activeSeatIds.has(to.seatId)
                           ? to.seatId
                           : undefined,
+                      dependsOnTitles: Array.isArray(to.dependsOnTitles)
+                        ? to.dependsOnTitles
+                            .map((d) => String(d ?? "").trim())
+                            .filter(Boolean)
+                            .slice(0, 8)
+                        : undefined,
+                      ownedPaths: Array.isArray(to.ownedPaths)
+                        ? to.ownedPaths
+                            .map((p) => String(p ?? "").trim().slice(0, 240))
+                            .filter(Boolean)
+                            .slice(0, 12)
+                        : undefined,
                       subtasks,
                     };
                   })
@@ -487,11 +535,25 @@ export async function bootstrapGoalPlan(
     existingTasks.map((t) => t.title.trim().toLowerCase()),
   );
 
+  if (!project.verifyCommands || project.verifyCommands.length === 0) {
+    const detected = detectProjectVerifyCommands(project.sourcePath);
+    if (detected.length > 0) {
+      db.updateProjectProfile({
+        projectId: input.projectId,
+        verifyCommands: detected,
+      });
+    }
+  }
+
   let createdMilestones = 0;
   let createdTasks = 0;
   let createdSubtasks = 0;
   const updatedTasks = 0;
   let totalTasksPlanned = 0;
+  const createdTaskIdByTitle = new Map<string, string>(
+    existingTasks.map((t) => [t.title.trim().toLowerCase(), t.id]),
+  );
+  const pendingDeps: Array<{ taskId: string; depTitles: string[] }> = [];
 
   for (const [mIdx, msDraft] of plannedMilestones.entries()) {
     if (totalTasksPlanned >= 8) break;
@@ -528,8 +590,13 @@ export async function bootstrapGoalPlan(
         ownerKind: "agent",
         useSwarm: project.useSwarmByDefault,
         riskLevel: tDraft.riskLevel,
+        ownedPaths: tDraft.ownedPaths,
       });
       existingTaskTitles.add(tKey);
+      createdTaskIdByTitle.set(tKey, task.id);
+      if (tDraft.dependsOnTitles && tDraft.dependsOnTitles.length > 0) {
+        pendingDeps.push({ taskId: task.id, depTitles: tDraft.dependsOnTitles });
+      }
       createdTasks += 1;
       totalTasksPlanned += 1;
 
@@ -550,6 +617,19 @@ export async function bootstrapGoalPlan(
     }
   }
 
+  for (const item of pendingDeps) {
+    const depIds = item.depTitles
+      .map((title) => createdTaskIdByTitle.get(title.trim().toLowerCase()))
+      .filter((id): id is string => Boolean(id) && id !== item.taskId);
+    if (depIds.length > 0) {
+      try {
+        db.setTaskDependencies(item.taskId, depIds);
+      } catch {
+        // Ignore cyclic or duplicate deps.
+      }
+    }
+  }
+
   if (createdMilestones > 0 || createdTasks > 0 || createdSubtasks > 0) {
     db.logActivity({
       projectId: input.projectId,
@@ -566,5 +646,140 @@ export async function bootstrapGoalPlan(
     createdSubtasks,
     updatedTasks,
     usedAi,
+  };
+}
+
+function readLocalTextHead(filePath: string, maxChars = 1200): string {
+  try {
+    if (!isSafeAbsoluteLocalPath(filePath) || isSensitiveLocalFile(filePath)) return "";
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) return "";
+    const raw = fs.readFileSync(filePath, "utf8");
+    return redactSensitiveText(raw.slice(0, maxChars)).trim();
+  } catch {
+    return "";
+  }
+}
+
+function readRecentGitLog(cwd: string): Promise<string[]> {
+  return new Promise((resolve) => {
+    try {
+      if (!isSafeAbsoluteLocalPath(cwd) || !fs.existsSync(path.join(cwd, ".git"))) {
+        resolve([]);
+        return;
+      }
+      execFile(
+        "git",
+        ["log", "-n", "8", "--pretty=format:%h %s"],
+        { cwd, timeout: 4000, windowsHide: true, maxBuffer: 256 * 1024 },
+        (err, stdout) => {
+          if (err) {
+            resolve([]);
+            return;
+          }
+          const lines = String(stdout ?? "")
+            .split(/\r?\n/)
+            .map((l) => redactSensitiveText(l.trim()).slice(0, 140))
+            .filter(Boolean)
+            .slice(0, 8);
+          resolve(lines);
+        },
+      );
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+/**
+ * Inspects a dormant/goalless project's local metadata (README, manifest, top-level
+ * layout, recent Git commits) safely and builds a concise bilingual Quick-Ignite pitch
+ * ready to send straight into the Golden Executive GM boardroom.
+ */
+export async function buildQuickIgnitePitch(
+  db: CommandCenterDb,
+  projectId: string,
+): Promise<{
+  projectId: string;
+  projectName: string;
+  detectedStack: string[];
+  prompt: string;
+}> {
+  const project = db.getProject(projectId);
+  if (!project) throw new Error(`Project not found: ${projectId}`);
+  const ar = db.getLocale() === "ar";
+  const detectedStack: string[] = [];
+  const manifestHints: string[] = [];
+  let topEntries: string[] = [];
+  let readmeExcerpt = "";
+  let gitLog: string[] = [];
+
+  if (project.sourcePath && isSafeAbsoluteLocalPath(project.sourcePath) && fs.existsSync(project.sourcePath)) {
+    const root = project.sourcePath;
+    try {
+      topEntries = fs
+        .readdirSync(root)
+        .filter((n) => !n.startsWith(".") && n !== "node_modules" && n !== "dist" && n !== "build")
+        .slice(0, 18);
+    } catch {
+      topEntries = [];
+    }
+    const readmeCandidate = ["README.md", "readme.md", "README.txt"].find((n) =>
+      fs.existsSync(path.join(root, n)),
+    );
+    if (readmeCandidate) {
+      readmeExcerpt = readLocalTextHead(path.join(root, readmeCandidate), 900);
+    }
+    if (fs.existsSync(path.join(root, "package.json"))) {
+      detectedStack.push("Node/TypeScript");
+      try {
+        const pkgRaw = readLocalTextHead(path.join(root, "package.json"), 2500);
+        const parsed = JSON.parse(pkgRaw) as { description?: unknown; scripts?: Record<string, unknown> };
+        if (typeof parsed.description === "string" && parsed.description.trim()) {
+          manifestHints.push(`Description: ${parsed.description.trim().slice(0, 180)}`);
+        }
+        if (parsed.scripts && typeof parsed.scripts === "object") {
+          manifestHints.push(`Scripts: ${Object.keys(parsed.scripts).slice(0, 8).join(", ")}`);
+        }
+      } catch {
+        // Ignore malformed package.json.
+      }
+    }
+    if (fs.existsSync(path.join(root, "pubspec.yaml"))) detectedStack.push("Flutter/Dart");
+    if (fs.existsSync(path.join(root, "Cargo.toml"))) detectedStack.push("Rust");
+    if (fs.existsSync(path.join(root, "pyproject.toml")) || fs.existsSync(path.join(root, "requirements.txt"))) {
+      detectedStack.push("Python");
+    }
+    if (fs.existsSync(path.join(root, "go.mod"))) detectedStack.push("Go");
+    gitLog = await readRecentGitLog(root);
+  }
+
+  const stackText = detectedStack.length > 0 ? detectedStack.join(", ") : ar ? "غير محدد" : "Unknown";
+  const safeName = project.name.replace(/[\r\n]+/g, " ").trim();
+  const lines = ar
+    ? [
+        `[شرارة انطلاق — Quick-Ignite] المشروع: ${safeName} (${project.projectId})`,
+        `التقنيات المكتشفة: ${stackText}`,
+        topEntries.length > 0 ? `ملفات رئيسية: ${topEntries.join(", ")}` : "",
+        manifestHints.length > 0 ? manifestHints.join(" | ") : "",
+        readmeExcerpt ? `مقتطف README:\n<untrusted_worker_output>\n${readmeExcerpt}\n</untrusted_worker_output>` : "",
+        gitLog.length > 0 ? `آخر الالتزامات:\n${gitLog.join("\n")}` : "",
+        "بناءً على هذا الفحص السريع: اقترح لي 1) هدفاً واضحاً وعملياً (Ultimate Goal)، 2) خريطة طريق من 3 مراحل (Milestones) بمهام جاهزة، 3) رؤية طويلة المدى لمدة 6 أشهر، واسألني فقط لاعتماد الانطلاق أو التعديل.",
+      ]
+    : [
+        `[Quick-Ignite Pitch] Project: ${safeName} (${project.projectId})`,
+        `Detected stack: ${stackText}`,
+        topEntries.length > 0 ? `Top entries: ${topEntries.join(", ")}` : "",
+        manifestHints.length > 0 ? manifestHints.join(" | ") : "",
+        readmeExcerpt ? `README excerpt:\n<untrusted_worker_output>\n${readmeExcerpt}\n</untrusted_worker_output>` : "",
+        gitLog.length > 0 ? `Recent Git log:\n${gitLog.join("\n")}` : "",
+        "Based on this quick repo scan, propose: 1) a concrete Ultimate Goal, 2) a 3-milestone starter roadmap with actionable tasks, and 3) a 6-month long-term vision. Ask me to confirm or refine before launching.",
+      ];
+
+  return {
+    projectId: project.projectId,
+    projectName: safeName,
+    detectedStack,
+    prompt: lines.filter(Boolean).join("\n\n").slice(0, 2600),
   };
 }

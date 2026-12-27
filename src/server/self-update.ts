@@ -1,5 +1,6 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { z } from "zod";
+import { redactSensitiveText } from "./redaction";
 
 export const selfUpdateStatusSchema = z
   .object({
@@ -48,6 +49,7 @@ export function createSelfUpdater(room: RoomPluginApi) {
   };
 
   const publish = () => {
+    if (disposed) return;
     room.realtime.publish("self-update-ready", state);
   };
 
@@ -80,7 +82,9 @@ export function createSelfUpdater(room: RoomPluginApi) {
       state = {
         ...state,
         checkedAt: Date.now(),
-        lastError: String(err instanceof Error ? err.message : err).slice(0, 200),
+        lastError: redactSensitiveText(
+          String(err instanceof Error ? err.message : err),
+        ).slice(0, 200),
       };
     }
     if (!disposed) publish();
@@ -116,7 +120,9 @@ export function createSelfUpdater(room: RoomPluginApi) {
         error = res.detail ?? "Update rolled back";
       }
     } catch (err) {
-      const msg = String(err instanceof Error ? err.message : err).slice(0, 200);
+      const msg = redactSensitiveText(
+        String(err instanceof Error ? err.message : err),
+      ).slice(0, 200);
       error = msg;
       outcome = "error";
       waitingApproval = /approv|confirm|permission|prompt|desktop/i.test(msg);
@@ -124,7 +130,12 @@ export function createSelfUpdater(room: RoomPluginApi) {
       applying = false;
     }
     const refreshed = await checkNow();
-    state = { ...refreshed, applying: false, waitingApproval };
+    state = {
+      ...refreshed,
+      applying: false,
+      waitingApproval,
+      lastError: error ?? refreshed.lastError,
+    };
     publish();
     return {
       ok: outcome === "updated" || outcome === "current",

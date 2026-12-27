@@ -8,16 +8,34 @@ import {
 } from "@cloudroom-dev/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../../server";
-import type {
-  AgentSeat,
-  ModelChoiceEntry,
-  PoolStrategy,
-  ProjectProfile,
-  ProjectSeatOverride,
-  TastePreference,
+import {
+  DEFAULT_ALL_PROJECTS_GM_DEFAULT,
+  resolveTextDir,
+  type AgentSeat,
+  type AllProjectsGmDefaultConfig,
+  type AllProjectsGmMode,
+  type ModelChoiceEntry,
+  type PoolStrategy,
+  type ProjectProfile,
+  type ProjectSeatOverride,
+  type ProviderHealthEntry,
+  type SmartHarnessPolicy,
+  type SmartHarnessStats,
+  type TastePreference,
 } from "../shared/ui-model";
+import {
+  CC_SOUND_SAMPLES,
+  SOUND_VOLUME_MAX,
+  playCcAwarenessSound,
+  unlockCcAudioContext,
+  type CcSoundKind,
+} from "../shared/sound-catalog";
+import { updateAwarenessPrefs, useAwareness } from "./notifications-store";
 import { ProjectAgentModelsPanel } from "./ProjectAgentModelsPanel";
+import { SmartHarnessPanel } from "./SmartHarnessPanel";
 import { applySnapshot, setLocalLocale } from "./store";
+
+type SettingsSubTab = "defaults" | "projects" | "taste";
 
 type RosterAndDecisionsProps = {
   seats: readonly AgentSeat[];
@@ -25,11 +43,30 @@ type RosterAndDecisionsProps = {
   tasteProfile: readonly TastePreference[];
   projects: readonly ProjectProfile[];
   selectedProjectId: string | null;
+  providerHealth?: readonly ProviderHealthEntry[];
+  smartHarnessPolicy?: SmartHarnessPolicy;
+  smartHarnessStats?: SmartHarnessStats;
+  allProjectsGmDefault?: AllProjectsGmDefaultConfig;
+  providerTelemetryUpdatedAt?: number | null;
   locale: "ar" | "en";
   onChangeLocale?: (next: "ar" | "en") => void;
+  embedded?: boolean;
+  activeSubTab?: SettingsSubTab;
+  onSubTabChange?: (tab: SettingsSubTab) => void;
 };
 
-type SettingsSubTab = "defaults" | "projects" | "taste";
+function SeatCuteBadge({ name, color }: { name: string; color: string }) {
+  const initial = (name.trim().charAt(0) || "A").toUpperCase();
+  return (
+    <span
+      className="cc-seat-badge"
+      style={{ backgroundColor: color || "#4d88f7" }}
+      aria-hidden="true"
+    >
+      {initial}
+    </span>
+  );
+}
 
 function summarizeGlobalSeat(seat: AgentSeat, ar: boolean): string {
   if (seat.modelMode !== "custom") return ar ? "تلقائي (Auto)" : "Auto";
@@ -54,11 +91,20 @@ export function RosterAndDecisions({
   tasteProfile,
   projects,
   selectedProjectId,
+  providerHealth = [],
+  smartHarnessPolicy,
+  smartHarnessStats,
+  allProjectsGmDefault,
+  providerTelemetryUpdatedAt = null,
   locale,
   onChangeLocale,
+  embedded = false,
+  activeSubTab,
+  onSubTabChange,
 }: RosterAndDecisionsProps) {
   const rpc = useRpc<typeof rpcContract>();
   const ar = locale === "ar";
+  const { prefs: soundPrefs } = useAwareness();
   const handleSelectLocale = (next: "ar" | "en") => {
     if (onChangeLocale) {
       onChangeLocale(next);
@@ -68,12 +114,21 @@ export function RosterAndDecisions({
     setLocalLocale(next);
     void rpc
       .call("setLocale", { locale: next })
-      .then((res) => applySnapshot(res.snapshot))
+      .then((res) => applySnapshot(res.snapshot, { source: "rpc" }))
       .catch(() => undefined);
   };
-  const [settingsTab, setSettingsTab] = useState<SettingsSubTab>(
+  const [internalSettingsTab, setInternalSettingsTab] = useState<SettingsSubTab>(
     selectedProjectId ? "projects" : "defaults",
   );
+  const settingsTab: SettingsSubTab = activeSubTab ?? internalSettingsTab;
+  const setSettingsTab = (tab: SettingsSubTab) => {
+    if (onSubTabChange) {
+      onSubTabChange(tab);
+    } else {
+      setInternalSettingsTab(tab);
+    }
+  };
+  const [tasteScope, setTasteScope] = useState<string>(selectedProjectId ?? "global");
   const [expandedSeatId, setExpandedSeatId] = useState<string | null>(null);
   const [showAddSeat, setShowAddSeat] = useState(false);
   const [newName, setNewName] = useState("");
@@ -102,6 +157,7 @@ export function RosterAndDecisions({
   const [bulkBusy, setBulkBusy] = useState(false);
 
   useEffect(() => {
+    setTasteScope(selectedProjectId ?? "global");
     if (selectedProjectId) {
       setOverrideProjectId(selectedProjectId);
       setNewProjectId(selectedProjectId);
@@ -169,7 +225,15 @@ export function RosterAndDecisions({
   ) => {
     try {
       const res = await rpc.call("upsertAgentSeat", patch);
-      applySnapshot(res.snapshot);
+      if (patch.id) {
+        setIdentityDraftBySeat((prev) => {
+          if (!(patch.id! in prev)) return prev;
+          const next = { ...prev };
+          delete next[patch.id!];
+          return next;
+        });
+      }
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(ar ? "تم حفظ إعدادات المقعد" : "Seat saved");
     } catch {
       toast.error(ar ? "تعذّر حفظ المقعد" : "Could not save seat");
@@ -186,7 +250,7 @@ export function RosterAndDecisions({
         poolStrategy: seat.poolStrategy,
         permissionMode: seat.permissionMode,
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       toast.success(
         ar
           ? "تم تطبيق الإعداد على جميع الوكلاء الافتراضيين"
@@ -207,7 +271,7 @@ export function RosterAndDecisions({
         fromProjectId: copySourceId,
         toProjectId: overrideTargetProject.projectId,
       });
-      applySnapshot(res.snapshot);
+      applySnapshot(res.snapshot, { source: "rpc" });
       setCopySourceId("");
       toast.success(
         ar
@@ -236,83 +300,99 @@ export function RosterAndDecisions({
       ),
   );
 
+  const tasteScopeProject =
+    tasteScope !== "global"
+      ? sortedProjects.find((p) => p.projectId === tasteScope) ?? null
+      : null;
+
   return (
-    <div className="cc-panel">
-      {/* Compact language switcher */}
-      <div className="cc-settings-lang-row">
-        <div className="cc-settings-lang-copy">
-          <span className="cc-cell-strong">
-            {ar ? "لغة الواجهة" : "Interface language"}
-          </span>
-          <span className="cc-item-notes">
-            {ar ? "فوري بدون إعادة تشغيل" : "Instant switch"}
-          </span>
+    <div className={embedded ? "cc-settings-stack" : "cc-panel"}>
+      {/* Compact language switcher (omitted when embedded inside SettingsStudio) */}
+      {!embedded ? (
+        <div className="cc-settings-lang-row">
+          <div className="cc-settings-lang-copy">
+            <span className="cc-cell-strong">
+              {ar ? "لغة الواجهة" : "Interface language"}
+            </span>
+            <span className="cc-item-notes">
+              {ar ? "فوري بدون إعادة تشغيل" : "Instant switch"}
+            </span>
+          </div>
+          <div
+            className="cc-chip-row"
+            role="group"
+            aria-label={ar ? "اختيار اللغة" : "Language"}
+          >
+            <button
+              type="button"
+              className="cc-btn cc-btn-sm"
+              aria-pressed={!ar}
+              onClick={() => handleSelectLocale("en")}
+            >
+              English (LTR)
+            </button>
+            <button
+              type="button"
+              className="cc-btn cc-btn-sm"
+              aria-pressed={ar}
+              onClick={() => handleSelectLocale("ar")}
+            >
+              العربية (RTL)
+            </button>
+          </div>
         </div>
+      ) : null}
+
+      {/* Compact 3-tab segmented switcher (omitted when embedded inside SettingsStudio) */}
+      {!embedded ? (
         <div
-          className="cc-chip-row"
-          role="group"
-          aria-label={ar ? "اختيار اللغة" : "Language"}
+          className="cc-settings-tabs"
+          role="tablist"
+          aria-label={ar ? "أقسام الإعدادات" : "Settings sections"}
         >
           <button
             type="button"
+            role="tab"
             className="cc-btn cc-btn-sm"
-            aria-pressed={!ar}
-            onClick={() => handleSelectLocale("en")}
+            aria-selected={settingsTab === "defaults"}
+            aria-pressed={settingsTab === "defaults"}
+            onClick={() => setSettingsTab("defaults")}
           >
-            English (LTR)
+            {ar ? "النماذج الافتراضية" : "Default models"}
           </button>
           <button
             type="button"
+            role="tab"
             className="cc-btn cc-btn-sm"
-            aria-pressed={ar}
-            onClick={() => handleSelectLocale("ar")}
+            aria-selected={settingsTab === "projects"}
+            aria-pressed={settingsTab === "projects"}
+            onClick={() => setSettingsTab("projects")}
           >
-            العربية (RTL)
+            {ar ? "تخصيص المشاريع" : "Project overrides"}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="cc-btn cc-btn-sm"
+            aria-selected={settingsTab === "taste"}
+            aria-pressed={settingsTab === "taste"}
+            onClick={() => setSettingsTab("taste")}
+          >
+            {ar ? "الذوق والأتمتة" : "Taste & automation"}
           </button>
         </div>
-      </div>
+      ) : null}
 
-      {/* Compact 3-tab segmented switcher */}
-      <div
-        className="cc-settings-tabs"
-        role="tablist"
-        aria-label={ar ? "أقسام الإعدادات" : "Settings sections"}
-      >
-        <button
-          type="button"
-          role="tab"
-          className="cc-btn cc-btn-sm"
-          aria-selected={settingsTab === "defaults"}
-          aria-pressed={settingsTab === "defaults"}
-          onClick={() => setSettingsTab("defaults")}
-        >
-          {ar ? "النماذج الافتراضية" : "Default models"}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="cc-btn cc-btn-sm"
-          aria-selected={settingsTab === "projects"}
-          aria-pressed={settingsTab === "projects"}
-          onClick={() => setSettingsTab("projects")}
-        >
-          {ar ? "تخصيص المشاريع" : "Project overrides"}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="cc-btn cc-btn-sm"
-          aria-selected={settingsTab === "taste"}
-          aria-pressed={settingsTab === "taste"}
-          onClick={() => setSettingsTab("taste")}
-        >
-          {ar ? "الذوق والأتمتة" : "Taste & automation"}
-        </button>
-      </div>
-
-      {/* Tab 1: Global Default Models (Executive GM + compact seat accordions) */}
+      {/* Tab 1: Smart AI Harness + 5-level Global Defaults (Exec GM, All Projects' GM, All Agents) */}
       {settingsTab === "defaults" ? (
         <>
+          <SmartHarnessPanel
+            policy={smartHarnessPolicy}
+            stats={smartHarnessStats}
+            providerHealth={providerHealth}
+            updatedAt={providerTelemetryUpdatedAt}
+            locale={locale}
+          />
           {gmSeat ? (
             <section className="cc-section-block" aria-label="Executive GM Model">
               <h2 className="cc-section-title">
@@ -321,7 +401,7 @@ export function RosterAndDecisions({
               <div className="cc-tier-card">
                 <div className="cc-goal-main">
                   <div className="cc-chip-row">
-                    <span className="cc-seat-dot" style={{ backgroundColor: gmSeat.color }} />
+                    <SeatCuteBadge name={gmSeat.name} color={gmSeat.color} />
                     <strong className="cc-item-title">{gmSeat.name}</strong>
                     <span className="cc-pill cc-pill-p2 cc-ltr-num">
                       {summarizeGlobalSeat(gmSeat, ar)}
@@ -386,7 +466,7 @@ export function RosterAndDecisions({
                         align="end"
                       />
                       <PermissionModePicker
-                        providerId={gmSeat.providerId ?? "codex"}
+                        providerId={getDraft(gmSeat).providerId || gmSeat.providerId || "codex"}
                         value={(gmSeat.permissionMode ?? "auto") as ExperimentalPermissionModePickerProps["value"]}
                         onChange={(next) =>
                           void saveSeat({
@@ -402,8 +482,144 @@ export function RosterAndDecisions({
                   ) : null}
                 </div>
               </div>
+              {gmSeat.modelMode === "custom" && gmSeat.modelPool.length === 0 && !gmSeat.model ? (
+                <p className="cc-empty-inline">
+                  {ar
+                    ? "اختر النموذج من القائمة أعلاه لتفعيل الوضع المخصّص للمدير التنفيذي."
+                    : "Choose a model above to activate Custom mode for the Executive GM."}
+                </p>
+              ) : null}
             </section>
           ) : null}
+
+          {(() => {
+            const effAllProj = allProjectsGmDefault ?? DEFAULT_ALL_PROJECTS_GM_DEFAULT;
+            const saveAllProjGm = (patch: Partial<AllProjectsGmDefaultConfig>) => {
+              const nextMode: AllProjectsGmMode = patch.mode ?? effAllProj.mode;
+              void rpc
+                .call("updateAllProjectsGmDefault", {
+                  mode: nextMode,
+                  modelPool: patch.modelPool ?? effAllProj.modelPool,
+                  poolStrategy: patch.poolStrategy ?? effAllProj.poolStrategy,
+                  permissionMode:
+                    patch.permissionMode !== undefined
+                      ? patch.permissionMode
+                      : effAllProj.permissionMode,
+                })
+                .then((res) => {
+                  applySnapshot(res.snapshot, { source: "rpc" });
+                  toast.success(
+                    ar
+                      ? "تم تحديث افتراضي جميع مديري المشاريع"
+                      : "Updated All Projects' GM default",
+                  );
+                })
+                .catch(() =>
+                  toast.error(
+                    ar ? "تعذّر تحديث افتراضي مديري المشاريع" : "Could not update Project GM default",
+                  ),
+                );
+            };
+            const firstProjGm = effAllProj.modelPool[0];
+            const summaryLabel =
+              effAllProj.mode === "inherit_exec"
+                ? ar
+                  ? "يرث Executive GM"
+                  : "Inherits Executive GM"
+                : effAllProj.mode === "custom" && firstProjGm
+                  ? `${firstProjGm.providerId}/${firstProjGm.model} (${firstProjGm.reasoningLevel})${effAllProj.modelPool.length > 1 ? ` +${effAllProj.modelPool.length - 1}` : ""}`
+                  : effAllProj.mode === "custom"
+                    ? ar
+                      ? "مخصّص (بلا نماذج)"
+                      : "Custom (empty)"
+                    : ar
+                      ? "ذكي تلقائي"
+                      : "Smart Auto";
+            return (
+              <section
+                className="cc-section-block"
+                aria-label={ar ? "افتراضي جميع مديري المشاريع" : "All Projects' GM default"}
+              >
+                <h2 className="cc-section-title">
+                  {ar
+                    ? "افتراضي جميع مديري المشاريع (All Projects' GM)"
+                    : "All Projects' GM default"}
+                </h2>
+                <div className="cc-tier-card">
+                  <div className="cc-goal-main">
+                    <div className="cc-chip-row">
+                      <strong className="cc-item-title">
+                        {ar ? "مديرو المشاريع (الافتراضي العام)" : "Default Project GM"}
+                      </strong>
+                      <span className="cc-pill cc-pill-p2 cc-ltr-num">{summaryLabel}</span>
+                    </div>
+                  </div>
+                  <div className="cc-row-actions">
+                    <button
+                      type="button"
+                      className="cc-btn cc-btn-sm"
+                      aria-pressed={effAllProj.mode === "auto"}
+                      onClick={() => saveAllProjGm({ mode: "auto" })}
+                    >
+                      {ar ? "ذكي تلقائي" : "Smart Auto"}
+                    </button>
+                    <button
+                      type="button"
+                      className="cc-btn cc-btn-sm"
+                      aria-pressed={effAllProj.mode === "inherit_exec"}
+                      onClick={() => saveAllProjGm({ mode: "inherit_exec" })}
+                    >
+                      {ar ? "يرث التنفيذي" : "Inherit Exec GM"}
+                    </button>
+                    <button
+                      type="button"
+                      className="cc-btn cc-btn-sm"
+                      aria-pressed={effAllProj.mode === "custom"}
+                      onClick={() => saveAllProjGm({ mode: "custom" })}
+                    >
+                      {ar ? "مخصّص" : "Custom"}
+                    </button>
+                    {effAllProj.mode === "custom" ? (
+                      <>
+                        <ProviderModelPicker
+                          value={{
+                            providerId: firstProjGm?.providerId ?? "codex",
+                            model: firstProjGm?.model ?? "",
+                            reasoningLevel: (firstProjGm?.reasoningLevel ??
+                              "high") as ExperimentalProviderModelPickerValue["reasoningLevel"],
+                          }}
+                          onChange={(next) =>
+                            saveAllProjGm({
+                              mode: "custom",
+                              modelPool: [
+                                {
+                                  providerId: next.providerId,
+                                  model: next.model,
+                                  reasoningLevel: next.reasoningLevel,
+                                  permissionMode: effAllProj.permissionMode,
+                                },
+                                ...effAllProj.modelPool.slice(1),
+                              ],
+                            })
+                          }
+                          align="end"
+                        />
+                        <PermissionModePicker
+                          providerId={firstProjGm?.providerId ?? "codex"}
+                          value={
+                            (effAllProj.permissionMode ??
+                              "auto") as ExperimentalPermissionModePickerProps["value"]
+                          }
+                          onChange={(next) => saveAllProjGm({ permissionMode: next })}
+                          align="end"
+                        />
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
 
           <section className="cc-section-block" aria-label="Default Agent Model Pools">
             <div className="cc-row-between">
@@ -463,6 +679,7 @@ export function RosterAndDecisions({
                 <input
                   type="text"
                   className="cc-input"
+                  dir={resolveTextDir(newName, locale)}
                   placeholder={ar ? "اسم الوكيل الجديد" : "New agent name"}
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
@@ -470,6 +687,7 @@ export function RosterAndDecisions({
                 <input
                   type="text"
                   className="cc-input cc-grow"
+                  dir={resolveTextDir(newRole, locale)}
                   placeholder={ar ? "الدور الوظيفي" : "Role"}
                   value={newRole}
                   onChange={(e) => setNewRole(e.target.value)}
@@ -477,6 +695,7 @@ export function RosterAndDecisions({
                 <input
                   type="text"
                   className="cc-input cc-grow"
+                  dir={resolveTextDir(newSpecialty, locale)}
                   placeholder={ar ? "التخصص (اختياري)" : "Specialty (optional)"}
                   value={newSpecialty}
                   onChange={(e) => setNewSpecialty(e.target.value)}
@@ -570,7 +789,7 @@ export function RosterAndDecisions({
                   <div key={seat.id} className="cc-seat-row-compact">
                     <div className="cc-row-between">
                       <div className="cc-chip-row cc-grow">
-                        <span className="cc-seat-dot" style={{ backgroundColor: seat.color }} />
+                        <SeatCuteBadge name={seat.name} color={seat.color} />
                         <strong className="cc-item-title">{seat.name}</strong>
                         <span className="cc-meta-chip">{seat.role}</span>
                         <span className="cc-override-badge cc-ltr-num">
@@ -919,164 +1138,304 @@ export function RosterAndDecisions({
         </section>
       ) : null}
 
-      {/* Tab 3: Adaptive Taste (Positive First) & Automation Defaults */}
+      {/* Tab 3: Adaptive Taste, Command Center Sounds & Automation */}
       {settingsTab === "taste" ? (
-        <section className="cc-section-block" aria-label="Adaptive Taste Profile">
-          {overrideTargetProject ? (
-            <div className="cc-tier-card">
-              <div className="cc-goal-main">
-                <strong className="cc-item-title">
-                  {ar
-                    ? `أتمتة التصعيد — ${overrideTargetProject.name}`
-                    : `Escalation automation — ${overrideTargetProject.name}`}
-                </strong>
-                <p className="cc-item-notes">
-                  {ar
-                    ? "تحضير 3 حلول مرتّبة قبل طلب تدخلك في العوائق المستعصية."
-                    : "Prepare top 3 ranked solutions before asking for owner intervention."}
-                </p>
-              </div>
-              <label className="cc-checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={overrideTargetProject.autoResearchBeforeHuman}
-                  onChange={(e) =>
-                    void rpc
-                      .call("setProjectAutonomy", {
-                        projectId: overrideTargetProject.projectId,
-                        autoResearchBeforeHuman: e.target.checked,
-                      })
-                      .then((res) => applySnapshot(res.snapshot))
-                  }
-                />
-                <span>
-                  {ar ? "تحضير أفضل 3 حلول تلقائياً" : "Auto-research top 3"}
+        <section className="cc-cap-hub" aria-label="Adaptive Taste Profile">
+          {/* Unified scope picker so Automation & Taste traits always match */}
+          {sortedProjects.length > 0 ? (
+            <div className="cc-row-between cc-settings-scope-bar">
+              <div className="cc-cap-head-copy">
+                <span className="cc-label">
+                  {ar ? "نطاق التفضيلات والأتمتة" : "Scope for traits & automation"}
                 </span>
-              </label>
+                <span className="cc-muted">
+                  {tasteScopeProject
+                    ? ar
+                      ? `ينطبق على مشروع ${tasteScopeProject.name}`
+                      : `Applies to ${tasteScopeProject.name}`
+                    : ar
+                      ? "تُضاف التفضيلات الجديدة بشكل عام لكل المشاريع"
+                      : "New traits apply globally across all projects"}
+                </span>
+              </div>
+              <select
+                className="cc-select cc-settings-action-btn"
+                aria-label={ar ? "نطاق الذوق والأتمتة" : "Taste and automation scope"}
+                value={tasteScope}
+                onChange={(e) => setTasteScope(e.target.value)}
+              >
+                <option value="global">
+                  {ar ? "عام لكل المشاريع" : "Global (all projects)"}
+                </option>
+                {sortedProjects.map((p) => (
+                  <option key={p.projectId} value={p.projectId}>
+                    {ar ? `مشروع: ${p.name}` : `Project: ${p.name}`}
+                  </option>
+                ))}
+              </select>
             </div>
           ) : null}
 
-          <div className="cc-row-between">
-            <h2 className="cc-section-title">
-              {ar
-                ? `تفضيلات الذوق الفعّالة (${positiveTaste.length})`
-                : `Active taste preferences (${positiveTaste.length})`}
-            </h2>
-            <div className="cc-row-actions">
-              {weakTaste.length > 0 ? (
-                <>
-                  <button
-                    type="button"
-                    className="cc-btn cc-btn-sm"
-                    aria-pressed={showWeakTaste}
-                    onClick={() => setShowWeakTaste((prev) => !prev)}
-                  >
-                    {showWeakTaste
-                      ? ar
-                        ? "إخفاء المستبعدة"
-                        : "Hide weak"
-                      : ar
-                        ? `إظهار المستبعدة (${weakTaste.length})`
-                        : `Show weak (${weakTaste.length})`}
-                  </button>
-                  <button
-                    type="button"
-                    className="cc-btn cc-btn-sm cc-btn-danger"
-                    onClick={() =>
-                      void rpc
-                        .call("pruneWeakTastePreferences", { projectId: null })
-                        .then((res) => {
-                          applySnapshot(res.snapshot);
-                          toast.success(
-                            ar
-                              ? `تم تنظيف ${res.removedCount} وسم ضعيف`
-                              : `Removed ${res.removedCount} weak trait(s)`,
-                          );
-                        })
-                    }
-                  >
-                    {ar ? "تنظيف الوسوم الضعيفة" : "Prune weak"}
-                  </button>
-                </>
-              ) : null}
+          {tasteScopeProject ? (
+            <label className="cc-switch-row">
+              <span className="cc-switch-copy">
+                <span className="cc-switch-label">
+                  {ar
+                    ? `تحضير أفضل 3 حلول تلقائياً — ${tasteScopeProject.name}`
+                    : `Auto-research top 3 solutions — ${tasteScopeProject.name}`}
+                </span>
+                <span className="cc-switch-hint">
+                  {ar
+                    ? "يحلّل العوائق المستعصية ويجهّز 3 خيارات مرتّبة قبل طلب تدخّلك."
+                    : "Prepares top 3 ranked options before asking for owner intervention."}
+                </span>
+              </span>
+              <span className="cc-switch">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="cc-switch-input"
+                  checked={tasteScopeProject.autoResearchBeforeHuman}
+                  onChange={(e) =>
+                    void rpc
+                      .call("setProjectAutonomy", {
+                        projectId: tasteScopeProject.projectId,
+                        autoResearchBeforeHuman: e.target.checked,
+                      })
+                      .then((res) => applySnapshot(res.snapshot, { source: "rpc" }))
+                  }
+                />
+                <span className="cc-switch-track" aria-hidden="true">
+                  <span className="cc-switch-thumb" />
+                </span>
+              </span>
+            </label>
+          ) : null}
+
+          {/* Command Center Audio & Sound Previews (surfaced directly in Settings) */}
+          <div className="cc-settings-section">
+            <div className="cc-row-between">
+              <div className="cc-cap-head-copy">
+                <h3 className="cc-section-title">
+                  {ar ? "أصوات مركز القيادة" : "Command Center audio"}
+                </h3>
+                <p className="cc-muted">
+                  {ar
+                    ? "اختر نغمات هادئة ومميّزة وجرّبها مباشرةً."
+                    : "Choose calm, distinct cues and preview them live."}
+                </p>
+              </div>
+              <label className="cc-switch" aria-label={ar ? "تشغيل صوت مركز القيادة" : "Toggle Command Center audio"}>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="cc-switch-input"
+                  checked={soundPrefs.enabled}
+                  onChange={() => {
+                    unlockCcAudioContext();
+                    updateAwarenessPrefs({ enabled: !soundPrefs.enabled });
+                  }}
+                />
+                <span className="cc-switch-track" aria-hidden="true">
+                  <span className="cc-switch-thumb" />
+                </span>
+              </label>
             </div>
-          </div>
 
-          <form
-            className="cc-inline-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const trait = tasteDraft.trim();
-              if (!trait) return;
-              void rpc
-                .call("upsertTastePreference", {
-                  projectId: selectedProjectId,
-                  trait,
-                  category: "design",
-                  weight: 3,
-                  evidence: "Added manually",
-                })
-                .then((res) => {
-                  applySnapshot(res.snapshot);
-                  setTasteDraft("");
-                  toast.success(ar ? "تم حفظ تفضيل الذوق" : "Taste preference saved");
-                })
-                .catch(() => toast.error(ar ? "تعذّر الحفظ" : "Failed to save"));
-            }}
-          >
-            <input
-              type="text"
-              className="cc-input cc-grow"
-              placeholder={
-                ar
-                  ? "أضف تفضيل ذوق (مثال: minimal, dark, compact-nav, arabic-rtl)..."
-                  : "Add taste trait (e.g. minimal, dark, high-contrast)..."
-              }
-              value={tasteDraft}
-              onChange={(e) => setTasteDraft(e.target.value)}
-            />
-            <button type="submit" className="cc-btn cc-btn-primary">
-              {ar ? "إضافة تفضيل" : "Add trait"}
-            </button>
-          </form>
+            <div className="cc-field">
+              <label className="cc-label" htmlFor="cc-settings-sound-vol">
+                {ar ? "مستوى الصوت: " : "Volume: "}
+                <span className="cc-ltr-num">{soundPrefs.volume}%</span>
+              </label>
+              <input
+                id="cc-settings-sound-vol"
+                type="range"
+                min={0}
+                max={SOUND_VOLUME_MAX}
+                step={5}
+                value={soundPrefs.volume}
+                className="cc-range"
+                onChange={(e) =>
+                  updateAwarenessPrefs({ volume: Number(e.target.value) })
+                }
+              />
+            </div>
 
-          {visibleTaste.length === 0 ? (
-            <p className="cc-empty-inline">
-              {ar
-                ? "لا توجد تفضيلات فعّالة حالياً."
-                : "No active preferences yet."}
-            </p>
-          ) : (
-            <div className="cc-taste-grid">
-              {visibleTaste.map((t) => (
-                <div key={t.id} className="cc-taste-chip">
-                  <span className="cc-cell-strong">{t.trait}</span>
-                  <span className="cc-meta-chip cc-ltr-num">
-                    {t.weight >= 0 ? `+${t.weight}` : String(t.weight)}
-                  </span>
-                  <span className="cc-meta-chip">
-                    {t.projectId
-                      ? projects.find((p) => p.projectId === t.projectId)?.name ?? t.projectId
-                      : ar
-                        ? "عام"
-                        : "Global"}
-                  </span>
-                  <button
-                    type="button"
-                    className="cc-btn cc-btn-sm"
-                    aria-label={ar ? "حذف التفضيل" : "Delete preference"}
-                    onClick={() =>
-                      void rpc
-                        .call("deleteTastePreference", { id: t.id })
-                        .then((res) => applySnapshot(res.snapshot))
-                    }
-                  >
-                    ×
-                  </button>
+            <div className="cc-settings-sound-grid">
+              {(
+                [
+                  ["approval", "approvalSample", ar ? "جاهزة للاعتماد" : "Approval ready"],
+                  ["escalation", "escalationSample", ar ? "تصعيد عاجل L3" : "Urgent escalation L3"],
+                  ["milestone", "milestoneSample", ar ? "معلم / فريق" : "Milestone / team"],
+                ] as Array<[CcSoundKind, "approvalSample" | "escalationSample" | "milestoneSample", string]>
+              ).map(([soundKind, prefKey, label]) => (
+                <div key={soundKind} className="cc-sound-row">
+                  <label className="cc-label" htmlFor={`cc-settings-sample-${soundKind}`}>
+                    {label}
+                  </label>
+                  <div className="cc-sound-row-controls">
+                    <select
+                      id={`cc-settings-sample-${soundKind}`}
+                      className="cc-select cc-grow cc-settings-action-btn"
+                      value={soundPrefs[prefKey]}
+                      onChange={(e) => {
+                        const nextId = Number(e.target.value);
+                        unlockCcAudioContext();
+                        const nextPrefs = { ...soundPrefs, [prefKey]: nextId };
+                        updateAwarenessPrefs({ [prefKey]: nextId });
+                        playCcAwarenessSound(soundKind, {
+                          force: true,
+                          prefs: nextPrefs,
+                        });
+                      }}
+                    >
+                      {CC_SOUND_SAMPLES[soundKind].map((sample) => (
+                        <option key={sample.id} value={sample.id}>
+                          #{sample.id} — {ar ? sample.name : sample.nameEn}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="cc-btn cc-btn-sm cc-settings-action-btn"
+                      aria-label={ar ? `تجربة صوت ${label}` : `Test ${label}`}
+                      onClick={() => {
+                        unlockCcAudioContext();
+                        playCcAwarenessSound(soundKind, { force: true, prefs: soundPrefs });
+                      }}
+                    >
+                      ▶
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
-          )}
+          </div>
+
+          <div className="cc-settings-section">
+            <div className="cc-row-between">
+              <h2 className="cc-section-title">
+                {ar
+                  ? `تفضيلات الذوق الفعّالة (${positiveTaste.length})`
+                  : `Active taste preferences (${positiveTaste.length})`}
+              </h2>
+              <div className="cc-row-actions">
+                {weakTaste.length > 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      className="cc-btn cc-btn-sm cc-settings-action-btn"
+                      aria-pressed={showWeakTaste}
+                      onClick={() => setShowWeakTaste((prev) => !prev)}
+                    >
+                      {showWeakTaste
+                        ? ar
+                          ? "إخفاء المستبعدة"
+                          : "Hide weak"
+                        : ar
+                          ? `إظهار المستبعدة (${weakTaste.length})`
+                          : `Show weak (${weakTaste.length})`}
+                    </button>
+                    <button
+                      type="button"
+                      className="cc-btn cc-btn-sm cc-btn-danger cc-settings-action-btn"
+                      onClick={() =>
+                        void rpc
+                          .call("pruneWeakTastePreferences", { projectId: null })
+                          .then((res) => {
+                            applySnapshot(res.snapshot, { source: "rpc" });
+                            toast.success(
+                              ar
+                                ? `تم تنظيف ${res.removedCount} وسم ضعيف`
+                                : `Removed ${res.removedCount} weak trait(s)`,
+                            );
+                          })
+                      }
+                    >
+                      {ar ? "تنظيف الوسوم الضعيفة" : "Prune weak"}
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </div>
+
+            <form
+              className="cc-inline-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trait = tasteDraft.trim();
+                if (!trait) return;
+                void rpc
+                  .call("upsertTastePreference", {
+                    projectId: tasteScopeProject ? tasteScopeProject.projectId : null,
+                    trait,
+                    category: "design",
+                    weight: 3,
+                    evidence: "Added manually",
+                  })
+                  .then((res) => {
+                    applySnapshot(res.snapshot, { source: "rpc" });
+                    setTasteDraft("");
+                    toast.success(ar ? "تم حفظ تفضيل الذوق" : "Taste preference saved");
+                  })
+                  .catch(() => toast.error(ar ? "تعذّر الحفظ" : "Failed to save"));
+              }}
+            >
+              <input
+                type="text"
+                className="cc-input cc-grow cc-settings-action-btn"
+                dir={resolveTextDir(tasteDraft, locale)}
+                placeholder={
+                  ar
+                    ? "أضف تفضيل ذوق (مثال: minimal, dark, compact-nav, arabic-rtl)..."
+                    : "Add taste trait (e.g. minimal, dark, high-contrast)..."
+                }
+                value={tasteDraft}
+                onChange={(e) => setTasteDraft(e.target.value)}
+              />
+              <button type="submit" className="cc-btn cc-btn-primary cc-settings-action-btn">
+                {ar ? "إضافة تفضيل" : "Add trait"}
+              </button>
+            </form>
+
+            {visibleTaste.length === 0 ? (
+              <p className="cc-empty-inline">
+                {ar
+                  ? "لا توجد تفضيلات فعّالة حالياً."
+                  : "No active preferences yet."}
+              </p>
+            ) : (
+              <div className="cc-taste-grid">
+                {visibleTaste.map((t) => (
+                  <div key={t.id} className="cc-taste-chip">
+                    <span className="cc-cell-strong">{t.trait}</span>
+                    <span className="cc-meta-chip cc-ltr-num">
+                      {t.weight >= 0 ? `+${t.weight}` : String(t.weight)}
+                    </span>
+                    <span className="cc-meta-chip">
+                      {t.projectId
+                        ? projects.find((p) => p.projectId === t.projectId)?.name ?? t.projectId
+                        : ar
+                          ? "عام"
+                          : "Global"}
+                    </span>
+                    <button
+                      type="button"
+                      className="cc-btn cc-btn-sm"
+                      aria-label={ar ? "حذف التفضيل" : "Delete preference"}
+                      onClick={() =>
+                        void rpc
+                          .call("deleteTastePreference", { id: t.id })
+                          .then((res) => applySnapshot(res.snapshot, { source: "rpc" }))
+                      }
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </section>
       ) : null}
     </div>

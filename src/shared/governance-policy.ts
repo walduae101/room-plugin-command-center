@@ -11,7 +11,14 @@ export const BLOCKED_KINDS = [
   "gm_dependency_hold",
   "gm_recovering",
   "owner_hold",
+  "morning_quarantine",
 ] as const;
+
+const ANDROID_ONLY_TITLE_RE = /\b(android|google\s*play|apk|aab|pixel)\b/i;
+const APPLE_IOS_EXPLICIT_RE =
+  /\b(macos|xcode|iphone|ipad|ios|app\s*store|apple\s+developer|testflight|ipa)\b|جهاز\s+Mac|نسخة\s+iPhone|هوية\s+Apple|حزمة\s+App\s*Store|لا\s+يوجد\s+Mac|يتطلب\s+Mac|بدون\s+Mac/i;
+const APPLE_EXCLUSION_CLAUSE_RE =
+  /keep\s+ios\s+paused|ios\s+paused|عائق\s+Apple\s+يخص|استبعد\s+عائق\s+Apple|dismiss(?:ed|ing)?\s+(?:only\s+)?(?:the\s+)?(?:misplaced\s+)?apple\s+blocker|يخص\s+العمل\s+Android\s+فقط/gi;
 export type BlockedKind = (typeof BLOCKED_KINDS)[number];
 export type BlockedHandlingMode =
   | "owner_manual"
@@ -60,6 +67,7 @@ export function classifyBlockedTaskHandling(input: {
   }
   if (
     input.task.blockedKind === "gm_dependency_hold" ||
+    input.task.blockedKind === "morning_quarantine" ||
     (!input.task.lastError?.trim() &&
       hasOnlyBlockedRemainingSteps(input.subtasks, input.task.id))
   ) {
@@ -138,14 +146,13 @@ export function detectHoldOrIncompleteEvidence(input: {
     };
   }
 
-  const hasHardFailureInNotes = HARD_FAILURE_RE.test(allNotes);
-  const criticExplicitlyPassed =
-    verdict === "pass" && !hasHardFailureInNotes;
-
-  if (criticExplicitlyPassed) {
+  // When the Critic explicitly passed without any hard failure in its summary,
+  // downstream release HOLD disclaimers in historical notes/caveats must NOT block this task.
+  if (verdict === "pass") {
     return { isHold: false, reason: "" };
   }
 
+  const hasHardFailureInNotes = HARD_FAILURE_RE.test(allNotes);
   if (hasHardFailureInNotes) {
     return {
       isHold: true,
@@ -171,10 +178,28 @@ const READONLY_OR_LOCAL_EXCLUSION_RE =
   /\b(cost\s+audit|audit|inventory|local|simulation|mock|dry[- ]run|read[- ]only)\b|جرد\s+مسارات\s+التكلفة|عزل\s+التمويل|بدون\s+رسوم|مجانية|محاكاة\s+محلية|محلياً|محليا|بناء\s+ويب\s+مستقل|تدقيق|جرد\b/i;
 
 const FINANCIAL_SPEND_RE =
-  /\b(billing|charge|invoice|paid\s+plan|credit\s+card|payment|subscription|paid\s+api)\b|207\s*رصيد|فوترة\s+حقيقية|دفع\s+مالي|اشتراك\s+مدفوع|شراء\s+خطة|رسوم\s+مدفوعة/i;
+  /\b(billing|charge|invoice|paid\s+plan|credit\s+card|payment|subscription|paid\s+api)\b|\d+\s*(?:رصيد|credits?)|فوترة\s+حقيقية|دفع\s+مالي|اشتراك\s+مدفوع|شراء\s+خطة|رسوم\s+مدفوعة/i;
 
-const LIVE_PUBLIC_RELEASE_RE =
-  /\b(deploy\s+prod|production\s+release|publish\s+to\s+(play|app\s*store|prod)|store\s+submission|drop\s+table|delete\s+prod|open\s+ssh|firewall)\b|نشر\s+(حي|إنتاجي|عام)|إرسال\s+النسخ\s+المعتمدة|رفع\s+للمتجر|إطلاق\s+للجمهور|خادم\s+حي/i;
+const STAGING_OR_PREVIEW_RE =
+  /\b(staging|preview|dev(?:elopment)?|qa|sandbox|canary|test[- ]env(?:ironment)?|local\s+deploy|localhost|127\.0\.0\.1)\b|بيئة\s+(?:تجريبية|اختبار|تطوير|معاينة)|نشر\s+(?:تجريبي|معاينة|محلي|داخلي)|خادم\s+(?:تجريبي|محلي|اختبار)/i;
+
+const EXPLICIT_PRODUCTION_RELEASE_RE =
+  /\b(deploy\s+prod(?:uction)?|production\s+release|publish\s+to\s+(?:play|app\s*store|prod)|store\s+submission|live\s+public|public\s+release|drop\s+table|delete\s+prod|open\s+ssh|firewall)\b|نشر\s+(?:حي|إنتاجي|عام)|إرسال\s+النسخ\s+المعتمدة|رفع\s+للمتجر|إطلاق\s+للجمهور|خادم\s+حي/i;
+
+const LIVE_PUBLIC_RELEASE_RE = EXPLICIT_PRODUCTION_RELEASE_RE;
+
+/**
+ * Returns true when text refers to a staging/preview/dev/sandbox/QA/local deploy
+ * and does NOT simultaneously target live production, store release, or public launch.
+ */
+export function isStagingOrPreviewDeploy(text: string): boolean {
+  const value = (text ?? "").trim();
+  if (!value) return false;
+  return (
+    STAGING_OR_PREVIEW_RE.test(value) &&
+    !EXPLICIT_PRODUCTION_RELEASE_RE.test(value)
+  );
+}
 
 const PHYSICAL_OR_KEYS_RE =
   /\b(ssh\s*key|signing\s*key|2fa|otp|physical\s+(device|iphone|mac|phone)|biometric)\b|مفتاح\s+توقيع|شهادة\s+توقيع|جهاز\s+فعلي|هاتفين\s+فعلي|جهاز\s+Mac|ربط\s+iPhone\s+للاختبار|توقيع\s+فعلي/i;
@@ -208,7 +233,7 @@ export function classifyOwnerBusinessGate(input: {
   const isExcludedInternal =
     isPrepOnly ||
     (READONLY_OR_LOCAL_EXCLUSION_RE.test(title) &&
-      !/نشر\s+حي|إرسال\s+النسخ|open\s+ssh|207\s*رصيد|فوترة\s+حقيقية/i.test(title));
+      !/نشر\s+حي|إرسال\s+النسخ|open\s+ssh|فوترة\s+حقيقية/i.test(title));
 
   if (FINAL_LAUNCH_SIGNOFF_RE.test(body)) {
     return {
@@ -240,7 +265,9 @@ export function classifyOwnerBusinessGate(input: {
     };
   }
 
-  if (LIVE_PUBLIC_RELEASE_RE.test(body) && !isExcludedInternal) {
+  const isStagingOnly = isStagingOrPreviewDeploy(body);
+
+  if (LIVE_PUBLIC_RELEASE_RE.test(body) && !isExcludedInternal && !isStagingOnly) {
     return {
       requiresOwner: true,
       category: "live_public_release",
@@ -284,13 +311,13 @@ export function humanizeTechnicalText(
     /\b(?:esc|task|sub|ev|dec|ms|seat)_[a-z0-9_]+\b/gi,
     /\b[0-9a-f]{7,40}\b/gi,
     /\.gm\/[^\s،,.;)]+/gi,
-    /symlinks\/capacitor-ios/gi,
+    /symlinks\/[a-z0-9_.-]+/gi,
     /(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|apk|aab|dll)/gi,
     /\b[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|dll)\b/gi,
     /\.\s*\}\.?|\.(?:md|json|log)\.\}\.?/gi,
     /\bmanifest\/REPORT\b|\bREPORT\b/g,
-    /\b(?:MemoryDb|trapServices|getDoc|core\.autocrlf=true|no-llm-wasm|Windows junction|cap:sync:ios|TypeScript\s+checkproject|Firebase\s+iOS|AASA\s+404|TAP|DTO|ENOENT|xcrun|DEX|JVM|BOM|FCM|SHA-256|SwiftPM|Capacitor|EPERM)\b/gi,
-    /\b\d+\/\d+\s*(?:حالات|بند)?\s*(?:في\s+)?(?:trapServices|MemoryDb)/gi,
+    /\b(?:[a-z]+[A-Z][A-Za-z0-9]+|core\.autocrlf=true|Windows junction|cap:sync:ios|TAP|DTO|ENOENT|xcrun|DEX|JVM|BOM|FCM|SHA-256|SwiftPM|Capacitor|EPERM)\b/g,
+    /\b\d+\/\d+\s*(?:حالات|بند)?\s*(?:في\s+)?[a-z]+[A-Z][A-Za-z0-9]+/g,
   ];
 
   let hadJargon = false;
@@ -305,10 +332,11 @@ export function humanizeTechnicalText(
   }
 
   if (/XcodeBuildMCP|spawn\s+xcrun\s+ENOENT/i.test(text)) {
-    const costMention = /207/.test(text)
+    const creditMatch = text.match(/(\d+)\s*(?:رصيد|credits?)/i);
+    const costMention = creditMatch
       ? ar
-        ? " (خيار Cloudroom Mac السحابي مكلّف: 207 رصيد/دقيقة)"
-        : " (Cloudroom Mac costs 207 credits/min)"
+        ? ` (خيار Cloudroom Mac السحابي مكلّف: ${creditMatch[1]} رصيد/دقيقة)`
+        : ` (Cloudroom Mac costs ${creditMatch[1]} credits/min)`
       : "";
     return {
       plain: ar
@@ -341,8 +369,9 @@ export function humanizeTechnicalText(
     .replace(/\b\d{1,2}:\d{2}Z\b/gi, "")
     .replace(/\bmanifest\/REPORT\b|\bREPORT\b/g, "")
     .replace(/\b[0-9a-f]{7,40}\b/gi, "")
-    .replace(/XcodeBuildMCP|spawn\s+xcrun\s+ENOENT|core\.autocrlf=true|no-llm-wasm|Windows junction|cap:sync:ios|TypeScript\s+checkproject|Firebase\s+iOS|AASA\s+404/gi, "")
-    .replace(/\b(?:MemoryDb|trapServices|getDoc|TAP|ENOENT|xcrun|DEX|JVM|BOM|SHA-256|SwiftPM|Capacitor|EPERM|FCM)\b/gi, "")
+    .replace(/XcodeBuildMCP|spawn\s+xcrun\s+ENOENT|core\.autocrlf=true|Windows junction|cap:sync:ios/gi, "")
+    .replace(/\b(?:TAP|ENOENT|xcrun|DEX|JVM|BOM|SHA-256|SwiftPM|Capacitor|EPERM|FCM)\b/gi, "")
+    .replace(/\b[a-z]+[A-Z][A-Za-z0-9]+\b/g, "")
     .replace(/(?:دليل|بصمة|متابعة|المرجع|في|عند|بلا)\s*[:.,؛)]?\s*(?=[.،,)]|$)/g, "")
     .replace(/\(\s*\)/g, "")
     .replace(/\s{2,}/g, " ")
@@ -446,21 +475,23 @@ export function classifyExecutiveReviewResolution(input: {
   const hasDependencyWait = DEPENDENCY_WAIT_RE.test(allText);
   const isReadyRelease = READY_FOR_RELEASE_RE.test(allText) && !holdInfo.isHold;
 
-  // 1. Auto-approve verified internal non-critical tasks in full_autonomous projects.
+  // 1. Auto-approve verified internal tasks in full_autonomous projects.
   //    Wait/dependency phrases inside historical *evidence* items must not override a final Critic pass!
   const criticPassedCleanly =
     task.criticVerdict === "pass" && !HARD_FAILURE_RE.test(task.criticSummary);
+  const hasLatestOpenBugs = OPEN_SOFTWARE_BUG_RE.test(task.criticSummary);
+  const hasLatestPhysical = PHYSICAL_HUMAN_BLOCKER_RE.test(task.criticSummary);
   if (
     project &&
     !project.pausedByOwner &&
     project.autonomyMode === "full_autonomous" &&
     !gate.requiresOwner &&
     (!holdInfo.isHold || criticPassedCleanly) &&
-    task.riskLevel !== "critical" &&
-    (criticPassedCleanly ||
-      (task.riskLevel === "low" &&
+    ((criticPassedCleanly && !hasLatestOpenBugs && !hasLatestPhysical) ||
+      (task.riskLevel !== "critical" &&
+        task.riskLevel === "low" &&
         VERIFIED_PASS_RE.test(task.criticSummary) &&
-        !OPEN_SOFTWARE_BUG_RE.test(task.criticSummary)))
+        !hasLatestOpenBugs))
   ) {
     return {
       action: "auto_approve",
@@ -482,8 +513,6 @@ export function classifyExecutiveReviewResolution(input: {
   ]
     .filter(Boolean)
     .join("\n");
-  const hasLatestOpenBugs = OPEN_SOFTWARE_BUG_RE.test(task.criticSummary);
-  const hasLatestPhysical = PHYSICAL_HUMAN_BLOCKER_RE.test(task.criticSummary);
   const hasLatestDependency = DEPENDENCY_WAIT_RE.test(latestText) && !hasLatestOpenBugs;
 
   // 2. Auto-defer dependency waits silently so they don't clog review queues.
@@ -509,8 +538,23 @@ export function classifyExecutiveReviewResolution(input: {
   }
 
   // 3a. Physical hardware / Mac / devices / signing-only blocker with zero open local bugs.
-  if ((hasLatestPhysical || (hasPhysicalBlocker && !hasOpenBugs)) && !hasLatestOpenBugs) {
-    const isMacIos = /Mac|Xcode|iPhone|Apple|App Store/i.test(allText);
+  const sanitizedLatestForPlatform = latestText.replace(
+    APPLE_EXCLUSION_CLAUSE_RE,
+    " ",
+  );
+  if (
+    (hasLatestPhysical ||
+      (hasPhysicalBlocker &&
+        !hasOpenBugs &&
+        PHYSICAL_HUMAN_BLOCKER_RE.test(sanitizedLatestForPlatform))) &&
+    !hasLatestOpenBugs
+  ) {
+    const titleIsAndroidOnly =
+      ANDROID_ONLY_TITLE_RE.test(task.title) &&
+      !APPLE_IOS_EXPLICIT_RE.test(task.title);
+    const isMacIos =
+      !titleIsAndroidOnly &&
+      APPLE_IOS_EXPLICIT_RE.test(sanitizedLatestForPlatform);
     if (isMacIos) {
       return {
         action: "auto_escalate_human",
@@ -592,6 +636,7 @@ export function classifyExecutiveReviewResolution(input: {
 
 export type AutonomousDeadlockKind =
   | "none"
+  | "paused_without_owner"
   | "auto_advance_disabled"
   | "backlog_stalled"
   | "dependency_deadlock";
@@ -652,7 +697,6 @@ export function detectAutonomousProjectDeadlock(input: {
   const project = input.project;
   if (
     !project ||
-    project.status !== "active" ||
     project.pausedByOwner ||
     (project.autonomyMode !== "autopilot_gated" &&
       project.autonomyMode !== "full_autonomous")
@@ -664,6 +708,39 @@ export function detectAutonomousProjectDeadlock(input: {
   const unfinished = input.tasks.filter(
     (t) => t.projectId === pid && t.stage !== "done",
   );
+  if (project.status === "paused") {
+    if (project.autonomyMode !== "full_autonomous" || unfinished.length === 0) {
+      return empty;
+    }
+    const backlogAgentIds = unfinished
+      .filter((t) => t.stage === "backlog" && t.ownerKind === "agent")
+      .map((t) => t.id);
+    const dependencyHoldIds = unfinished
+      .filter(
+        (t) =>
+          t.stage === "blocked" &&
+          t.ownerKind === "agent" &&
+          classifyBlockedTaskHandling({
+            task: t,
+            project,
+            subtasks: input.subtasks,
+          }) === "gm_waiting_hold",
+      )
+      .map((t) => t.id);
+    return {
+      deadlocked: true,
+      kind: "paused_without_owner",
+      unfinishedCount: unfinished.length,
+      backlogAgentIds,
+      dependencyHoldIds,
+      reason: ar
+        ? "المشروع في حالة paused رغم عدم إيقافه من المالك وفي وضع الاستقلالية الكاملة."
+        : "Project is paused without owner pause while in full autonomous mode.",
+    };
+  }
+  if (project.status !== "active") {
+    return empty;
+  }
   if (unfinished.length === 0) return empty;
 
   const unfinishedIds = new Set(unfinished.map((t) => t.id));

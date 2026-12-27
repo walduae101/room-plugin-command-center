@@ -259,6 +259,10 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     expect(db.getTask(holdTask.id)?.reviewLane).toBe("executive_review");
     expect(db.getTask(passTask.id)?.stage).toBe("done");
     expect(sent.length).toBeGreaterThanOrEqual(1);
+    // Per-project isolation: batch targets proj_p's dedicated GM thread, not global Executive GM
+    expect(db.getProject("proj_p")?.gmThreadId).toBeTruthy();
+    expect(db.getGmThreadId()).toBeNull();
+    expect(JSON.stringify(sent[0])).toContain("[PROJECT GM TECHNICAL REVIEW BATCH]");
 
     // Watchdog promotes stale gm_review (> 4m) -> executive_review
     const staleTask = db.createTask({

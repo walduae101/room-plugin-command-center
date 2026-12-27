@@ -2,7 +2,6 @@ import "./app.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
-  ThreadChat,
   UrlLink,
   definePluginApp,
   experimental_useAppPanel,
@@ -30,9 +29,11 @@ import {
   computeProjectProgress,
   computeTaskProgress,
   evaluateHumanOnlyClaim,
+  formatCompactRelativeActivity,
   humanizeTechnicalText,
   nextSubtaskStatus,
   resolveTextDir,
+  sortProjectsByPinAndActivity,
   type AgentSeat,
   type AutonomyMode,
   type IntakeStatus,
@@ -45,7 +46,11 @@ import {
 } from "./src/shared/ui-model";
 import {
   applySnapshot,
+  fetchBoardSnapshotDeduped,
+  setActiveChatSeatId,
   setActiveTab,
+  setGmAutoStartProjectId,
+  setGmChatScope,
   setInspectedTarget,
   setLocalLocale,
   setPlanView,
@@ -53,11 +58,22 @@ import {
   useBoardUi,
   type BoardTabId,
 } from "./src/app/store";
+import { AgentChatTabs, TeamChatterStrip } from "./src/app/AgentChatTabs";
+import { CommandPalette } from "./src/app/CommandPalette";
+import { ModalPortal } from "./src/app/ModalPortal";
+import { VelocityPulseStrip } from "./src/app/VelocityPulseStrip";
+import { ExecutiveLiveFollowUps } from "./src/app/ExecutiveLiveFollowUps";
+import { buildExecutivePortfolioSummary } from "./src/shared/executive-followups";
 import { TeamStudio } from "./src/app/TeamStudio";
 import { ReviewDrawer } from "./src/app/ReviewDrawer";
 import { RosterAndDecisions } from "./src/app/RosterAndDecisions";
 import { ProjectAgentModelsPanel } from "./src/app/ProjectAgentModelsPanel";
 import { ProjectReferencesPanel } from "./src/app/ProjectReferencesPanel";
+import { ProjectMemoryPanel } from "./src/app/ProjectMemoryPanel";
+import { CapabilitiesHub } from "./src/app/CapabilitiesHub";
+import { SettingsStudio } from "./src/app/SettingsStudio";
+import { TaskDagView } from "./src/app/TaskDagView";
+import { InteractiveThreadChat, copyTextToClipboard } from "./src/app/InteractiveThreadChat";
 import {
   ProjectManagerModal,
   type ProjectManagerModalMode,
@@ -76,6 +92,8 @@ import {
   type AwarenessNotificationItem,
 } from "./src/app/notifications-store";
 import { NeedsYouCard } from "./src/app/NeedsYouCard";
+import { SmartHarnessRadarPill } from "./src/app/SmartHarnessRadarPill";
+import { OvernightHeaderControl } from "./src/app/OvernightBanner";
 import { unlockCcAudioContext } from "./src/shared/sound-catalog";
 import { projectAccentHex } from "./src/shared/project-identity";
 
@@ -130,6 +148,25 @@ const INTAKE_LABELS_EN: Record<IntakeStatus, string> = {
 };
 
 /* ── Minimal crisp stroke icons (16px, zero external deps) ────────────────── */
+
+function ExecutiveCrownIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 18h18l-1.5-11-5 4.5L12 5l-2.5 6.5-5-4.5L3 18Z" />
+      <path d="M4 21h16" />
+    </svg>
+  );
+}
 
 function NavIcon({ kind }: { kind: BoardTabId }) {
   const props = {
@@ -219,15 +256,34 @@ function ProgressRing({
 
 /* ── Global Bridge (hydration + realtime) ─────────────────────────────────── */
 
+let overnightBodyDatasetCount = 0;
+
+function useSyncOvernightBodyDataset(active: boolean) {
+  useEffect(() => {
+    if (typeof document === "undefined" || !active) return;
+    overnightBodyDatasetCount += 1;
+    document.body.dataset.ccOvernight = "true";
+    return () => {
+      overnightBodyDatasetCount = Math.max(0, overnightBodyDatasetCount - 1);
+      if (overnightBodyDatasetCount === 0) {
+        delete document.body.dataset.ccOvernight;
+      }
+    };
+  }, [active]);
+}
+
 function CommandCenterBridge() {
+  const { snapshot } = useBoardUi();
+  const isOvernightActive = Boolean(snapshot.overnightMission?.active);
   const rpc = useRpc<typeof rpcContract>();
+
+  useSyncOvernightBodyDataset(isOvernightActive);
 
   useEffect(() => {
     let cancelled = false;
-    rpc
-      .call("getBoardSnapshot", null)
-      .then((res) => {
-        if (!cancelled) applySnapshot(res.snapshot);
+    fetchBoardSnapshotDeduped(() => rpc.call("getBoardSnapshot", null), "hydrate")
+      .then((snap) => {
+        if (!cancelled) applySnapshot(snap, { source: "hydrate" });
       })
       .catch(() => {
         // Panel retries cleanly on mount.
@@ -239,7 +295,7 @@ function CommandCenterBridge() {
 
   useRealtime("state-changed", (payload) => {
     if (payload && typeof payload === "object" && "schemaVersion" in payload) {
-      applySnapshot(payload as Parameters<typeof applySnapshot>[0]);
+      applySnapshot(payload as Parameters<typeof applySnapshot>[0], { source: "realtime" });
     }
   });
 
@@ -269,9 +325,17 @@ function CommandCenterBridge() {
     const text = res.item.reason
       ? `${res.item.projectName}: ${res.item.title} — ${res.item.reason}`
       : `${res.item.projectName}: ${res.item.title}`;
-    if (res.item.kind === "escalation") toast.warning(text);
-    else if (res.item.kind === "milestone" || res.item.kind === "team") toast.success(text);
-    else toast.info(text);
+    if (
+      res.item.kind === "escalation" ||
+      res.item.kind === "takeover" ||
+      res.item.kind === "interaction"
+    ) {
+      toast.warning(text);
+    } else if (res.item.kind === "milestone" || res.item.kind === "team") {
+      toast.success(text);
+    } else {
+      toast.info(text);
+    }
   });
 
   return <SelfUpdateBar />;
@@ -283,10 +347,9 @@ function useHydrateSnapshot() {
   useEffect(() => {
     if (hydrated) return;
     let cancelled = false;
-    rpc
-      .call("getBoardSnapshot", null)
-      .then((res) => {
-        if (!cancelled) applySnapshot(res.snapshot);
+    fetchBoardSnapshotDeduped(() => rpc.call("getBoardSnapshot", null), "hydrate")
+      .then((snap) => {
+        if (!cancelled) applySnapshot(snap, { source: "hydrate" });
       })
       .catch(() => {
         // Keep default empty state if host offline.
@@ -297,26 +360,154 @@ function useHydrateSnapshot() {
   }, [hydrated, rpc]);
 }
 
-/* ── Fixed Tab 1: Single Executive GM Chat ────────────────────────────────── */
+/* ── Fixed Tab 1: Executive GM (Golden) & Per-Project GM Chat ─────────────── */
 
-function GmChatFixedTab() {
+export function GmChatFixedTab() {
   useHydrateSnapshot();
-  const { snapshot, locale, selectedProjectId } = useBoardUi();
+  const {
+    snapshot,
+    locale,
+    selectedProjectId,
+    gmChatScope,
+    activeChatSeatId,
+    gmAutoStartProjectId,
+  } = useBoardUi();
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useRoomNavigate();
+  const sidebar = experimental_useSidebarThreads();
   const ar = locale === "ar";
   const [starting, setStarting] = useState(false);
-  const [gmView, setGmView] = useState<"executive" | "project">("executive");
+  const [staffingBusy, setStaffingBusy] = useState(false);
 
-  const focusedId = snapshot.focusedProjectId ?? selectedProjectId;
-  const focusedProject = focusedId
-    ? snapshot.projects.find((p) => p.projectId === focusedId) ?? null
+  const projectActivityById = useMemo(() => {
+    const act = new Map<string, number>();
+    for (const t of sidebar.threads ?? []) {
+      if (t.isArchived || !t.projectId) continue;
+      const ts = Math.max(t.updatedAt || 0, t.latestAttentionAt || 0);
+      if (ts > (act.get(t.projectId) ?? 0)) act.set(t.projectId, ts);
+    }
+    return act;
+  }, [sidebar.threads]);
+  const visibleProjects = useMemo(
+    () =>
+      sortProjectsByPinAndActivity(
+        snapshot.projects.filter((p) => !p.hidden),
+        projectActivityById,
+      ),
+    [snapshot.projects, projectActivityById],
+  );
+  const execPortfolioSummary = useMemo(
+    () => buildExecutivePortfolioSummary(snapshot, projectActivityById),
+    [snapshot, projectActivityById],
+  );
+  const quickProject =
+    selectedProjectId && visibleProjects.some((p) => p.projectId === selectedProjectId)
+      ? visibleProjects.find((p) => p.projectId === selectedProjectId) ?? null
+      : null;
+  const fallbackScope =
+    selectedProjectId && visibleProjects.some((p) => p.projectId === selectedProjectId)
+      ? selectedProjectId
+      : "executive";
+  const activeScope =
+    gmChatScope === "executive"
+      ? "executive"
+      : gmChatScope && visibleProjects.some((p) => p.projectId === gmChatScope)
+        ? gmChatScope
+        : fallbackScope;
+  const focusedProject =
+    activeScope !== "executive"
+      ? snapshot.projects.find((p) => p.projectId === activeScope) ?? null
+      : null;
+
+  const selectedSeat =
+    activeChatSeatId && activeChatSeatId !== "executive" && activeChatSeatId !== "project_gm"
+      ? snapshot.seats.find(
+          (s) => s.id === activeChatSeatId && !s.archived && !s.isGm && s.lifecycleStatus !== "retired",
+        ) ?? null
+      : null;
+
+  const effectiveView: "executive" | "project" | "seat" = selectedSeat
+    ? "seat"
+    : activeChatSeatId === "executive"
+      ? "executive"
+      : focusedProject
+        ? "project"
+        : "executive";
+  const isExecutive = effectiveView === "executive";
+  const isSeatView = effectiveView === "seat" && Boolean(selectedSeat);
+  const activeTabValue = isSeatView
+    ? selectedSeat!.id
+    : isExecutive
+      ? "executive"
+      : "project_gm";
+
+  const seatProjectScope = selectedSeat
+    ? selectedSeat.scope === "project" && selectedSeat.projectId
+      ? selectedSeat.projectId
+      : focusedProject?.projectId ?? null
     : null;
-  const hasProjectCustomGm = focusedProject?.gmMode === "custom";
-  const effectiveView = hasProjectCustomGm ? gmView : "executive";
-  const activeThreadId =
-    effectiveView === "project" ? focusedProject?.gmThreadId ?? null : snapshot.gmThreadId;
+  const seatThreadRec = selectedSeat
+    ? (snapshot.seatThreads ?? []).find(
+        (st) =>
+          st.seatId === selectedSeat.id &&
+          (st.projectId ?? null) === (seatProjectScope ?? null),
+      ) ?? null
+    : null;
+  const seatActiveTask = selectedSeat
+    ? snapshot.tasks.find(
+        (t) =>
+          t.assignedSeatId === selectedSeat.id &&
+          (!focusedProject || t.projectId === focusedProject.projectId) &&
+          t.stage === "doing",
+      ) ?? null
+    : null;
+
+  const activeThreadId = isSeatView
+    ? seatThreadRec?.threadId ?? null
+    : effectiveView === "project"
+      ? focusedProject?.gmThreadId ?? null
+      : snapshot.gmThreadId;
+  const projectAccent = focusedProject ? projectAccentHex(focusedProject.name) : undefined;
+  const frameMessages = (snapshot.agentMessages ?? []).filter(
+    (m) => !focusedProject || m.projectId === focusedProject.projectId,
+  );
+
+  const ensureSeatChat = async (seat: AgentSeat, forceRecreate = false) => {
+    setStarting(true);
+    try {
+      const targetProj =
+        seat.scope === "project" && seat.projectId
+          ? seat.projectId
+          : focusedProject?.projectId ?? null;
+      const res = await rpc.call("ensureAgentSeatThread", {
+        seatId: seat.id,
+        projectId: targetProj,
+        forceRecreate,
+      });
+      applySnapshot(res.snapshot);
+      toast.success(
+        res.created
+          ? ar
+            ? `تم تشغيل محادثة ${seat.name}`
+            : `Opened chat for ${seat.name}`
+          : ar
+            ? `تم الاتصال بمحادثة ${seat.name}`
+            : `Connected to ${seat.name}`,
+      );
+    } catch (err) {
+      toast.error(
+        `${ar ? "تعذّر فتح محادثة الوكيل" : "Could not open agent chat"}: ${String(err).slice(0, 100)}`,
+      );
+    } finally {
+      setStarting(false);
+    }
+  };
 
   const startOrReconnectGm = async (forceRecreate = false) => {
+    if (isSeatView && selectedSeat) {
+      await ensureSeatChat(selectedSeat, forceRecreate);
+      return;
+    }
     setStarting(true);
     try {
       if (effectiveView === "project" && focusedProject) {
@@ -354,93 +545,265 @@ function GmChatFixedTab() {
     }
   };
 
+  const handleStaffAndWakeTeam = async () => {
+    if (!focusedProject) return;
+    setStaffingBusy(true);
+    try {
+      const res = await rpc.call("triggerTeamStaffing", {
+        projectId: focusedProject.projectId,
+      });
+      applySnapshot(res.snapshot);
+      toast.success(
+        ar
+          ? `تم تنشيط الفريق: توظيف ${res.hiredSeatIds.length}، إيقاظ ${res.awakenedSeatIds.length}، تشغيل ${res.kickedTaskIds.length}`
+          : `Team active: ${res.hiredSeatIds.length} hired, ${res.awakenedSeatIds.length} awakened, ${res.kickedTaskIds.length} kicked`,
+      );
+    } catch (err) {
+      toast.error(String(err).slice(0, 100));
+    } finally {
+      setStaffingBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (
+      !gmAutoStartProjectId ||
+      !focusedProject ||
+      focusedProject.projectId !== gmAutoStartProjectId ||
+      starting
+    ) {
+      return;
+    }
+    setGmAutoStartProjectId(null);
+    if (!focusedProject.gmThreadId) {
+      void startOrReconnectGm(false);
+    }
+  }, [gmAutoStartProjectId, focusedProject?.projectId, focusedProject?.gmThreadId, starting]);
+
+  const isOvernightActive = Boolean(snapshot.overnightMission?.active);
+
   return (
-    <div className="cc-fixed-flush" dir={ar ? "rtl" : "ltr"}>
-      <div className="cc-fixed-bar">
-        <div className="cc-chip-row">
-          {hasProjectCustomGm ? (
-            <>
-              <button
-                type="button"
-                className="cc-btn cc-btn-sm"
-                aria-pressed={effectiveView === "executive"}
-                onClick={() => setGmView("executive")}
-              >
-                {ar ? "GM التنفيذي" : "Executive GM"}
-              </button>
-              <button
-                type="button"
-                className="cc-btn cc-btn-sm"
-                aria-pressed={effectiveView === "project"}
-                onClick={() => setGmView("project")}
-              >
-                {focusedProject?.name} GM
-              </button>
-            </>
-          ) : focusedProject ? (
-            <ProjectBadge
-              projectId={focusedProject.projectId}
-              name={focusedProject.name}
-            />
-          ) : (
-            <span className="cc-meta-chip">
-              {ar
-                ? `جميع المشاريع (${snapshot.projects.length})`
-                : `All Projects (${snapshot.projects.length})`}
+    <div
+      className={
+        (isExecutive
+          ? "cc-fixed-flush cc-gm-exec-frame"
+          : isSeatView
+            ? "cc-fixed-flush cc-gm-proj-frame cc-seat-chat-frame"
+            : "cc-fixed-flush cc-gm-proj-frame") +
+        (isOvernightActive ? " cc-theme-overnight" : "")
+      }
+      data-overnight={isOvernightActive ? "true" : "false"}
+      style={
+        isSeatView && selectedSeat
+          ? ({ "--cc-seat-accent": selectedSeat.color || "#4d88f7" } as React.CSSProperties)
+          : !isExecutive && projectAccent
+            ? ({ "--cc-proj-accent": projectAccent } as React.CSSProperties)
+            : undefined
+      }
+      dir={ar ? "rtl" : "ltr"}
+    >
+      {isExecutive ? <span className="cc-gm-exec-sheen" aria-hidden="true" /> : null}
+      {isExecutive ? (
+        <div className="cc-fixed-bar cc-gm-exec-bar cc-gm-exec-boardroom-header">
+          <div className="cc-gm-exec-identity">
+            <span className="cc-agent-tab-icon cc-agent-icon-exec" aria-hidden="true">
+              <ExecutiveCrownIcon />
             </span>
-          )}
-        </div>
-        <div className="cc-row-actions">
-          {focusedId ? (
+            <div className="cc-gm-exec-title-block">
+              <strong className="cc-gm-exec-title">
+                {ar ? "GM التنفيذي" : "Executive GM"}
+              </strong>
+              <div className="cc-exec-pulse-pills">
+                <span className="cc-exec-pulse-pill cc-ltr-num">
+                  {ar
+                    ? `${execPortfolioSummary.totalProjects} مشروعاً`
+                    : `${execPortfolioSummary.totalProjects} projects`}
+                </span>
+                <span className="cc-exec-pulse-pill is-active cc-ltr-num">
+                  {ar
+                    ? `${execPortfolioSummary.activeProjects.length} نشط`
+                    : `${execPortfolioSummary.activeProjects.length} active`}
+                </span>
+                {execPortfolioSummary.noGoalProjects.length > 0 ? (
+                  <span className="cc-exec-pulse-pill is-nogoal cc-ltr-num">
+                    {ar
+                      ? `${execPortfolioSummary.noGoalProjects.length} بلا هدف`
+                      : `${execPortfolioSummary.noGoalProjects.length} no goal`}
+                  </span>
+                ) : null}
+                {execPortfolioSummary.completedProjects.length > 0 ? (
+                  <span className="cc-exec-pulse-pill is-done cc-ltr-num">
+                    {ar
+                      ? `${execPortfolioSummary.completedProjects.length} مكتمل`
+                      : `${execPortfolioSummary.completedProjects.length} done`}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          <div className="cc-row-actions cc-agent-bar-actions">
+            {quickProject ? (
+              <button
+                type="button"
+                className="cc-btn cc-btn-sm cc-btn-gm-exec-subtle"
+                onClick={() => {
+                  setGmAutoStartProjectId(null);
+                  setActiveChatSeatId("project_gm");
+                  setGmChatScope(quickProject.projectId);
+                }}
+              >
+                {ar ? `← فريق ${quickProject.name}` : `← ${quickProject.name} team`}
+              </button>
+            ) : null}
+            {snapshot.executiveOpsThreadId ? (
+              <button
+                type="button"
+                className="cc-btn cc-btn-sm cc-btn-gm-exec-subtle"
+                onClick={() => navigate.toThread(snapshot.executiveOpsThreadId!, { split: true })}
+              >
+                {ar ? "سجل العمليات" : "Ops Log"}
+              </button>
+            ) : null}
             <button
               type="button"
-              className="cc-btn cc-btn-sm"
-              onClick={() => {
-                setGmView("executive");
-                void rpc
-                  .call("focusGmProject", { projectId: null })
-                  .then((res) => applySnapshot(res.snapshot));
-              }}
+              className="cc-btn cc-btn-sm cc-btn-gm-exec-subtle"
+              disabled={starting}
+              onClick={() => void startOrReconnectGm(false)}
             >
-              {ar ? "عرض الكل" : "All"}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="cc-btn cc-btn-sm"
-            disabled={starting}
-            onClick={() => void startOrReconnectGm(false)}
-          >
-            {starting
-              ? ar
-                ? "جاري التجهيز..."
-                : "Starting..."
-              : activeThreadId
+              {starting
                 ? ar
-                  ? "تحقق من GM"
-                  : "Reconnect"
-                : effectiveView === "project"
+                  ? "جاري التجهيز..."
+                  : "Starting..."
+                : activeThreadId
                   ? ar
-                    ? "بدء GM المشروع"
-                    : "Start Project GM"
+                    ? "تحقق من الجلسة"
+                    : "Reconnect"
                   : ar
-                    ? "بدء GM الموحّد"
+                    ? "بدء GM التنفيذي"
                     : "Start Executive GM"}
-          </button>
-          {activeThreadId ? (
+            </button>
+            {activeThreadId ? (
+              <>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm cc-btn-gm-exec-subtle"
+                  onClick={() => navigate.toThread(activeThreadId, { split: true })}
+                >
+                  {ar ? "فتح في Cloudroom" : "Open in Cloudroom"}
+                </button>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm cc-btn-gm-exec-subtle"
+                  disabled={starting}
+                  onClick={() => void startOrReconnectGm(true)}
+                >
+                  {ar ? "تحديث الجلسة" : "Refresh"}
+                </button>
+              </>
+            ) : null}
+          </div>
+        </div>
+      ) : (
+        <div className="cc-fixed-bar cc-gm-proj-bar cc-agent-tabs-header">
+          <AgentChatTabs
+            seats={snapshot.seats}
+            tasks={snapshot.tasks}
+            seatThreads={snapshot.seatThreads ?? []}
+            agentMessages={snapshot.agentMessages ?? []}
+            project={focusedProject}
+            activeValue={activeTabValue}
+            locale={locale}
+            onSelect={(val, tabItem) => {
+              setGmAutoStartProjectId(null);
+              if (val === "executive") {
+                setActiveChatSeatId("executive");
+                setGmChatScope("executive");
+                return;
+              }
+              if (val === "project_gm") {
+                setActiveChatSeatId("project_gm");
+                if (focusedProject) setGmChatScope(focusedProject.projectId);
+                return;
+              }
+              setActiveChatSeatId(val);
+              if (tabItem && !tabItem.seatThreadId) {
+                void ensureSeatChat(tabItem.seat, false);
+              }
+            }}
+          />
+          <div className="cc-row-actions cc-agent-bar-actions">
+            {focusedProject ? (
+              <button
+                type="button"
+                className="cc-btn cc-btn-sm"
+                disabled={staffingBusy}
+                onClick={() => void handleStaffAndWakeTeam()}
+              >
+                {staffingBusy
+                  ? ar ? "ينشّط..." : "Waking..."
+                  : ar ? "تنشيط وتوزيع الفريق" : "Wake & staff team"}
+              </button>
+            ) : null}
+            {isSeatView && seatActiveTask?.activeThreadId ? (
+              <button
+                type="button"
+                className="cc-btn cc-btn-sm cc-btn-primary"
+                onClick={() => navigate.toThread(seatActiveTask.activeThreadId!, { split: true })}
+              >
+                {ar ? "خيط المهمة الحيّة" : "Open live task"}
+              </button>
+            ) : null}
             <button
               type="button"
               className="cc-btn cc-btn-sm"
               disabled={starting}
-              onClick={() => void startOrReconnectGm(true)}
+              onClick={() => void startOrReconnectGm(false)}
             >
-              {ar ? "تحديث جلسة GM" : "Refresh GM session"}
+              {starting
+                ? ar
+                  ? "جاري التجهيز..."
+                  : "Starting..."
+                : activeThreadId
+                  ? ar
+                    ? "تحقق من الجلسة"
+                    : "Reconnect"
+                  : isSeatView
+                    ? ar ? `بدء ${selectedSeat!.name}` : `Start ${selectedSeat!.name}`
+                    : ar ? "بدء GM المشروع" : "Start Project GM"}
             </button>
-          ) : null}
+            {activeThreadId ? (
+              <>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm"
+                  onClick={() => navigate.toThread(activeThreadId, { split: true })}
+                >
+                  {ar ? "فتح في Cloudroom" : "Open in Cloudroom"}
+                </button>
+                <button
+                  type="button"
+                  className="cc-btn cc-btn-sm"
+                  disabled={starting}
+                  onClick={() => void startOrReconnectGm(true)}
+                >
+                  {ar ? "تحديث الجلسة" : "Refresh"}
+                </button>
+              </>
+            ) : null}
+          </div>
         </div>
-      </div>
+      )}
 
-      {snapshot.gmToolsUpgradePending && effectiveView === "executive" ? (
+      {focusedProject ? (
+        <TeamChatterStrip
+          messages={frameMessages}
+          projectName={focusedProject.name}
+          locale={locale}
+        />
+      ) : null}
+
+      {snapshot.gmToolsUpgradePending && isExecutive ? (
         <div className="cc-gm-shield-banner" role="status">
           <span dir={ar ? "rtl" : "ltr"}>
             {ar
@@ -458,17 +821,40 @@ function GmChatFixedTab() {
         </div>
       ) : null}
 
+      {isExecutive ? (
+        <VelocityPulseStrip
+          snapshot={snapshot}
+          locale={locale}
+          compact
+        />
+      ) : null}
+
       {activeThreadId ? (
-        <div className="cc-fixed-chat">
-          <ThreadChat
+        <div
+          className={
+            isExecutive
+              ? "cc-fixed-chat cc-gm-exec-chatbox"
+              : "cc-fixed-chat cc-gm-proj-chatbox"
+          }
+        >
+          <InteractiveThreadChat
             threadId={activeThreadId}
+            projectId={focusedProject?.projectId ?? null}
+            locale={locale}
             variant="compact"
             layout="contained"
             permissionPolicy="editable"
+            hideNativeFollowUps={isExecutive}
           />
         </div>
       ) : (
-        <div className="cc-inspector-empty">
+        <div
+          className={
+            isExecutive
+              ? "cc-inspector-empty cc-gm-exec-chatbox cc-gm-exec-empty"
+              : "cc-inspector-empty cc-gm-proj-chatbox"
+          }
+        >
           <p className="cc-empty-state">
             {effectiveView === "project" && focusedProject
               ? ar
@@ -480,20 +866,72 @@ function GmChatFixedTab() {
           </p>
           <button
             type="button"
-            className="cc-btn cc-btn-primary"
+            className={isExecutive ? "cc-btn cc-btn-gm-exec" : "cc-btn cc-btn-primary"}
             disabled={starting}
             onClick={() => void startOrReconnectGm(false)}
           >
-            {effectiveView === "project"
-              ? ar
-                ? "تشغيل GM المشروع"
-                : "Start Project GM"
-              : ar
-                ? "تشغيل المدير العام الواحد"
-                : "Start Single Executive GM"}
+            {isExecutive ? <ExecutiveCrownIcon /> : null}
+            <span>
+              {effectiveView === "project"
+                ? ar
+                  ? "تشغيل GM المشروع"
+                  : "Start Project GM"
+                : ar
+                  ? "تشغيل المدير العام التنفيذي"
+                  : "Start Executive GM"}
+            </span>
           </button>
         </div>
       )}
+
+      {isExecutive ? (
+        <ExecutiveLiveFollowUps
+          snapshot={snapshot}
+          projectActivityById={projectActivityById}
+          locale={locale}
+          disabled={starting}
+          onSendPrompt={async ({ prompt, label, projectId }) => {
+            try {
+              const res = await rpc.call("sendExecutiveGmFollowUp", {
+                prompt,
+                label,
+                projectId: projectId ?? null,
+                includeLivePulse: true,
+              });
+              applySnapshot(res.snapshot, { source: "rpc" });
+              toast.success(
+                ar ? "تم إرسال المتابعة إلى GM التنفيذي" : "Sent to Executive GM",
+              );
+            } catch (err) {
+              toast.error(
+                `${ar ? "تعذّر إرسال المتابعة" : "Could not send follow-up"}: ${String(err).slice(0, 100)}`,
+              );
+              throw err;
+            }
+          }}
+          onSaveCustomFollowUps={async (items) => {
+            try {
+              const res = await rpc.call("saveExecutiveCustomFollowUps", { items });
+              applySnapshot(res.snapshot, { source: "rpc" });
+              toast.success(
+                ar ? "تم حفظ المتابعات المخصّصة" : "Saved custom follow-ups",
+              );
+            } catch (err) {
+              toast.error(String(err).slice(0, 120));
+              throw err;
+            }
+          }}
+          onQuickIgnite={async (projectId) => {
+            const res = await rpc.call("quickIgniteDormantProject", { projectId });
+            applySnapshot(res.snapshot, { source: "rpc" });
+            toast.success(
+              ar
+                ? "تم إرسال شرارة الانطلاق وخريطة الطريق المقترحة إلى GM التنفيذي"
+                : "Quick-Ignite roadmap pitch sent to Executive GM",
+            );
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -502,7 +940,7 @@ function GmChatFixedTab() {
 
 function AgentInspectorFixedTab() {
   useHydrateSnapshot();
-  const { snapshot, locale, inspectedTaskId, inspectedSeatId } = useBoardUi();
+  const { snapshot, locale, inspectedTaskId, inspectedSeatId, selectedProjectId } = useBoardUi();
   const targetState = experimental_useFixedTabTarget(INSPECTOR_TAB);
 
   const taskId = targetState?.target?.taskId ?? inspectedTaskId;
@@ -541,6 +979,10 @@ function AgentInspectorFixedTab() {
       task={task}
       project={project}
       seat={seat}
+      seats={snapshot.seats}
+      seatThreads={snapshot.seatThreads ?? []}
+      selectedProjectId={project?.projectId ?? selectedProjectId ?? snapshot.focusedProjectId}
+      onSelectSeat={(nextSeatId) => setInspectedTarget({ seatId: nextSeatId, taskId: null })}
       subtasks={subtasks}
       evidence={evidence}
       pipeline={pipeline}
@@ -690,6 +1132,7 @@ function CommandCenterPanel() {
   const [modelsDrawerOpen, setModelsDrawerOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [autoEnhanceBreakdown, setAutoEnhanceBreakdown] = useState(true);
   const [enhancingGoal, setEnhancingGoal] = useState(false);
   const [preEnhanceGoal, setPreEnhanceGoal] = useState<string | null>(null);
@@ -708,6 +1151,25 @@ function CommandCenterPanel() {
     Array<{ id: string; name: string; sourcePath: string | null }>
   >([]);
   const [loadingHidden, setLoadingHidden] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(() => {
+    try {
+      return typeof localStorage !== "undefined" && localStorage.getItem("cc_rail_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [draggingPinnedId, setDraggingPinnedId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    projectId: string;
+    position: "before" | "after";
+  } | null>(null);
+  const [optimisticPinOrder, setOptimisticPinOrder] = useState<string[] | null>(null);
+  const [pickerActiveIdx, setPickerActiveIdx] = useState<number>(-1);
+  const pinOrderReqIdRef = useRef(0);
+  const pinOrderInFlightRef = useRef(false);
+  const pendingPinOrderRef = useRef<string[] | null>(null);
+  const focusReqSeqRef = useRef(0);
+  const pickerListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -721,14 +1183,36 @@ function CommandCenterPanel() {
     ? snapshot.projects.find((p) => p.projectId === selectedProjectId) ?? null
     : null;
 
+  const lastGoalProjectIdRef = useRef<string | null>(null);
   useEffect(() => {
-    setGoalDraft(selectedProject?.ultimateGoal ?? "");
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, []);
+  useEffect(() => {
+    const pid = selectedProject?.projectId ?? null;
+    if (lastGoalProjectIdRef.current !== pid) {
+      lastGoalProjectIdRef.current = pid;
+      setGoalDraft(selectedProject?.ultimateGoal ?? "");
+      setEditingGoal(!(selectedProject?.ultimateGoal?.trim()));
+      setComposerDrawer("none");
+      setAddingSubtaskFor(null);
+      setTaskMenuOpenId(null);
+      return;
+    }
+    if (!editingGoal) {
+      setGoalDraft(selectedProject?.ultimateGoal ?? "");
+    }
+  }, [selectedProject?.projectId, selectedProject?.ultimateGoal, editingGoal]);
+
+  useEffect(() => {
     setTaskUseSwarm(selectedProject?.useSwarmByDefault ?? true);
-    setEditingGoal(!(selectedProject?.ultimateGoal?.trim()));
-    setComposerDrawer("none");
-    setAddingSubtaskFor(null);
-    setTaskMenuOpenId(null);
-  }, [selectedProject?.projectId, selectedProject?.ultimateGoal, selectedProject?.useSwarmByDefault]);
+  }, [selectedProject?.projectId, selectedProject?.useSwarmByDefault]);
 
   useEffect(() => {
     setModelsDrawerOpen(false);
@@ -1367,6 +1851,7 @@ function CommandCenterPanel() {
               <input
                 type="text"
                 className="cc-input cc-grow"
+                dir={resolveTextDir(subDraftByTask[task.id] ?? "", locale)}
                 placeholder={ar ? "اكتب المهمة الفرعية..." : "Enter subtask title..."}
                 value={subDraftByTask[task.id] ?? ""}
                 onChange={(e) =>
@@ -1409,9 +1894,47 @@ function CommandCenterPanel() {
     [snapshot.projects],
   );
 
+  const projectActivityById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of visibleProjects) {
+      const ts = Math.max(p.lastActivityAt ?? 0, p.updatedAt ?? 0);
+      if (ts > 0) map.set(p.projectId, ts);
+    }
+    for (const t of sidebar.threads ?? []) {
+      if (t.isArchived || !t.projectId) continue;
+      const ts = Math.max(t.updatedAt || 0, t.latestAttentionAt || 0);
+      if (ts > (map.get(t.projectId) ?? 0)) map.set(t.projectId, ts);
+    }
+    return map;
+  }, [visibleProjects, sidebar.threads]);
+
+  const runningProjectIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const task of snapshot.tasks) {
+      if (task.stage === "doing" && task.projectId) set.add(task.projectId);
+    }
+    for (const t of sidebar.threads ?? []) {
+      if (!t.isArchived && t.projectId && (t.status === "active" || t.status === "starting")) {
+        set.add(t.projectId);
+      }
+    }
+    return set;
+  }, [snapshot.tasks, sidebar.threads]);
+
+  const sortedVisibleProjects = useMemo(() => {
+    const base = sortProjectsByPinAndActivity(visibleProjects, projectActivityById);
+    if (!optimisticPinOrder || optimisticPinOrder.length === 0) return base;
+    const rank = new Map(optimisticPinOrder.map((id, idx) => [id, idx]));
+    const pinned = base
+      .filter((p) => p.pinned)
+      .sort((a, b) => (rank.get(a.projectId) ?? 9999) - (rank.get(b.projectId) ?? 9999));
+    const unpinned = base.filter((p) => !p.pinned);
+    return [...pinned, ...unpinned];
+  }, [visibleProjects, projectActivityById, optimisticPinOrder]);
+
   const filteredPortfolio = useMemo(() => {
     const q = portfolioQuery.trim().toLowerCase();
-    return visibleProjects.filter((project) => {
+    return sortedVisibleProjects.filter((project) => {
       if (q && !project.name.toLowerCase().includes(q) && !project.ultimateGoal.toLowerCase().includes(q)) {
         return false;
       }
@@ -1425,14 +1948,147 @@ function CommandCenterPanel() {
       }
       return true;
     });
-  }, [visibleProjects, snapshot.tasks, snapshot.subtasks, snapshot.decisions, portfolioQuery, portfolioFilter]);
+  }, [sortedVisibleProjects, snapshot.tasks, snapshot.subtasks, snapshot.decisions, portfolioQuery, portfolioFilter]);
 
   const railProjects = useMemo(() => {
     const q = railQuery.trim().toLowerCase();
     return q
-      ? visibleProjects.filter((p) => p.name.toLowerCase().includes(q))
-      : visibleProjects;
-  }, [visibleProjects, railQuery]);
+      ? sortedVisibleProjects.filter((p) => p.name.toLowerCase().includes(q))
+      : sortedVisibleProjects;
+  }, [sortedVisibleProjects, railQuery]);
+
+  const pinnedRailProjects = useMemo(
+    () => railProjects.filter((p) => Boolean(p.pinned)),
+    [railProjects],
+  );
+  const recentRailProjects = useMemo(
+    () => railProjects.filter((p) => !p.pinned),
+    [railProjects],
+  );
+
+  const filteredPickerProjects = useMemo(() => {
+    const q = pickerQuery.trim().toLowerCase();
+    return q
+      ? sortedVisibleProjects.filter((p) => p.name.toLowerCase().includes(q))
+      : sortedVisibleProjects;
+  }, [sortedVisibleProjects, pickerQuery]);
+
+  useEffect(() => {
+    setPickerActiveIdx(-1);
+  }, [pickerQuery, pickerOpen]);
+
+  useEffect(() => {
+    const maxIdx = filteredPickerProjects.length;
+    setPickerActiveIdx((prev) => (prev > maxIdx ? maxIdx : prev));
+  }, [filteredPickerProjects.length]);
+
+  useEffect(() => {
+    if (!pickerOpen || pickerActiveIdx < 0) return;
+    const activeId =
+      pickerActiveIdx === 0
+        ? "cc-picker-opt-all"
+        : filteredPickerProjects[pickerActiveIdx - 1]
+          ? `cc-picker-opt-${filteredPickerProjects[pickerActiveIdx - 1]!.projectId}`
+          : null;
+    if (!activeId || typeof document === "undefined") return;
+    const el = document.getElementById(activeId);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [pickerOpen, pickerActiveIdx, filteredPickerProjects]);
+
+  const handleToggleRailCollapsed = () => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("cc_rail_collapsed", next ? "1" : "0");
+        }
+      } catch {
+        // Ignore storage errors.
+      }
+      return next;
+    });
+  };
+
+  const handleToggleProjectPin = async (projectId: string, pinned: boolean) => {
+    try {
+      const res = await rpc.call("updateProjectPinOrder", { projectId, pinned });
+      applySnapshot(res.snapshot);
+      toast.success(
+        pinned
+          ? ar
+            ? "تم تثبيت المشروع — يمكنك سحبه لترتيبه"
+            : "Project pinned — drag to reorder"
+          : ar
+            ? "تم إلغاء تثبيت المشروع"
+            : "Project unpinned",
+      );
+    } catch (err) {
+      toast.error(String(err).slice(0, 100));
+    }
+  };
+
+  const handleReorderPinned = async (orderedPinnedIds: string[]) => {
+    const reqId = ++pinOrderReqIdRef.current;
+    setOptimisticPinOrder(orderedPinnedIds);
+    pendingPinOrderRef.current = orderedPinnedIds;
+    if (pinOrderInFlightRef.current) return;
+    pinOrderInFlightRef.current = true;
+    try {
+      while (pendingPinOrderRef.current) {
+        const nextOrder = pendingPinOrderRef.current;
+        pendingPinOrderRef.current = null;
+        const currentReq = pinOrderReqIdRef.current;
+        const res = await rpc.call("updateProjectPinOrder", { orderedPinnedIds: nextOrder });
+        if (currentReq === pinOrderReqIdRef.current && !pendingPinOrderRef.current) {
+          applySnapshot(res.snapshot);
+        }
+      }
+    } catch (err) {
+      toast.error(String(err).slice(0, 100));
+    } finally {
+      pinOrderInFlightRef.current = false;
+      if (reqId === pinOrderReqIdRef.current || !pendingPinOrderRef.current) {
+        setOptimisticPinOrder(null);
+      }
+    }
+  };
+
+  const handleMovePinnedByKey = (projectId: string, delta: -1 | 1) => {
+    const visibleIdx = pinnedRailProjects.findIndex((p) => p.projectId === projectId);
+    const nextVisibleIdx = visibleIdx + delta;
+    if (visibleIdx === -1 || nextVisibleIdx < 0 || nextVisibleIdx >= pinnedRailProjects.length) return;
+    const neighborId = pinnedRailProjects[nextVisibleIdx]!.projectId;
+    // Operate on the FULL pinned list so filtering in railQuery never pulls hidden pins out of order.
+    const allPinnedIds = sortedVisibleProjects.filter((p) => p.pinned).map((p) => p.projectId);
+    if (!allPinnedIds.includes(projectId) || !allPinnedIds.includes(neighborId)) return;
+    const nextIds = allPinnedIds.filter((id) => id !== projectId);
+    const neighborIdx = nextIds.indexOf(neighborId);
+    if (neighborIdx === -1) return;
+    nextIds.splice(delta === 1 ? neighborIdx + 1 : neighborIdx, 0, projectId);
+    void handleReorderPinned(nextIds);
+  };
+
+  const handleDropPinned = (
+    targetId: string,
+    position: "before" | "after",
+    draggedIdOverride?: string,
+  ) => {
+    const sourceId = draggingPinnedId || draggedIdOverride || null;
+    setDraggingPinnedId(null);
+    setDropTarget(null);
+    if (!sourceId || sourceId === targetId) return;
+    // Per Decision 1.b, only reorder among already-pinned projects.
+    const allPinnedIds = sortedVisibleProjects.filter((p) => p.pinned).map((p) => p.projectId);
+    const srcIdx = allPinnedIds.indexOf(sourceId);
+    if (srcIdx === -1 || !allPinnedIds.includes(targetId)) return;
+    const nextIds = allPinnedIds.filter((id) => id !== sourceId);
+    const targetIdx = nextIds.indexOf(targetId);
+    if (targetIdx === -1) return;
+    nextIds.splice(position === "after" ? targetIdx + 1 : targetIdx, 0, sourceId);
+    void handleReorderPinned(nextIds);
+  };
 
   const loadHiddenProjects = async () => {
     setLoadingHidden(true);
@@ -1509,10 +2165,10 @@ function CommandCenterPanel() {
   const handleCopyProjectPath = async (project: ProjectProfile) => {
     setProjectCardMenuId(null);
     if (!project.sourcePath) return;
-    try {
-      await navigator.clipboard?.writeText(project.sourcePath);
+    const ok = await copyTextToClipboard(project.sourcePath);
+    if (ok) {
       toast.success(ar ? "تم نسخ مسار المجلد" : "Directory path copied");
-    } catch {
+    } else {
       toast.error(ar ? "تعذّر نسخ المسار" : "Could not copy path");
     }
   };
@@ -1765,7 +2421,20 @@ function CommandCenterPanel() {
     });
   };
 
-  const openGmTab = () => {
+  const openGmTab = (
+    scope?: string | null,
+    opts?: { autoStart?: boolean },
+  ) => {
+    if (scope === undefined) {
+      setGmChatScope(null);
+      setGmAutoStartProjectId(null);
+    } else if (scope === null || scope === "executive") {
+      setGmChatScope("executive");
+      setGmAutoStartProjectId(null);
+    } else {
+      setGmChatScope(scope);
+      setGmAutoStartProjectId(opts?.autoStart ? scope : null);
+    }
     appPanel?.openFixedTab({
       surface: { kind: "current" },
       tab: GM_TAB,
@@ -1776,6 +2445,7 @@ function CommandCenterPanel() {
     projectId: string | null,
     targetTab?: "focus" | "plan",
   ) => {
+    const reqSeq = ++focusReqSeqRef.current;
     setSelectedProjectId(projectId);
     if (targetTab === "plan") {
       setPlanView("list");
@@ -1785,7 +2455,9 @@ function CommandCenterPanel() {
     }
     try {
       const res = await rpc.call("focusGmProject", { projectId });
-      applySnapshot(res.snapshot);
+      if (reqSeq === focusReqSeqRef.current) {
+        applySnapshot(res.snapshot, { source: "rpc" });
+      }
     } catch {
       // Keep local selection even if RPC hiccups.
     }
@@ -1857,8 +2529,15 @@ function CommandCenterPanel() {
     { id: "plan", label: ar ? "الخطة" : "Plan", badge: 0 },
   ];
 
+  const isOvernightActive = Boolean(snapshot.overnightMission?.active);
+  useSyncOvernightBodyDataset(isOvernightActive);
+
   return (
-    <div className="cc-shell" dir={ar ? "rtl" : "ltr"}>
+    <div
+      className={isOvernightActive ? "cc-shell cc-theme-overnight" : "cc-shell"}
+      data-overnight={isOvernightActive ? "true" : "false"}
+      dir={ar ? "rtl" : "ltr"}
+    >
       {/* Persistent App Header */}
       <header className="cc-app-header">
         <div className="cc-header-primary">
@@ -1869,7 +2548,13 @@ function CommandCenterPanel() {
             </svg>
           </div>
 
-          <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
+          <Popover.Root
+            open={pickerOpen}
+            onOpenChange={(open) => {
+              setPickerOpen(open);
+              if (!open) setPickerQuery("");
+            }}
+          >
             <Popover.Trigger asChild>
               <button
                 type="button"
@@ -1909,16 +2594,66 @@ function CommandCenterPanel() {
                 <input
                   type="search"
                   className="cc-input"
+                  role="combobox"
+                  aria-expanded={pickerOpen}
+                  aria-controls="cc-picker-listbox"
+                  aria-activedescendant={
+                    pickerActiveIdx === 0
+                      ? "cc-picker-opt-all"
+                      : pickerActiveIdx > 0 && filteredPickerProjects[pickerActiveIdx - 1]
+                        ? `cc-picker-opt-${filteredPickerProjects[pickerActiveIdx - 1]!.projectId}`
+                        : undefined
+                  }
+                  dir={resolveTextDir(pickerQuery, locale)}
                   placeholder={ar ? "ابحث في المشاريع..." : "Search projects..."}
                   value={pickerQuery}
                   onChange={(e) => setPickerQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    const total = filteredPickerProjects.length + 1;
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setPickerActiveIdx((prev) => (prev + 1) % total);
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setPickerActiveIdx((prev) => (prev <= 0 ? total - 1 : prev - 1));
+                    } else if (e.key === "Enter") {
+                      if (pickerActiveIdx >= 0) {
+                        e.preventDefault();
+                        setPickerOpen(false);
+                        setPickerQuery("");
+                        if (pickerActiveIdx === 0) {
+                          void focusProject(null);
+                        } else {
+                          const target = filteredPickerProjects[pickerActiveIdx - 1];
+                          if (target) void focusProject(target.projectId);
+                        }
+                      } else if (pickerQuery.trim() && filteredPickerProjects.length > 0) {
+                        e.preventDefault();
+                        setPickerOpen(false);
+                        setPickerQuery("");
+                        void focusProject(filteredPickerProjects[0]!.projectId);
+                      }
+                    } else if (e.key === "Escape") {
+                      setPickerOpen(false);
+                      setPickerQuery("");
+                    }
+                  }}
                 />
-                <div className="cc-picker-list">
+                <div
+                  ref={pickerListRef}
+                  id="cc-picker-listbox"
+                  className="cc-picker-list"
+                  role="listbox"
+                  aria-label={ar ? "المشاريع" : "Projects"}
+                >
                   <button
+                    id="cc-picker-opt-all"
                     type="button"
+                    role="option"
+                    aria-selected={selectedProjectId === null}
                     className={
-                      selectedProjectId === null
-                        ? "cc-rail-item cc-rail-active"
+                      selectedProjectId === null || pickerActiveIdx === 0
+                        ? `cc-rail-item${selectedProjectId === null ? " cc-rail-active" : ""}${pickerActiveIdx === 0 ? " cc-rail-kbd-focus" : ""}`
                         : "cc-rail-item"
                     }
                     onClick={() => {
@@ -1934,69 +2669,83 @@ function CommandCenterPanel() {
                       {visibleProjects.length}
                     </span>
                   </button>
-                  {visibleProjects
-                    .filter(
-                      (p) =>
-                        !pickerQuery.trim() ||
-                        p.name.toLowerCase().includes(pickerQuery.trim().toLowerCase()),
-                    )
-                    .map((p) => {
-                      const pRoll = computeProjectProgress(
-                        p.projectId,
-                        snapshot.tasks,
-                        snapshot.subtasks,
-                      );
-                      const pOpenDecs = snapshot.decisions.filter(
-                        (d) => d.status === "open" && d.projectId === p.projectId,
-                      ).length;
-                      const pReviewOwner = snapshot.tasks.filter(
-                        (t) =>
-                          t.projectId === p.projectId &&
-                          t.stage === "review" &&
-                          t.reviewLane === "owner",
-                      ).length;
-                      const pHumanEsc = snapshot.escalations.filter(
-                        (e) => e.level === "human" && e.projectId === p.projectId,
-                      ).length;
-                      const pAlert = pOpenDecs + pReviewOwner + pHumanEsc;
-                      return (
-                        <button
-                          key={p.projectId}
-                          type="button"
-                          className={
-                            selectedProjectId === p.projectId
-                              ? "cc-rail-item cc-rail-active"
-                              : "cc-rail-item"
-                          }
-                          style={
-                            {
-                              "--cc-proj-accent": projectAccentHex(p.name),
-                            } as React.CSSProperties
-                          }
-                          onClick={() => {
-                            setPickerOpen(false);
-                            setPickerQuery("");
-                            void focusProject(p.projectId);
-                          }}
-                        >
-                          <span className="cc-rail-id">
-                            <ProjectAvatar
-                              projectId={p.projectId}
-                              name={p.name}
-                              size="xs"
-                            />
-                            <span className="cc-rail-name" dir="auto">{p.name}</span>
+                  {filteredPickerProjects.map((p, idx) => {
+                    const pRoll = computeProjectProgress(
+                      p.projectId,
+                      snapshot.tasks,
+                      snapshot.subtasks,
+                    );
+                    const pOpenDecs = snapshot.decisions.filter(
+                      (d) => d.status === "open" && d.projectId === p.projectId,
+                    ).length;
+                    const pReviewOwner = snapshot.tasks.filter(
+                      (t) =>
+                        t.projectId === p.projectId &&
+                        t.stage === "review" &&
+                        t.reviewLane === "owner",
+                    ).length;
+                    const pHumanEsc = snapshot.escalations.filter(
+                      (e) => e.level === "human" && e.projectId === p.projectId,
+                    ).length;
+                    const pAlert = pOpenDecs + pReviewOwner + pHumanEsc;
+                    const pAct = projectActivityById.get(p.projectId) ?? 0;
+                    const isKbd = pickerActiveIdx === idx + 1;
+                    const isRunning = runningProjectIds.has(p.projectId);
+                    return (
+                      <button
+                        key={p.projectId}
+                        id={`cc-picker-opt-${p.projectId}`}
+                        type="button"
+                        role="option"
+                        aria-selected={selectedProjectId === p.projectId}
+                        className={`cc-rail-item${selectedProjectId === p.projectId ? " cc-rail-active" : ""}${isKbd ? " cc-rail-kbd-focus" : ""}`}
+                        style={
+                          {
+                            "--cc-proj-accent": projectAccentHex(p.name),
+                          } as React.CSSProperties
+                        }
+                        onClick={() => {
+                          setPickerOpen(false);
+                          setPickerQuery("");
+                          void focusProject(p.projectId);
+                        }}
+                      >
+                        <span className="cc-rail-id">
+                          <ProjectAvatar
+                            projectId={p.projectId}
+                            name={p.name}
+                            size="xs"
+                          />
+                          <span className="cc-rail-name" dir={resolveTextDir(p.name, locale)}>
+                            {p.name}
                           </span>
-                          {pAlert > 0 ? (
-                            <span className="cc-nav-badge cc-ltr-num">{pAlert}</span>
-                          ) : (
-                            <span className="cc-prog-caption cc-ltr-num">
-                              {pRoll.verifiedPct}%
+                          {p.pinned ? (
+                            <span className="cc-rail-pin-mark" aria-label={ar ? "مثبّت" : "Pinned"}>
+                              <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                <path d="M16 3l5 5-2 2-2-1-4 4 1 5-2 2-4-4-5 5-1-1 5-5-4-4 2-2 5 1 4-4-1-2 2-2z" />
+                              </svg>
                             </span>
-                          )}
-                        </button>
-                      );
-                    })}
+                          ) : null}
+                        </span>
+                        {pAlert > 0 ? (
+                          <span className="cc-nav-badge cc-ltr-num">{pAlert}</span>
+                        ) : isRunning ? (
+                          <span className="cc-rail-metric">
+                            <span className="cc-rail-live-dot" aria-hidden="true" />
+                            <span className="cc-prog-caption cc-ltr-num">{pRoll.verifiedPct}%</span>
+                          </span>
+                        ) : pRoll.totalTasks > 0 ? (
+                          <span className="cc-prog-caption cc-ltr-num">
+                            {pRoll.verifiedPct}%
+                          </span>
+                        ) : (
+                          <span className="cc-rail-time cc-ltr-num">
+                            {formatCompactRelativeActivity(pAct, locale)}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </Popover.Content>
             </Popover.Portal>
@@ -2006,7 +2755,9 @@ function CommandCenterPanel() {
             locale={locale}
             pendingItems={pendingOwnerBellItems}
             onOpenItem={(item) => {
-              if (item.kind === "escalation" && item.projectId) {
+              if (item.kind === "harness" && !item.taskId && !item.projectId) {
+                setActiveTab("settings");
+              } else if (item.kind === "escalation" && item.projectId) {
                 void focusProject(item.projectId, "focus");
                 if (item.taskId) openInspector({ taskId: item.taskId });
               } else if (item.taskId) {
@@ -2018,13 +2769,48 @@ function CommandCenterPanel() {
             }}
           />
 
+          {selectedProject ? (
+            <button
+              type="button"
+              className="cc-btn cc-btn-primary cc-btn-gm-proj"
+              style={{ "--cc-proj-accent": projectAccentHex(selectedProject.name) } as React.CSSProperties}
+              onClick={() => openGmTab()}
+            >
+              <span>
+                <bdi dir="ltr">GM — {selectedProject.name}</bdi>
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="cc-btn cc-btn-gm-exec"
+              onClick={() => openGmTab()}
+            >
+              <ExecutiveCrownIcon />
+              <span>{ar ? "GM التنفيذي" : "Executive GM"}</span>
+            </button>
+          )}
+
           <button
             type="button"
-            className="cc-btn cc-btn-primary"
-            onClick={openGmTab}
+            className="cc-btn cc-palette-trigger"
+            aria-label={ar ? "لوحة الأوامر السريعة (Ctrl+K)" : "Open Command Palette (Ctrl+K)"}
+            aria-keyshortcuts="Control+K Meta+K"
+            onClick={() => setPaletteOpen(true)}
           >
-            {ar ? "محادثة GM" : "GM Chat"}
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <path d="m21 21-4.3-4.3" />
+            </svg>
+            <span className="cc-palette-kbd cc-ltr-num">Ctrl+K</span>
           </button>
+
+          <OvernightHeaderControl
+            snapshot={snapshot}
+            selectedProjectId={selectedProjectId}
+            locale={locale}
+            onOpenEscalation={(taskId) => openInspector({ taskId })}
+          />
 
           <Popover.Root open={moreOpen} onOpenChange={setMoreOpen}>
             <Popover.Trigger asChild>
@@ -2213,6 +2999,13 @@ function CommandCenterPanel() {
               ) : null}
             </button>
           ))}
+          <SmartHarnessRadarPill
+            enabled={snapshot.smartHarnessPolicy?.enabled !== false}
+            stats={snapshot.smartHarnessStats}
+            providerHealth={snapshot.providerHealth}
+            locale={locale}
+            onOpenSettings={() => setActiveTab("settings")}
+          />
           <button
             type="button"
             role="tab"
@@ -2229,7 +3022,9 @@ function CommandCenterPanel() {
       <AwarenessTopBanner
         locale={locale}
         onOpenItem={(item) => {
-          if (item.kind === "escalation" && item.projectId) {
+          if (item.kind === "harness" && !item.taskId && !item.projectId) {
+            setActiveTab("settings");
+          } else if (item.kind === "escalation" && item.projectId) {
             void focusProject(item.projectId, "focus");
             if (item.taskId) openInspector({ taskId: item.taskId });
           } else if (item.taskId) {
@@ -2243,86 +3038,335 @@ function CommandCenterPanel() {
 
       {/* Scrollable App Body (responsive rail + dedicated scrolling main viewport) */}
       <div className="cc-app-body">
-        <aside className="cc-project-rail" aria-label={ar ? "قائمة المشاريع" : "Projects"}>
-          <input
-            type="search"
-            className="cc-input"
-            placeholder={ar ? "ابحث في المشاريع..." : "Search projects..."}
-            value={railQuery}
-            onChange={(e) => setRailQuery(e.target.value)}
-          />
-          <button
-            type="button"
-            className={selectedProjectId === null ? "cc-rail-item cc-rail-active" : "cc-rail-item"}
-            onClick={() => void focusProject(null)}
-          >
-            <span className="cc-rail-name">{ar ? "كل المشاريع" : "All projects"}</span>
-            <span className="cc-meta-chip cc-ltr-num">{visibleProjects.length}</span>
-          </button>
-          {railProjects.map((project) => {
-            const roll = computeProjectProgress(project.projectId, snapshot.tasks, snapshot.subtasks);
-            const openDecs = snapshot.decisions.filter(
-              (d) => d.status === "open" && d.projectId === project.projectId,
-            ).length;
-            const pReviewOwner = snapshot.tasks.filter(
-              (t) =>
-                t.projectId === project.projectId &&
-                t.stage === "review" &&
-                t.reviewLane === "owner",
-            ).length;
-            const pHumanEsc = snapshot.escalations.filter(
-              (e) => e.level === "human" && e.projectId === project.projectId,
-            ).length;
-            const alertCount = openDecs + pReviewOwner + pHumanEsc;
-            return (
-              <button
-                key={project.projectId}
-                type="button"
-                className={
-                  selectedProjectId === project.projectId
-                    ? "cc-rail-item cc-rail-active cc-rail-accent"
-                    : "cc-rail-item cc-rail-accent"
-                }
-                style={
-                  {
-                    "--cc-proj-accent": projectAccentHex(project.name),
-                  } as React.CSSProperties
-                }
-                onClick={() =>
-                  void focusProject(
-                    project.projectId,
-                    activeTab === "projects" ? "focus" : undefined,
-                  )
-                }
-              >
-                <span className="cc-rail-id">
-                  <ProjectAvatar
-                    projectId={project.projectId}
-                    name={project.name}
-                    size="xs"
-                  />
-                  <span className="cc-rail-name" dir="auto">{project.name}</span>
-                </span>
-                {alertCount > 0 ? (
-                  <span className="cc-nav-badge cc-ltr-num">{alertCount}</span>
+        <aside
+          className={railCollapsed ? "cc-project-rail cc-project-rail-collapsed" : "cc-project-rail"}
+          aria-label={ar ? "قائمة المشاريع" : "Projects"}
+        >
+          <div className="cc-rail-top-row">
+            {!railCollapsed ? (
+              <input
+                type="search"
+                className="cc-input cc-grow"
+                dir={resolveTextDir(railQuery, locale)}
+                placeholder={ar ? "ابحث في المشاريع..." : "Search projects..."}
+                value={railQuery}
+                onChange={(e) => setRailQuery(e.target.value)}
+              />
+            ) : null}
+            <button
+              type="button"
+              className="cc-rail-collapse-btn"
+              aria-expanded={!railCollapsed}
+              aria-label={
+                railCollapsed
+                  ? ar
+                    ? "إظهار قائمة المشاريع"
+                    : "Expand projects sidebar"
+                  : ar
+                    ? "طيّ قائمة المشاريع"
+                    : "Collapse projects sidebar"
+              }
+              title={
+                railCollapsed
+                  ? ar
+                    ? "إظهار القائمة"
+                    : "Expand"
+                  : ar
+                    ? "طيّ القائمة"
+                    : "Collapse"
+              }
+              onClick={handleToggleRailCollapsed}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                {railCollapsed ? (
+                  <polyline points={ar ? "15 18 9 12 15 6" : "9 18 15 12 9 6"} />
                 ) : (
-                  <span className="cc-prog-caption cc-ltr-num">{roll.verifiedPct}%</span>
+                  <polyline points={ar ? "9 18 15 12 9 6" : "15 18 9 12 15 6"} />
                 )}
+              </svg>
+            </button>
+          </div>
+          {!railCollapsed ? (
+            <>
+              <button
+                type="button"
+                className={selectedProjectId === null ? "cc-rail-item cc-rail-active" : "cc-rail-item"}
+                onClick={() => void focusProject(null)}
+              >
+                <span className="cc-rail-name">{ar ? "كل المشاريع" : "All projects"}</span>
+                <span className="cc-meta-chip cc-ltr-num">{visibleProjects.length}</span>
               </button>
-            );
-          })}
+              {(() => {
+                const renderRailRow = (project: ProjectProfile, isPinnedSection: boolean) => {
+                  const roll = computeProjectProgress(project.projectId, snapshot.tasks, snapshot.subtasks);
+                  const openDecs = snapshot.decisions.filter(
+                    (d) => d.status === "open" && d.projectId === project.projectId,
+                  ).length;
+                  const pReviewOwner = snapshot.tasks.filter(
+                    (t) =>
+                      t.projectId === project.projectId &&
+                      t.stage === "review" &&
+                      t.reviewLane === "owner",
+                  ).length;
+                  const pHumanEsc = snapshot.escalations.filter(
+                    (e) => e.level === "human" && e.projectId === project.projectId,
+                  ).length;
+                  const alertCount = openDecs + pReviewOwner + pHumanEsc;
+                  const activityTs = projectActivityById.get(project.projectId) ?? 0;
+                  const isRunning = runningProjectIds.has(project.projectId);
+                  const isActive = selectedProjectId === project.projectId;
+                  const isDragging = draggingPinnedId === project.projectId;
+                  const isDropBefore =
+                    dropTarget?.projectId === project.projectId && dropTarget.position === "before";
+                  const isDropAfter =
+                    dropTarget?.projectId === project.projectId && dropTarget.position === "after";
+                  const rowCls = [
+                    "cc-rail-row",
+                    "cc-rail-accent",
+                    isActive ? "cc-rail-active" : "",
+                    isPinnedSection ? "cc-rail-row-pinned" : "",
+                    isDragging ? "cc-rail-dragging" : "",
+                    isDropBefore ? "cc-rail-drop-before" : "",
+                    isDropAfter ? "cc-rail-drop-after" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ");
+
+                  return (
+                    <div
+                      key={project.projectId}
+                      className={rowCls}
+                      data-project-id={project.projectId}
+                      data-pinned={isPinnedSection ? "true" : "false"}
+                      draggable={isPinnedSection}
+                      style={
+                        {
+                          "--cc-proj-accent": projectAccentHex(project.name),
+                        } as React.CSSProperties
+                      }
+                      onDragStart={
+                        isPinnedSection
+                          ? (e) => {
+                              setDraggingPinnedId(project.projectId);
+                              e.dataTransfer.effectAllowed = "move";
+                              try {
+                                e.dataTransfer.setData("text/plain", project.projectId);
+                              } catch {
+                                // Ignore in synthetic test environments.
+                              }
+                            }
+                          : undefined
+                      }
+                      onDragOver={
+                        isPinnedSection
+                          ? (e) => {
+                              if (!draggingPinnedId || draggingPinnedId === project.projectId) return;
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect = "move";
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const pos: "before" | "after" =
+                                e.clientY >= rect.top + rect.height / 2 ? "after" : "before";
+                              setDropTarget({ projectId: project.projectId, position: pos });
+                            }
+                          : undefined
+                      }
+                      onDragLeave={
+                        isPinnedSection
+                          ? (e) => {
+                              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                setDropTarget((prev) =>
+                                  prev?.projectId === project.projectId ? null : prev,
+                                );
+                              }
+                            }
+                          : undefined
+                      }
+                      onDrop={
+                        isPinnedSection
+                          ? (e) => {
+                              e.preventDefault();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const pos: "before" | "after" =
+                                dropTarget?.projectId === project.projectId
+                                  ? dropTarget.position
+                                  : e.clientY >= rect.top + rect.height / 2
+                                    ? "after"
+                                    : "before";
+                              let draggedFallback = "";
+                              try {
+                                draggedFallback = e.dataTransfer.getData("text/plain") || "";
+                              } catch {
+                                draggedFallback = "";
+                              }
+                              handleDropPinned(project.projectId, pos, draggedFallback);
+                            }
+                          : undefined
+                      }
+                      onDragEnd={
+                        isPinnedSection
+                          ? () => {
+                              setDraggingPinnedId(null);
+                              setDropTarget(null);
+                            }
+                          : undefined
+                      }
+                      onKeyDown={
+                        isPinnedSection
+                          ? (e) => {
+                              if (!e.altKey) return;
+                              if (e.key === "ArrowUp") {
+                                e.preventDefault();
+                                handleMovePinnedByKey(project.projectId, -1);
+                              } else if (e.key === "ArrowDown") {
+                                e.preventDefault();
+                                handleMovePinnedByKey(project.projectId, 1);
+                              }
+                            }
+                          : undefined
+                      }
+                    >
+                      {isPinnedSection ? (
+                        <span
+                          className="cc-rail-grip"
+                          aria-hidden="true"
+                          title={ar ? "اسحب لإعادة الترتيب" : "Drag to reorder"}
+                        >
+                          <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
+                            <circle cx="2.5" cy="2.5" r="1.2" />
+                            <circle cx="7.5" cy="2.5" r="1.2" />
+                            <circle cx="2.5" cy="7" r="1.2" />
+                            <circle cx="7.5" cy="7" r="1.2" />
+                            <circle cx="2.5" cy="11.5" r="1.2" />
+                            <circle cx="7.5" cy="11.5" r="1.2" />
+                          </svg>
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="cc-rail-select"
+                        onClick={() =>
+                          void focusProject(
+                            project.projectId,
+                            activeTab === "projects" ? "focus" : undefined,
+                          )
+                        }
+                      >
+                        <span className="cc-rail-id">
+                          <ProjectAvatar
+                            projectId={project.projectId}
+                            name={project.name}
+                            size="xs"
+                          />
+                          <span className="cc-rail-name" dir={resolveTextDir(project.name, locale)}>
+                            {project.name}
+                          </span>
+                        </span>
+                        {alertCount > 0 ? (
+                          <span className="cc-nav-badge cc-ltr-num">{alertCount}</span>
+                        ) : isRunning ? (
+                          <span className="cc-rail-metric">
+                            <span className="cc-rail-live-dot" aria-hidden="true" />
+                            <span className="cc-prog-caption cc-ltr-num">{roll.verifiedPct}%</span>
+                          </span>
+                        ) : roll.totalTasks > 0 ? (
+                          <span className="cc-prog-caption cc-ltr-num">{roll.verifiedPct}%</span>
+                        ) : (
+                          <span className="cc-rail-time cc-ltr-num">
+                            {formatCompactRelativeActivity(activityTs, locale)}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className={isPinnedSection ? "cc-rail-pin-btn cc-rail-pin-active" : "cc-rail-pin-btn"}
+                        aria-pressed={isPinnedSection}
+                        aria-label={
+                          isPinnedSection
+                            ? ar
+                              ? `إلغاء تثبيت ${project.name}`
+                              : `Unpin ${project.name}`
+                            : ar
+                              ? `تثبيت ${project.name}`
+                              : `Pin ${project.name}`
+                        }
+                        title={
+                          isPinnedSection
+                            ? ar
+                              ? "إلغاء التثبيت (يعود للترتيب التلقائي)"
+                              : "Unpin (return to activity sort)"
+                            : ar
+                              ? "تثبيت المشروع في الأعلى لترتيبه يدوياً"
+                              : "Pin to top to reorder manually"
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleProjectPin(project.projectId, !isPinnedSection);
+                        }}
+                      >
+                        <svg
+                          width="12"
+                          height="12"
+                          viewBox="0 0 24 24"
+                          fill={isPinnedSection ? "currentColor" : "none"}
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M16 3l5 5-2 2-2-1-4 4 1 5-2 2-4-4-5 5-1-1 5-5-4-4 2-2 5 1 4-4-1-2 2-2z" />
+                        </svg>
+                      </button>
+                    </div>
+                  );
+                };
+
+                return (
+                  <>
+                    {pinnedRailProjects.length > 0 ? (
+                      <div className="cc-rail-section" role="group" aria-label={ar ? "المشاريع المثبّتة" : "Pinned projects"}>
+                        <div className="cc-rail-section-label">
+                          {ar ? "مثبّتة" : "Pinned"}
+                        </div>
+                        {pinnedRailProjects.map((project) => renderRailRow(project, true))}
+                      </div>
+                    ) : null}
+                    {recentRailProjects.length > 0 ? (
+                      <div className="cc-rail-section" role="group" aria-label={ar ? "الأحدث نشاطاً" : "Recent projects"}>
+                        {pinnedRailProjects.length > 0 ? (
+                          <div className="cc-rail-section-label">
+                            {ar ? "الأحدث نشاطاً" : "Recent"}
+                          </div>
+                        ) : null}
+                        {recentRailProjects.map((project) => renderRailRow(project, false))}
+                      </div>
+                    ) : null}
+                  </>
+                );
+              })()}
+            </>
+          ) : null}
         </aside>
 
         <main className="cc-app-main">
           {/* 0. Focus Cockpit (الآن) */}
           {activeTab === "focus" ? (
-            <DeskMonitor
-              snapshot={snapshot}
-              selectedProject={selectedProject}
-              locale={locale}
-              onInspectTask={(taskId) => openInspector({ taskId })}
-              onSelectProject={(projectId) => void focusProject(projectId, "focus")}
-            />
+            <>
+              <VelocityPulseStrip
+                snapshot={snapshot}
+                locale={locale}
+                onInspectTask={(taskId) => openInspector({ taskId })}
+              />
+              <DeskMonitor
+                snapshot={snapshot}
+                selectedProject={selectedProject}
+                locale={locale}
+                onInspectTask={(taskId) => openInspector({ taskId })}
+                onSelectProject={(projectId) => void focusProject(projectId, "focus")}
+                onOpenProjectGm={(projectId) => openGmTab(projectId, { autoStart: true })}
+                onFilterProject={(projectId) => setGmChatScope(projectId ?? "executive")}
+              />
+            </>
           ) : null}
 
           {/* 1. Projects (المشاريع) */}
@@ -2332,6 +3376,7 @@ function CommandCenterPanel() {
                 <input
                   type="search"
                   className="cc-input cc-grow"
+                  dir={resolveTextDir(portfolioQuery, locale)}
                   placeholder={ar ? "ابحث باسم المشروع أو هدفه النهائي..." : "Filter by project or ultimate goal..."}
                   value={portfolioQuery}
                   onChange={(e) => setPortfolioQuery(e.target.value)}
@@ -2681,7 +3726,7 @@ function CommandCenterPanel() {
             </section>
           ) : null}
 
-          {/* 2. Plan (الخطة: القائمة | الكانبان | الفريق) */}
+          {/* 2. Plan (الخطة: القائمة | الكانبان | الاعتماديات | الفريق) */}
           {activeTab === "plan" ? (
             <>
               <div className="cc-plan-switcher" role="tablist" aria-label={ar ? "طريقة عرض الخطة" : "Plan view"}>
@@ -2689,6 +3734,7 @@ function CommandCenterPanel() {
                   [
                     ["list", ar ? "القائمة" : "List"],
                     ["kanban", ar ? "الكانبان" : "Kanban"],
+                    ["dag", ar ? "الاعتماديات" : "DAG"],
                     ["studio", ar ? "الفريق" : "Studio"],
                   ] as const
                 ).map(([viewId, label]) => (
@@ -2698,7 +3744,6 @@ function CommandCenterPanel() {
                     role="tab"
                     className="cc-btn cc-btn-sm"
                     aria-selected={planView === viewId}
-                    aria-pressed={planView === viewId}
                     onClick={() => setPlanView(viewId)}
                   >
                     {label}
@@ -3015,7 +4060,7 @@ function CommandCenterPanel() {
                               className="cc-textarea cc-goal-textarea"
                               rows={4}
                               maxLength={8000}
-                              dir="auto"
+                              dir={resolveTextDir(goalDraft, locale)}
                               placeholder={
                                 ar
                                   ? "اكتب الهدف بالتفصيل عبر عدة أسطر (النطاق، المستخدمون، القيود، النتيجة المطلوبة)..."
@@ -3115,9 +4160,6 @@ function CommandCenterPanel() {
                           const customSeatCount = projOverrides.filter(
                             (ov) => ov.modelMode !== "inherit",
                           ).length;
-                          const specialistSeats = snapshot.seats.filter(
-                            (s) => !s.archived && !s.isGm,
-                          );
                           return (
                             <div className="cc-pre-autopilot-models">
                               <div className="cc-pre-autopilot-bar">
@@ -3187,6 +4229,125 @@ function CommandCenterPanel() {
                           )}
                           locale={locale}
                         />
+
+                        <ProjectMemoryPanel
+                          projectId={selectedProject.projectId}
+                          memory={
+                            (snapshot.projectMemories ?? []).find(
+                              (m) => m.projectId === selectedProject.projectId,
+                            ) ?? null
+                          }
+                          lessons={(snapshot.projectLessons ?? []).filter(
+                            (l) => l.projectId === selectedProject.projectId,
+                          )}
+                          locale={locale}
+                        />
+
+                        <CapabilitiesHub
+                          project={selectedProject}
+                          capabilities={snapshot.capabilities}
+                          phonePushSettings={snapshot.phonePushSettings}
+                          locale={locale}
+                        />
+
+                        <details className="cc-calm-details">
+                          <summary className="cc-calm-summary">
+                            <span className="cc-calm-summary-text">
+                              {ar
+                                ? "إعدادات التنسيق المتقدّم (التحقق الحتمي · Merge Train · Best-of-2)"
+                                : "Advanced orchestration (Harness · Merge Train · Best-of-2)"}
+                            </span>
+                          </summary>
+                          <div className="cc-calm-details-body cc-section-block">
+                            <div className="cc-row-between">
+                              <span className="cc-label">
+                                {ar ? "سياسة الدمج (Merge Train)" : "Merge policy"}
+                              </span>
+                              <select
+                                className="cc-select"
+                                value={selectedProject.mergePolicy ?? "auto_local"}
+                                aria-label={ar ? "سياسة دمج الفروع" : "Merge policy"}
+                                onChange={(e) =>
+                                  void rpc
+                                    .call("updateProjectOrchestrationConfig", {
+                                      projectId: selectedProject.projectId,
+                                      mergePolicy: e.target.value as "auto_local" | "branch_only",
+                                    })
+                                    .then((res) => {
+                                      applySnapshot(res.snapshot);
+                                      toast.success(ar ? "حُدّثت سياسة الدمج" : "Merge policy updated");
+                                    })
+                                }
+                              >
+                                <option value="auto_local">
+                                  {ar ? "دمج محلي تلقائي + نقطة استرجاع" : "Auto local merge + checkpoint"}
+                                </option>
+                                <option value="branch_only">
+                                  {ar ? "فرع مستقل للمراجعة اليدوية" : "Branch only (manual merge)"}
+                                </option>
+                              </select>
+                            </div>
+                            <div className="cc-row-between">
+                              <span className="cc-label">
+                                {ar ? "وضع البطولة (Best-of-2 للمهام الحرجة)" : "Best-of-2 tournament (critical tasks)"}
+                              </span>
+                              <button
+                                type="button"
+                                className="cc-btn cc-btn-sm"
+                                aria-pressed={Boolean(selectedProject.bestOfTwoEnabled)}
+                                onClick={() =>
+                                  void rpc
+                                    .call("updateProjectOrchestrationConfig", {
+                                      projectId: selectedProject.projectId,
+                                      bestOfTwoEnabled: !selectedProject.bestOfTwoEnabled,
+                                    })
+                                    .then((res) => applySnapshot(res.snapshot))
+                                }
+                              >
+                                {selectedProject.bestOfTwoEnabled
+                                  ? ar
+                                    ? "مفعّل"
+                                    : "Enabled"
+                                  : ar
+                                    ? "معطّل"
+                                    : "Disabled"}
+                              </button>
+                            </div>
+                            <div className="cc-row-between">
+                              <span className="cc-item-notes" dir="ltr">
+                                {(selectedProject.verifyCommands ?? []).length > 0
+                                  ? (selectedProject.verifyCommands ?? []).join(" | ")
+                                  : ar
+                                    ? "لا توجد أوامر تحقق حتمية بعد"
+                                    : "No verification commands configured"}
+                              </span>
+                              <button
+                                type="button"
+                                className="cc-btn cc-btn-sm"
+                                onClick={() =>
+                                  void rpc
+                                    .call("detectProjectVerifyCommands", {
+                                      projectId: selectedProject.projectId,
+                                    })
+                                    .then((res) => {
+                                      applySnapshot(res.snapshot);
+                                      toast.success(
+                                        res.commands.length > 0
+                                          ? ar
+                                            ? `تم اكتشاف ${res.commands.length} أوامر تحقق`
+                                            : `Detected ${res.commands.length} verify command(s)`
+                                          : ar
+                                            ? "لم يُعثر على أوامر تلقائياً"
+                                            : "No commands detected",
+                                      );
+                                    })
+                                }
+                              >
+                                {ar ? "اكتشاف أوامر التحقق" : "Auto-detect checks"}
+                              </button>
+                            </div>
+                          </div>
+                        </details>
                       </div>
                     );
                   })()}
@@ -3457,6 +4618,7 @@ function CommandCenterPanel() {
                       <input
                         type="text"
                         className="cc-input cc-grow"
+                        dir={resolveTextDir(msTitle, locale)}
                         placeholder={ar ? "اسم المعلم (Milestone)..." : "Milestone title..."}
                         value={msTitle}
                         onChange={(e) => setMsTitle(e.target.value)}
@@ -3512,6 +4674,7 @@ function CommandCenterPanel() {
                       <input
                         type="text"
                         className="cc-input cc-grow"
+                        dir={resolveTextDir(taskTitle, locale)}
                         placeholder={ar ? "عنوان المهمة..." : "New task title..."}
                         value={taskTitle}
                         onChange={(e) => setTaskTitle(e.target.value)}
@@ -3519,6 +4682,7 @@ function CommandCenterPanel() {
                       <input
                         type="text"
                         className="cc-input cc-options-input"
+                        dir={resolveTextDir(taskTarget, locale)}
                         placeholder={ar ? "النتيجة المستهدفة" : "Target outcome"}
                         value={taskTarget}
                         onChange={(e) => setTaskTarget(e.target.value)}
@@ -3802,6 +4966,15 @@ function CommandCenterPanel() {
             </section>
               ) : null}
 
+              {planView === "dag" ? (
+                <TaskDagView
+                  tasks={scopedTasks}
+                  projectId={selectedProjectId}
+                  locale={locale}
+                  onInspectTask={(taskId) => openInspector({ taskId })}
+                />
+              ) : null}
+
               {planView === "studio" ? (
             <section className="cc-panel" aria-label="Live Team Studio">
               <TeamStudio
@@ -3865,13 +5038,12 @@ function CommandCenterPanel() {
             </>
           ) : null}
 
-          {/* 3. Settings (الإعدادات) */}
+          {/* 3. Settings (استوديو الإعدادات) */}
           {activeTab === "settings" ? (
-            <RosterAndDecisions
-              seats={snapshot.seats}
-              projectSeatOverrides={snapshot.projectSeatOverrides}
-              tasteProfile={snapshot.tasteProfile}
-              projects={visibleProjects}
+            <SettingsStudio
+              snapshot={snapshot}
+              selectedProject={selectedProject}
+              visibleProjects={visibleProjects}
               selectedProjectId={selectedProjectId}
               locale={locale}
               onChangeLocale={handleSetLocale}
@@ -3879,35 +5051,74 @@ function CommandCenterPanel() {
           ) : null}
         </main>
       </div>
-      {projectModal ? (
-        <ProjectManagerModal
-          mode={projectModal.mode}
-          project={projectModal.project}
-          locale={locale}
-          onClose={() => setProjectModal(null)}
-          onCreated={(projectId) => {
-            setProjectModal(null);
-            void focusProject(projectId, "plan");
-          }}
-          onDeleted={(projectId) => {
-            setProjectModal(null);
-            if (selectedProjectId === projectId) {
-              void focusProject(null);
-            }
-          }}
-        />
-      ) : null}
-      {mergeModal ? (
-        <ProjectMergeModal
-          projects={visibleProjects}
-          initialSourceProjectId={mergeModal.sourceProjectId}
-          locale={locale}
-          onClose={() => setMergeModal(null)}
-          onMerged={(targetProjectId) => {
-            void focusProject(targetProjectId, "focus");
-          }}
-        />
-      ) : null}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        snapshot={snapshot}
+        visibleProjects={visibleProjects}
+        locale={locale}
+        onSelectProject={(projectId, tab) => void focusProject(projectId, tab ?? "plan")}
+        onOpenExecutiveGm={() => openGmTab(null, { autoStart: true })}
+        onOpenProjectGm={(projectId) => openGmTab(projectId, { autoStart: true })}
+        onOpenSettings={() => setActiveTab("settings")}
+        onOpenGithubImport={() => setProjectModal({ mode: "import_github", project: null })}
+        onToggleLocale={() => handleSetLocale(ar ? "en" : "ar")}
+        onRefresh={() => void handleSyncProjects()}
+        onRunPreflight={() => {
+          setActiveTab("settings");
+          void rpc
+            .call("runPreflightCheck", { projectId: selectedProjectId })
+            .then((res) => {
+              const st = res.report.overall;
+              toast(
+                ar
+                  ? `Pre-Flight: ${st === "ready" ? "جاهز للإقلاع" : st === "warn" ? `${res.report.warnings.length} تحذير` : "متوقف"}`
+                  : `Pre-Flight: ${st} (${res.report.warnings.length} warning(s))`,
+              );
+            })
+            .catch(() => undefined);
+        }}
+      />
+
+      <ModalPortal
+        open={Boolean(projectModal)}
+        onClose={() => setProjectModal(null)}
+      >
+        {projectModal ? (
+          <ProjectManagerModal
+            mode={projectModal.mode}
+            project={projectModal.project}
+            locale={locale}
+            onClose={() => setProjectModal(null)}
+            onCreated={(projectId) => {
+              setProjectModal(null);
+              void focusProject(projectId, "plan");
+            }}
+            onDeleted={(projectId) => {
+              setProjectModal(null);
+              if (selectedProjectId === projectId) {
+                void focusProject(null);
+              }
+            }}
+          />
+        ) : null}
+      </ModalPortal>
+      <ModalPortal
+        open={Boolean(mergeModal)}
+        onClose={() => setMergeModal(null)}
+      >
+        {mergeModal ? (
+          <ProjectMergeModal
+            projects={visibleProjects}
+            initialSourceProjectId={mergeModal.sourceProjectId}
+            locale={locale}
+            onClose={() => setMergeModal(null)}
+            onMerged={(targetProjectId) => {
+              void focusProject(targetProjectId, "focus");
+            }}
+          />
+        ) : null}
+      </ModalPortal>
     </div>
   );
 }

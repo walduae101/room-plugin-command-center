@@ -430,7 +430,7 @@ describe("Universal references, dynamic goal planning & project management", () 
         ],
         removeBacklogTaskIds: [doingTask.id],
       },
-      { threadId: "thr_gm_1", toolCallId: "tc_replan_1" } as never,
+      { threadId: "thr_gm_1", thread: { pluginMetadata: { boardRole: "gm" } }, toolCallId: "tc_replan_1" } as never,
     );
     const rawText =
       typeof toolRes === "string"
