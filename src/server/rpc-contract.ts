@@ -1,5 +1,6 @@
 import { defineRpcContract } from "@cloudroom-dev/plugin-sdk";
 import { z } from "zod";
+import { PUBLIC_SKILLS } from "../shared/agent-skills";
 import {
   ALL_PROJECTS_GM_MODES,
   AUTONOMY_MODES,
@@ -1144,6 +1145,16 @@ export const rpcContract = defineRpcContract({
       .optional(),
     output: z.object({ capabilities: capabilityInventorySchema }).strict(),
   },
+  /** Which of the public skills are missing here. Null: Cloudroom did not say. */
+  getAgentSkills: {
+    input: z.object({}).strict().optional(),
+    output: z.object({ missing: z.array(z.enum(PUBLIC_SKILLS)).nullable() }).strict(),
+  },
+  /** One at a time, so that he sees how far it is. */
+  installAgentSkill: {
+    input: z.object({ id: z.enum(PUBLIC_SKILLS) }).strict(),
+    output: z.object({ ok: z.boolean() }).strict(),
+  },
   updateProjectCapabilityPolicy: {
     input: z
       .object({
@@ -1826,7 +1837,7 @@ export const rpcContract = defineRpcContract({
 export const READ_RPCS = [
   "getBoardSnapshot", "getBoardChanges", "getSelfUpdateStatus", "getSitesHostingStatus",
   "checkBoardSite", "getMachineLimit", "getLiveDeskSnapshot", "getTaskApprovalPackage",
-  "getTaskDiffFiles", "getTaskDiffFile", "getCapabilitiesAndPolicies", "listHiddenCloudroomProjects",
+  "getTaskDiffFiles", "getTaskDiffFile", "getCapabilitiesAndPolicies", "getAgentSkills", "listHiddenCloudroomProjects",
   "scanGithubRepos", "previewMergeProjects", "getTaskEvidenceDetails", "runPreflightCheck",
   "previewOvernightRollback", "getProviderModelCatalog", "listProjectSafetyPoints", "getWorkFolders",
 ] as const satisfies readonly (keyof typeof rpcContract)[];
@@ -1854,7 +1865,7 @@ export const OWNER_RPCS = [
   "openExternalUrl", "resolveAndPreviewChatFile", "openLocalChatFile",
   "updateProjectOrchestrationConfig", "detectProjectVerifyCommands", "retryMergeQueueItem",
   "dismissMergeQueueItem", "addProjectLesson", "toggleProjectLessonPin", "deleteProjectLesson",
-  "updateProjectCapabilityPolicy", "connectMcpConnector", "refreshMcpConnector", "checkSignIns",
+  "updateProjectCapabilityPolicy", "installAgentSkill", "connectMcpConnector", "refreshMcpConnector", "checkSignIns",
   "goOnWithoutSignIn", "revokeComputerUseGrant", "respondPendingInteraction",
   "revealOrReleaseTaskBrowser", "takeOverTaskLive", "markTakeoverHumanActive",
   "pickProjectFolder", "manageCloudroomProject", "deleteCloudroomProject", "openProjectDirectory",

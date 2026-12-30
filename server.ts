@@ -354,7 +354,9 @@ import { createWorkspaceCare } from "./src/server/workspace-cleanup";
 import { followOrder, inOrder, effortsNow, withEffort, type Efforts } from "./src/server/model-order";
 import { finishTakeOver, oldBoardFolder, takeOver } from "./src/server/take-over";
 import { isTeamChat, rememberTakeOver, resolveTaskWorktreeRoot } from "./src/server/workspaces";
+import { installSkill, missingSkills } from "./src/server/agent-skills";
 import { chooseForAllProjects, chooseForProject, followModes } from "./src/server/all-projects";
+import { OWN_SKILLS } from "./src/shared/agent-skills";
 import { buildMorningHandoverReport } from "./src/server/morning-report";
 import {
   clearOvernightMissionState,
@@ -1392,7 +1394,7 @@ export default async function plugin(room: RoomPluginApi) {
       );
       return {
         tools: [...SEAT_AGENT_TOOL_NAMES],
-        skills: [],
+        skills: [...OWN_SKILLS],
         instructions: formatSeatAgentInstructions(snapshot, seat, project, capDigest),
       };
     }
@@ -1417,7 +1419,7 @@ export default async function plugin(room: RoomPluginApi) {
       });
       return {
         tools: [...PROJECT_GM_TOOL_NAMES],
-        skills: [],
+        skills: [...OWN_SKILLS],
         instructions: formatProjectGmInstructions(
           snapshot,
           project,
@@ -1473,7 +1475,7 @@ export default async function plugin(room: RoomPluginApi) {
       );
       return {
         tools: [...WORKER_TOOL_NAMES],
-        skills: [],
+        skills: [...OWN_SKILLS],
         ...(task
           ? {
               instructions: formatWorkerInstructions(
@@ -6227,6 +6229,12 @@ export default async function plugin(room: RoomPluginApi) {
       });
       if (getCachedCapabilities() !== onBoard) publishSnapshot(room, db);
       return { capabilities };
+    },
+    async getAgentSkills() {
+      return { missing: await missingSkills(room) };
+    },
+    async installAgentSkill({ id }) {
+      return { ok: await installSkill(room, id) };
     },
     async updateProjectCapabilityPolicy({ projectId, policy }) {
       existing(projectId);

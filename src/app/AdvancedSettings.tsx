@@ -9,6 +9,7 @@ import { LimitNote } from "./LimitNote";
 import { seatEntries, useModelSettings } from "./model-settings";
 import { Setting, useSavedSetting } from "./saved-setting";
 import { SETTINGS_PLACES, placeName, type SettingsPlace } from "./settings-places";
+import { Skills } from "./Skills";
 import { useBoardUi } from "./store";
 import { UnusedOwnModels } from "./UnusedOwnModels";
 import { amount, UsageAndQuality } from "./UsageAndQuality";
@@ -85,6 +86,7 @@ function Rows({ locale, at, onReadProjects }: { locale: BoardLocale; at?: Settin
         <Taste taste={taste} locale={locale} />,
       )}
       {row("web page", snapshot.publishedSite ? (ar ? arabic`منشورة` : "Published") : ar ? arabic`غير منشورة` : "Not published", <BoardPage site={snapshot.publishedSite} locale={locale} />)}
+      <Skills locale={locale} open={open === "skills"} onToggle={() => setOpen((was) => (was === "skills" ? null : "skills"))} />
       <WorkFoldersPanel locale={locale} open={open === "old folders"} onToggle={() => setOpen((was) => (was === "old folders" ? null : "old folders"))} />
       {row("usage", ar ? arabic`اليوم: ${amount(today, ar)} وحدة` : `Today: ${amount(today, ar)} units`, <UsageAndQuality locale={locale} />)}
       <UnusedOwnModels policy={policy} locale={locale} />

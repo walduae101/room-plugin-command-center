@@ -1,6 +1,6 @@
 {
   "name": "room-plugin-executive-center",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "license": "MIT",
   "author": "walduae101",
@@ -36,7 +36,9 @@
     },
     "server": "./server.ts",
     "app": "./app.tsx",
-    "skills": []
+    "skills": [
+      "skills"
+    ]
   },
   "roomMarketplace": {
     "category": "tasks-and-workflows"

@@ -63,6 +63,34 @@ A manager can also propose one larger order in the chat. Nothing starts until yo
 
 You can choose three ways of being asked, for all projects or for one: **Only when it must be you**, **For delicate work as well** and **Before every task**.
 
+## How your agents work
+
+Each project has a manager of its own, and one Executive GM looks after all of them. The manager turns your goal into tasks. Each task has a clear result and names the files it may touch. Most tasks go through four steps:
+
+1. **Plan.** An architect reads the project, looks for risks and splits the work into steps that can be checked.
+2. **Build.** A builder makes the change in a copy of its own, so that agents do not get in each other's way.
+3. **Check.** A verifier runs the tests, tries the result and hands in what it found, with pictures for work you can see.
+4. **Review.** You approve it, or the manager does, depending on what you chose. An AI reviewer that did not do the work compares the result with the goal first.
+
+Small changes skip the plan. There are also a researcher and a code reviewer, and a manager can hire more agents for a while.
+
+The same rules hold for all of them:
+
+- They use only the models on your list, in your order. When one reaches its limit, the next one goes on.
+- They say what they checked and what they could not check. A step that ends without a result or evidence is tried again.
+- What went wrong once is kept as a lesson for the project, and later tasks get it with their instructions.
+- They ask you only about [matters that are yours](#when-the-team-asks-you).
+
+### Skills
+
+A skill is a page of rules that an agent reads when its work calls for it. Three come with the plugin for the agents of your projects:
+
+- [ui-anti-slop](skills/ui-anti-slop/SKILL.md): checks an interface before it is handed over, from spacing and touch targets to text that runs from right to left.
+- [free-assets-first](skills/free-assets-first/SKILL.md): looks for free pictures, sounds and fonts first, and notes where each file came from.
+- [workspace-hygiene](skills/workspace-hygiene/SKILL.md): removes the temporary files of a task and nothing else.
+
+A skill of your own with the same name comes first. Under **Settings**, **Advanced**, **Skills** you can install 18 public skills for design, motion and writing with one press. They come from the GitHub repositories of their authors, and all your chats in Cloudroom can use them.
+
 ## Night mode
 
 Press **Night**, choose the hour at which it ends, and press **Start the night**. The team saves a copy of every project first, and then works until that hour. After it your own settings are back, and the work goes on with them. You can choose the projects and keep your phone quiet. Projects that usually ask before every task can join for this one night.
@@ -80,7 +108,7 @@ The settings are one page with four sections. Each change is saved when you pres
 - **Abilities and services**: what the team may use, and connected services.
 - **Preferences and alerts**: alerts on your phone, the morning report, quiet hours, sounds and language.
 
-Below them is **Advanced**, with things you rarely need, such as models for single agents, your taste in designs, and the board as a web page.
+Below them is **Advanced**, with things you rarely need, such as models for single agents, skills, your taste in designs, and the board as a web page.
 
 A project has its own settings too: models, rules, pictures and files the team goes by, a daily limit, regular checks and safety points.
 
@@ -191,6 +219,7 @@ room-cli plugin install path:/absolute/path/to/room-plugin-executive-center --ye
 - `server.ts` registers the tools, calls, routes and commands. The logic behind them is in `src/server`.
 - `app.tsx` is the frame of the interface. The pages and cards are in `src/app`.
 - `src/shared` holds what both sides use, such as the data model and the rules in `owner-gates.ts` that decide what is asked.
+- `skills` holds the skills that come with the plugin.
 - `tests` holds the tests (Vitest).
 
 ### Tools for agents
@@ -290,6 +319,34 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 
 أمامك ثلاثة خيارات، لكل المشاريع أو لمشروع واحد: **عند الضرورة فقط**، **وعند الأعمال الحساسة أيضاً**، **قبل كل عمل**.
 
+### كيف يعمل وكلاؤك
+
+لكل مشروع مديره، وفوقهم مدير تنفيذي واحد يتابعها كلها. يحوّل المدير هدفك إلى مهام، لكل منها نتيجة واضحة والملفات التي يجوز لها أن تمسّها. تمر معظم المهام بأربع خطوات:
+
+1. **التخطيط.** يقرأ مهندس المشروع، ويبحث عن المخاطر، ويقسّم العمل إلى خطوات يمكن فحصها.
+2. **البناء.** ينفّذ وكيل آخر التغيير في نسخة تخصه، فلا يعطّل الوكلاء بعضهم.
+3. **الفحص.** يشغّل فاحص الاختبارات ويجرّب النتيجة ويسلّم ما وجده، ومعه صور لكل عمل يُرى.
+4. **المراجعة.** تعتمد أنت العمل أو يعتمده المدير، بحسب اختيارك. وقبل ذلك يقارن مراجع آلي لم يشارك في العمل النتيجةَ بالهدف.
+
+التغييرات الصغيرة تتجاوز التخطيط. وهناك أيضاً باحث ومراجع للشيفرة، ويستطيع المدير أن يستعين بوكلاء آخرين لفترة.
+
+وتسري القواعد نفسها على الجميع:
+
+- يستعملون النماذج التي في قائمتك فقط وبترتيبك. وإذا بلغ أحدها حدّه أكمل الذي بعده.
+- يقولون ما الذي فحصوه وما الذي لم يستطيعوا فحصه. والخطوة التي تنتهي بلا نتيجة ولا دليل تُعاد.
+- ما أخطؤوا فيه مرة يُحفظ درساً للمشروع، ويصل إلى المهام اللاحقة مع تعليماتها.
+- لا يسألونك إلا عما هو [قرارك أنت](#متى-يسألك-الفريق).
+
+#### المهارات
+
+المهارة صفحة قواعد يقرؤها الوكيل عندما يحتاج إليها عمله. تأتي 3 منها مع الإضافة لوكلاء مشاريعك:
+
+- [ui-anti-slop](skills/ui-anti-slop/SKILL.md): تفحص الواجهة قبل تسليمها، من المسافات وأحجام الأزرار إلى النص من اليمين إلى اليسار.
+- [free-assets-first](skills/free-assets-first/SKILL.md): تبحث أولاً عن صور وأصوات وخطوط مجانية، وتدوّن مصدر كل ملف.
+- [workspace-hygiene](skills/workspace-hygiene/SKILL.md): تزيل الملفات المؤقتة للمهمة ولا شيء غيرها.
+
+إن كانت عندك مهارة بالاسم نفسه فهي المقدّمة. ومن **الإعدادات** ثم **متقدم** ثم **المهارات** تثبّت بضغطة واحدة 18 مهارة عامة للتصميم والحركة والكتابة. تأتي من مستودعات أصحابها على GitHub، وتستطيع كل محادثاتك في Cloudroom أن تستعملها.
+
 ### الوضع الليلي
 
 اضغط **الليل**، واختر الساعة التي ينتهي فيها، ثم اضغط **ابدأ الليل**. يحفظ الفريق نسخة من كل مشروع أولاً، ثم يعمل حتى تلك الساعة. بعدها تعود إعداداتك كما كانت ويستمر العمل بها. تستطيع أن تختار المشاريع وأن تُبقي هاتفك صامتاً. والمشاريع التي تسألك عادة قبل كل عمل تستطيع أن تنضم لهذه الليلة وحدها.
@@ -307,7 +364,7 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 - **القدرات والخدمات**: ما يُسمح للفريق باستعماله، والخدمات المتصلة.
 - **التفضيلات والتنبيهات**: تنبيهات الهاتف، وتقرير الصباح، وساعات الهدوء، والأصوات، واللغة.
 
-وتحتها **متقدم**، وفيه ما تحتاجه نادراً، مثل نماذج لوكيل بعينه، وذوقك في التصاميم، واللوحة كصفحة ويب.
+وتحتها **متقدم**، وفيه ما تحتاجه نادراً، مثل نماذج لوكيل بعينه، والمهارات، وذوقك في التصاميم، واللوحة كصفحة ويب.
 
 ولكل مشروع إعداداته أيضاً: النماذج، والقواعد، والصور والملفات التي يهتدي بها الفريق، وحد يومي، وفحص دوري، ونقاط الأمان.
 

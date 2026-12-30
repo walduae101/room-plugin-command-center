@@ -643,7 +643,7 @@ describe("what most people never need", () => {
     await page.press("متقدم");
     const rows = () => [...page.container.querySelectorAll(".cc-advanced > .cc-fold > button")];
     // Each says what holds now, like every setting above.
-    expect(rows().map((b) => b.querySelector(".cc-answer-note")?.textContent)).toEqual(["كلهم بقائمتك", "لم يتعلّم شيئاً بعد", "غير منشورة", "اليوم: 0 وحدة"]);
+    expect(rows().map((b) => b.querySelector(".cc-answer-note")?.textContent)).toEqual(["كلهم بقائمتك", "لم يتعلّم شيئاً بعد", "غير منشورة", "3 مع الإضافة", "اليوم: 0 وحدة"]);
     await page.press(/^ذوقك كما تعلّمه الفريق/);
     await page.press(/^الاستهلاك والجودة/);
     expect(rows().filter((b) => b.getAttribute("aria-expanded") === "true").map((b) => b.querySelector(".cc-answer-title")?.textContent)).toEqual(["الاستهلاك والجودة"]);

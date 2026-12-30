@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.1.0 — 2026-12-30
+
+### What is new for you
+
+- **Skills for your agents.** Three pages of rules now come with the plugin: for good interfaces, for free material with a known source, and for tidying up after the work. Until now the agents were told to use such skills only if you had them.
+- **18 more with one press.** Under Settings, Advanced, Skills you install public skills for design, motion and writing.
+- The introduction now explains how the agents work.
+
+### ما الجديد لك
+
+<div dir="rtl">
+
+- **مهارات لوكلائك.** تأتي مع الإضافة الآن 3 صفحات من القواعد: للواجهات الجيدة، وللمواد المجانية المعروفة المصدر، ولتنظيف ما يتركه العمل. كان الوكلاء قبل ذلك يستعملون مهارات كهذه فقط إن كانت عندك.
+- **و18 غيرها بضغطة واحدة.** من الإعدادات ثم «متقدم» ثم «المهارات» تثبّت مهارات عامة للتصميم والحركة والكتابة.
+- يشرح التعريف الآن كيف يعمل الوكلاء.
+
+</div>
+
 ## 2.0.0 — 2026-12-30
 
 ### What is new for you

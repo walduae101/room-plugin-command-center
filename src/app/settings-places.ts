@@ -22,6 +22,7 @@ export const SETTINGS_PLACES = [
   { id: "agent models", ar: arabic`نماذج لكل وكيل`, en: "Models for each agent", words: arabic`مدير وكيل فريق موظف نموذج موديل manager agent team seat model` },
   { id: "new chats", ar: arabic`محادثاتك الجديدة تبدأ بأول نموذج في قائمتك`, en: "Your new chats start with the first model of your list", words: arabic`محادثة جديدة نموذج chat new default model` },
   { id: "taste", ar: arabic`ذوقك كما تعلّمه الفريق`, en: "Your taste as the team has learned it", words: arabic`ذوق تصميم ألوان خط أسلوب taste design color font style` },
+  { id: "skills", ar: arabic`المهارات`, en: "Skills", words: arabic`مهارة مهارات قواعد خبرة تثبيت ثبت تصميم حركة كتابة skill skills rules install design motion writing` },
   { id: "web page", ar: arabic`اللوحة صفحةً على الإنترنت`, en: "The board as a page on the web", words: arabic`نشر صفحة رابط مشاركة إنترنت موقع publish page link share web site` },
   { id: "old folders", ar: arabic`مجلدات الأعمال المنتهية`, en: "Folders of finished work", words: arabic`مساحة قرص تخزين تنظيف مجلد ملفات space disk storage clean folder files` },
   { id: "usage", ar: arabic`الاستهلاك والجودة`, en: "Usage and quality", words: arabic`كم استهلاك صرف صرفت رموز كلمات جودة نجاح إحصاء usage tokens quality success statistics` },
