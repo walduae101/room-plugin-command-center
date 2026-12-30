@@ -32,7 +32,7 @@ export const SOUND_SAMPLE_MAX = 10;
 export const CROSS_PLUGIN_SOUND_LOCK_KEY = "cc-cp-sound-lock:v1";
 export const CROSS_PLUGIN_SOUND_CHANNEL = "cc-cp-sound-bus:v1";
 
-export type CrossPluginSoundSource = "chat-personas" | "command-center";
+export type CrossPluginSoundSource = "chat-personas" | "executive-center";
 
 export type CrossPluginSoundLockRecord = {
   source: CrossPluginSoundSource;
@@ -127,7 +127,7 @@ export function resetCrossPluginSoundLock(): void {
 }
 
 /**
- * Shared dedupe lock across `chat-personas`, `command-center`, and browser tabs.
+ * Shared dedupe lock across `chat-personas`, `executive-center`, and browser tabs.
  * Prevents duplicate overlapping chimes for the same event or across plugins.
  */
 export function tryAcquireCrossPluginSoundLock(input: {
@@ -163,10 +163,10 @@ export function tryAcquireCrossPluginSoundLock(input: {
       ) {
         return false;
       }
-      // Avoid chat-personas chiming right after Command Center approval/escalation.
+      // Avoid chat-personas chiming right after Executive Center approval/escalation.
       if (
         input.source === "chat-personas" &&
-        prev.source === "command-center" &&
+        prev.source === "executive-center" &&
         (prev.kind === "cc_approval" ||
           prev.kind === "approval" ||
           prev.kind === "cc_escalation" ||
@@ -1612,7 +1612,7 @@ export function playCcAwarenessSound(
 
   if (!opts?.force) {
     const acquired = tryAcquireCrossPluginSoundLock({
-      source: "command-center",
+      source: "executive-center",
       kind: `cc_${soundKind}`,
       threadId: opts?.taskId ?? opts?.projectId ?? "",
     });

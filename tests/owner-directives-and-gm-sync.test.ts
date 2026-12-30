@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   applyHumanEscalationChoice,
 } from "../src/server/escalations";
@@ -25,8 +25,8 @@ import { formatGmInstructions } from "../src/shared/model";
 /** The SDK's own list: a status that Cloudroom never reports does not compile here. */
 type ThreadStatus = ReturnType<typeof makeThreadResponse>["status"];
 
-function createTestDb(): CommandCenterDb {
-  return new CommandCenterDb(new Database(":memory:"));
+function createTestDb(): ExecutiveCenterDb {
+  return new ExecutiveCenterDb(new Database(":memory:"));
 }
 
 function makeRoom(threadStatuses: Record<string, ThreadStatus> = {}) {

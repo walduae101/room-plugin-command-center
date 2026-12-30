@@ -8,7 +8,7 @@ import plugin from "../server";
 import { formatCapabilitiesForPrompt } from "../src/server/capability-registry";
 import { maybeCompactThreadContext } from "../src/server/context-hygiene";
 import { evaluateTaskWithCritic } from "../src/server/critic";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   L1_RETRY_BASE_MS,
   escalateToExecutiveGm,
@@ -95,7 +95,7 @@ describe("what GMs and agents hear and remember", () => {
     const sent: SentMessage[] = [];
     const spawned: Array<{ id: string; prompt: string; role: string }> = [];
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         projects: {
@@ -135,7 +135,7 @@ describe("what GMs and agents hear and remember", () => {
     });
     await plugin(bb);
     await harness.behavior.callRpc("syncCloudroomProjects", null);
-    return { bb, harness, sent, spawned, db: new CommandCenterDb(bb.storage.database()) };
+    return { bb, harness, sent, spawned, db: new ExecutiveCenterDb(bb.storage.database()) };
   }
 
   describe("a follow-up to the Executive GM", () => {
@@ -319,7 +319,7 @@ describe("what GMs and agents hear and remember", () => {
 
   describe("project memory", () => {
     /** Two finished tasks, one owner answer and one change request, all newer than the last sync. */
-    function workWithTheOwner(db: CommandCenterDb) {
+    function workWithTheOwner(db: ExecutiveCenterDb) {
       const merged = db.createTask({ projectId: "proj_alpha", title: "Add invoice export" });
       db.updateTask(merged.id, { stage: "done", mergeStatus: "merged", branchName: "cc/export" }, "owner");
       const unmerged = db.createTask({ projectId: "proj_alpha", title: "Add tax report" });
@@ -502,7 +502,7 @@ describe("what GMs and agents hear and remember", () => {
     const chats = (outline: () => Promise<unknown>) => {
       const all = [
         ...Array.from({ length: 40 }, (_, i) =>
-          makeThreadResponse({ id: `thr_old_gm_${i}`, originPluginId: "command-center", archivedAt: 1, updatedAt: 900 - i }),
+          makeThreadResponse({ id: `thr_old_gm_${i}`, originPluginId: "executive-center", archivedAt: 1, updatedAt: 900 - i }),
         ),
         makeThreadResponse({ id: "thr_helper", parentThreadId: "thr_worker", updatedAt: 800 }),
         makeThreadResponse({ id: "thr_owner_chat", updatedAt: 700 }),
@@ -556,7 +556,7 @@ describe("what GMs and agents hear and remember", () => {
       const complete = vi.fn(() => answer);
       (bb as unknown as { experimental_aiServices: unknown }).experimental_aiServices = { complete };
       db.updateProjectMemoryPinnedRules("proj_alpha", "The old rule.");
-      const checkpoint = (n: number) => ({ ref: `refs/command-center/checkpoints/${n}`, sha: String(n).repeat(40), createdAt: n });
+      const checkpoint = (n: number) => ({ ref: `refs/executive-center/checkpoints/${n}`, sha: String(n).repeat(40), createdAt: n });
       db.updateProjectMemoryCheckpoint("proj_alpha", checkpoint(1));
       const sync = harness.behavior.callRpc("syncProjectMemory", { projectId: "proj_alpha", force: true });
       await vi.waitFor(() => expect(complete).toHaveBeenCalled());

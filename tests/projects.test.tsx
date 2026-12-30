@@ -7,7 +7,7 @@ import { loadPluginApp, renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app
 import { ProjectManagerModal } from "../src/app/ProjectManagerModal";
 import { ProjectMergeModal } from "../src/app/ProjectMergeModal";
 import { applySnapshot, resetUiStateForTest, setActiveTab, setSelectedProjectId } from "../src/app/store";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { executeMergeProjects, previewMergeProjects } from "../src/server/project-merge";
 import { RTL } from "./toast-fixture";
 
@@ -20,7 +20,7 @@ afterEach(cleanup);
 type Chat = { id: string; projectId: string; status?: string; archivedAt?: number | null };
 
 function projectsDb(...names: string[]) {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects(names.map((name) => ({ id: `proj_${name.toLowerCase()}`, name })));
   return db;
 }
@@ -256,7 +256,7 @@ describe("Projects on the board", () => {
   });
 
   /** The whole board over a real database, so a click changes what the owner sees next. */
-  async function openBoard(db: CommandCenterDb, rpc: Record<string, unknown> = {}) {
+  async function openBoard(db: ExecutiveCenterDb, rpc: Record<string, unknown> = {}) {
     const app = await loadPluginApp(() => import("../app"));
     resetUiStateForTest();
     applySnapshot(db.getSnapshot());
@@ -581,7 +581,7 @@ describe("Projects on the board", () => {
     }
     const { slot, view } = await openBoard(db);
     act(() => setActiveTab("focus"));
-    await waitFor(() => expect(document.title).toBe("(4) Command Center"));
+    await waitFor(() => expect(document.title).toBe("(4) Executive Center"));
     /** Goes through all cards as he does: the obstacle, his own work, its steps. */
     const asked = (name: string) => {
       const card = view.getByRole("region", { name: "Needs you" });
@@ -607,7 +607,7 @@ describe("Projects on the board", () => {
 
     db.updateProjectProfile({ projectId: "proj_nova", hidden: true });
     act(() => applySnapshot(db.getSnapshot()));
-    await waitFor(() => expect(document.title).toBe("(2) Command Center"));
+    await waitFor(() => expect(document.title).toBe("(2) Executive Center"));
     expect(status()).toContain("2 things wait for you.");
     expect(asked("Nova")).toEqual([false, false, false, false]);
     expect(asked("Atlas")).toEqual([true, true, true, true]);
@@ -615,7 +615,7 @@ describe("Projects on the board", () => {
 
     db.updateProjectProfile({ projectId: "proj_nova", hidden: false });
     act(() => applySnapshot(db.getSnapshot()));
-    await waitFor(() => expect(document.title).toBe("(4) Command Center"));
+    await waitFor(() => expect(document.title).toBe("(4) Executive Center"));
     expect(asked("Nova")).toEqual([true, true, true, true]);
   });
 

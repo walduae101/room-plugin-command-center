@@ -59,7 +59,7 @@ async function openChat(scope: "executive" | "p_shop" | "p_blog", base: Partial<
   setSelectedProjectId(scope === "executive" ? null : scope);
   setGmChatScope(scope);
   const view = renderSlot({ component: GmChatFixedTab }, {}, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     sidebarThreads: { threads: sideBar } as never,
     experimental_openFixedTab: (tab: unknown) => (opened.push(tab), true),
     rpc: {
@@ -376,7 +376,7 @@ describe("which chat a window shows", () => {
       applySnapshot(next(), { source: "rpc" });
       const opened: unknown[] = [];
       const page = renderSlot(app.navPanels[0]!, { subPath: "" } as never, {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         sdk: { threads: { events: { list: async () => [] } } } as never,
         sidebarThreads: { threads: [] } as never,
         experimental_openFixedTab: (tab: unknown) => (opened.push(tab), beside),

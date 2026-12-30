@@ -8,7 +8,7 @@ import path from "node:path";
 import { createFakePluginHost, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { bringBackPutOff, putOff } from "../src/server/put-off";
 import { usableName } from "../src/server/task-names";
 import { findOwnerGate } from "../src/shared/owner-gates";
@@ -33,7 +33,7 @@ async function shopkeeper() {
   const spawned: Array<{ title?: string; projectId: string }> = [];
   const threads = new Map<string, unknown>();
   const host = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: parent,
     sdk: {
       hosts: { list: async () => [{ id: "host_1", name: "PC", status: "connected", platform: "win32" }] },
@@ -71,7 +71,7 @@ async function shopkeeper() {
     vi.useRealTimers();
     await rm(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  const db = new CommandCenterDb(host.bb.storage.database() as never);
+  const db = new ExecutiveCenterDb(host.bb.storage.database() as never);
   db.setLocale("en");
   db.syncProjects(projects as never);
   db.updateProjectProfile({ projectId: "proj_old", ultimateGoal: "A game", autonomyMode: "full_autonomous", autopilotEnabled: true });
@@ -81,7 +81,7 @@ async function shopkeeper() {
     rpc: (method: string, input: unknown) => host.harness.behavior.callRpc(method, input as never) as Promise<{ outcome?: string }>,
     check: async (ms: number) => {
       vi.setSystemTime(Date.now() + ms);
-      await host.harness.behavior.runSchedule("command-center-watchdog");
+      await host.harness.behavior.runSchedule("executive-center-watchdog");
       await settle();
       await wait(200);
     },

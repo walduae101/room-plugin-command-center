@@ -1,7 +1,7 @@
 import type { PluginThreadEventPayloads, RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { TakeoverSession, TaskItem } from "../shared/ui-model";
 import { BoundedMap } from "./bounded-map";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { markFeedbackHeard } from "./task-start";
 
 /** The first words of every hand-back message, by which it is found in Cloudroom's queue. */
@@ -25,7 +25,7 @@ export const handBacks = new BoundedMap<string, HandBack>(500);
 
 /** The owner is in the task's session, or his hand-back has not reached its agent yet. */
 export function isOwnersSession(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: Pick<TaskItem, "id" | "activeThreadId">,
 ): boolean {
   return (
@@ -35,7 +35,7 @@ export function isOwnersSession(
 }
 
 /** The agent has the message, and with it the instructions that waited on the task. */
-export function noteHandBackArrived(db: CommandCenterDb, threadId: string, handBack: HandBack): void {
+export function noteHandBackArrived(db: ExecutiveCenterDb, threadId: string, handBack: HandBack): void {
   handBack.waits = false;
   const task = db.getTask(handBack.card.taskId);
   if (task) markFeedbackHeard(db, task, threadId, handBack.feedbackIds);
@@ -55,13 +55,13 @@ export async function removeFromQueue(
   }
 }
 
-export function hasOpenWork(db: CommandCenterDb, taskId: string): boolean {
+export function hasOpenWork(db: ExecutiveCenterDb, taskId: string): boolean {
   const task = db.getTask(taskId);
   return task !== null && task.stage !== "done";
 }
 
 /** Opens the card of a hand-back that did not get through. A newer card of the task takes its note. */
-export function reopenCard(db: CommandCenterDb, card: TakeoverSession): TakeoverSession | null {
+export function reopenCard(db: ExecutiveCenterDb, card: TakeoverSession): TakeoverSession | null {
   if (!hasOpenWork(db, card.taskId)) return null;
   const open = db.findOpenTakeoverByTask(card.taskId);
   if (!open || open.id === card.id) {
@@ -79,7 +79,7 @@ export function reopenCard(db: CommandCenterDb, card: TakeoverSession): Takeover
  */
 export async function callOffHandBack(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId: string,
 ): Promise<void> {
   const handBack = handBacks.get(threadId);
@@ -99,7 +99,7 @@ export async function callOffHandBack(
 type QueuedMessage = PluginThreadEventPayloads["message.dispatched"]["entry"];
 
 /** Cloudroom gave a message from its queue to the agent. */
-export function noteMessageDispatched(db: CommandCenterDb, message: QueuedMessage): void {
+export function noteMessageDispatched(db: ExecutiveCenterDb, message: QueuedMessage): void {
   const handBack = handBacks.get(message.threadId);
   const isHandBack = message.content.some(
     (part) => part.type === "text" && part.text.startsWith(HAND_BACK_MARK),
@@ -108,7 +108,7 @@ export function noteMessageDispatched(db: CommandCenterDb, message: QueuedMessag
 }
 
 /** True when a message that was taken out of the queue was the hand-back, so its card is open again. */
-export function noteMessageCancelled(db: CommandCenterDb, message: QueuedMessage): boolean {
+export function noteMessageCancelled(db: ExecutiveCenterDb, message: QueuedMessage): boolean {
   const handBack = handBacks.get(message.threadId);
   if (handBack?.queuedMessageId !== message.id) return false;
   handBacks.delete(message.threadId);
@@ -121,7 +121,7 @@ export function noteMessageCancelled(db: CommandCenterDb, message: QueuedMessage
  */
 export function reopenHandBackCutByError(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId: string,
 ): string | null {
   const handBack = handBacks.get(threadId);
@@ -137,7 +137,7 @@ export function reopenHandBackCutByError(
   return card && !db.getProject(card.projectId)?.pausedByOwner ? card.id : null;
 }
 
-function goesOnIn(db: CommandCenterDb, handBack: HandBack, threadId: string): boolean {
+function goesOnIn(db: ExecutiveCenterDb, handBack: HandBack, threadId: string): boolean {
   const task = db.getTask(handBack.card.taskId);
   return task?.stage === "doing" && task.activeThreadId === threadId;
 }

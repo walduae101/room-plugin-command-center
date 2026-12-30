@@ -66,7 +66,7 @@ async function setup() {
     await gate.wait;
   };
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       plugins: { list: async () => [], callRpc: async () => ({}) },
@@ -253,11 +253,11 @@ describe("While the owner has control, no message starts the agent", () => {
     const session = await takeOver();
     sql().prepare("UPDATE tasks SET created_at = 1 WHERE id = ?").run(taskId);
     fillContext();
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(compacted).not.toContain(worker);
     await pressDone(harness, session.id);
     status.set(worker, "idle");
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(compacted).toContain(worker);
   });
 });
@@ -447,7 +447,7 @@ describe("While the owner has control, no helper of the plugin acts in the sessi
     const session = await t.takeOver();
     t.ask(question);
     await t.event("interaction.pending", t.worker);
-    await t.harness.behavior.runSchedule("command-center-watchdog");
+    await t.harness.behavior.runSchedule("executive-center-watchdog");
     expect(t.answered).toEqual([]);
     expect((await t.board()).pendingInteractions).toMatchObject([{ id: "int_1", taskId: t.taskId }]);
     await pressDone(t.harness, session.id);
@@ -495,7 +495,7 @@ describe("While the owner has control, no helper of the plugin acts in the sessi
     const longAgo = Date.now() - 6 * 3_600_000;
     t.sql().prepare("UPDATE tasks SET last_heartbeat_at = ?, updated_at = ? WHERE id = ?").run(longAgo, longAgo, t.taskId);
     const looking = t.hold(`get:${t.worker}`, 1);
-    const sweep = t.harness.behavior.runSchedule("command-center-watchdog");
+    const sweep = t.harness.behavior.runSchedule("executive-center-watchdog");
     await looking.reached;
     const session = await t.takeOver();
     t.sent.length = 0;
@@ -714,7 +714,7 @@ describe("The hand-back reaches exactly 1 agent, with the owner's note", () => {
   it("an agent whose provider is limited does not keep the hand-back until the limit resets", async () => {
     const t = await setup();
     const session = await t.takeOver();
-    t.answers.send = () => queued("plugin", t.worker, { pluginId: "command-center", reason: "limited" });
+    t.answers.send = () => queued("plugin", t.worker, { pluginId: "executive-center", reason: "limited" });
     await handBack(t, session.id);
     expect(t.takenBack).toEqual(["msg_1"]);
     const next = (await t.readTask()).activeThreadId!;
@@ -728,7 +728,7 @@ describe("The hand-back reaches exactly 1 agent, with the owner's note", () => {
     const session = await t.takeOver();
     const before = t.spawned.length;
     await t.rpc("pauseOrResumeProject", { projectId: "proj_alpha", paused: true });
-    t.answers.send = () => queued("plugin", t.worker, { pluginId: "command-center", reason: "paused" });
+    t.answers.send = () => queued("plugin", t.worker, { pluginId: "executive-center", reason: "paused" });
     await handBack(t, session.id);
     expect(t.takenBack).toEqual([]);
     expect(t.spawned).toHaveLength(before);

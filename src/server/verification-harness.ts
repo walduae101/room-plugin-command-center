@@ -8,7 +8,7 @@ import type {
   ExecutionReceipt,
   TaskItem,
 } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { readTreeId, repositoryOf } from "./git";
 import { limitedStart } from "./machine-limit";
 import { redactSensitiveText } from "./redaction";
@@ -212,7 +212,7 @@ const foundChecksKey = (projectId: string) => `found_verify_commands:${projectId
  * Gives a project without check commands the ones that are found in it. Nobody has confirmed that they
  * pass, so they stay marked as found until the owner chooses them.
  */
-export function adoptFoundChecks(db: CommandCenterDb, projectId: string): string[] {
+export function adoptFoundChecks(db: ExecutiveCenterDb, projectId: string): string[] {
   const project = db.getProject(projectId);
   if (!project || (project.verifyCommands ?? []).length > 0) return [];
   const found = detectProjectVerifyCommands(project.sourcePath);
@@ -221,19 +221,19 @@ export function adoptFoundChecks(db: CommandCenterDb, projectId: string): string
 }
 
 /** For commands that a night or a plan found: they never count as chosen by the owner. */
-export function setFoundChecks(db: CommandCenterDb, projectId: string, found: string[]): void {
+export function setFoundChecks(db: ExecutiveCenterDb, projectId: string, found: string[]): void {
   db.updateProjectProfile({ projectId, verifyCommands: found });
   db.setMeta(foundChecksKey(projectId), "1");
 }
 
 /** The owner chose these commands himself, so from now on they decide about merges. */
-export function chooseChecks(db: CommandCenterDb, projectId: string, commands: string[]): void {
+export function chooseChecks(db: ExecutiveCenterDb, projectId: string, commands: string[]): void {
   db.updateProjectProfile({ projectId, verifyCommands: commands });
   db.setMeta(foundChecksKey(projectId), null);
 }
 
 /** The check commands that decide about a merge: only what the owner chose. */
-export function listOwnChecks(db: CommandCenterDb, projectId: string): string[] {
+export function listOwnChecks(db: ExecutiveCenterDb, projectId: string): string[] {
   return db.getMeta(foundChecksKey(projectId)) ? [] : (db.getProject(projectId)?.verifyCommands ?? []);
 }
 
@@ -834,7 +834,7 @@ async function runChecksInOrder(
   };
 }
 
-export function resolveReceiptThreadId(db: CommandCenterDb, task: TaskItem): string | null {
+export function resolveReceiptThreadId(db: ExecutiveCenterDb, task: TaskItem): string | null {
   // Tournament scoring and winner review each target a specific candidate.
   if (task.tournamentState?.candidates.some((c) => c.threadId === task.activeThreadId)) {
     return task.activeThreadId;
@@ -849,7 +849,7 @@ export function checkedWith(files: string, commands: readonly string[]): string 
 
 /** True when the review of a task ran the same commands on exactly the files that `cwd` holds now. */
 export async function passedInReview(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
   cwd: string,
   commands: readonly string[],
@@ -872,7 +872,7 @@ export function stopReviewChecks(): void {
  * The folder with a task's work, or null when nobody knows it: the project's main folder holds other files,
  * so a check there says nothing about the task. Without Git worktrees the main folder is the right one.
  */
-async function resolveTaskFolder(room: RoomPluginApi, db: CommandCenterDb, task: TaskItem): Promise<string | null> {
+async function resolveTaskFolder(room: RoomPluginApi, db: ExecutiveCenterDb, task: TaskItem): Promise<string | null> {
   if (task.environmentId && typeof room.sdk?.environments?.get === "function") {
     try {
       const { path: folder } = await room.sdk.environments.get({ environmentId: task.environmentId });
@@ -891,7 +891,7 @@ async function resolveTaskFolder(room: RoomPluginApi, db: CommandCenterDb, task:
  */
 export async function buildTaskExecutionReceipt(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   opts?: { runHarness?: boolean; evidenceThreadId?: string | null; fresh?: boolean },
 ): Promise<ExecutionReceipt> {

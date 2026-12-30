@@ -16,7 +16,7 @@ import {
   selectAdaptiveModelCandidates,
   selectCrossProviderCriticHint,
 } from "../src/server/adaptive-router";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   breakAutonomousProjectDeadlock,
   classifyProviderFailure,
@@ -200,8 +200,8 @@ const ON_CREDIT = "cloudroom-agent/gpt-6.3-astra";
 const OPUS = entry("acp-antigravity", "claude-opus-5-5");
 const ON_OPUS = "acp-antigravity/claude-opus-5-5";
 
-function setup(plan: AutoModelPlanEntry[], extra: Partial<SmartHarnessPolicy> = {}): CommandCenterDb {
-  const db = new CommandCenterDb(new Database(":memory:"));
+function setup(plan: AutoModelPlanEntry[], extra: Partial<SmartHarnessPolicy> = {}): ExecutiveCenterDb {
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
   db.updateProjectProfile({ projectId: "p1", autonomyMode: "full_autonomous", status: "active" });
   // Both begin switched off for a new user.
@@ -218,9 +218,9 @@ const weekly = (usedPercent: number, resetsAtMs: number) => ({
   hoursLeft: null,
   daysLeft: null,
 });
-const healthy = (db: CommandCenterDb, providerId: string) =>
+const healthy = (db: ExecutiveCenterDb, providerId: string) =>
   db.upsertProviderHealth({ providerId, status: "allowed", usedPercent: 10, resetsAtMs: null, windows: [], ready: true });
-const exhausted = (db: CommandCenterDb, providerId: string, resetsAtMs = Date.now() + 6 * DAY) =>
+const exhausted = (db: ExecutiveCenterDb, providerId: string, resetsAtMs = Date.now() + 6 * DAY) =>
   db.upsertProviderHealth({
     providerId,
     status: "blocked",
@@ -230,15 +230,15 @@ const exhausted = (db: CommandCenterDb, providerId: string, resetsAtMs = Date.no
     windows: [weekly(100, resetsAtMs)],
     ready: true,
   });
-const health = (db: CommandCenterDb, providerId: string) =>
+const health = (db: ExecutiveCenterDb, providerId: string) =>
   db.listProviderHealth().find((h) => h.providerId === providerId)!;
-const newTask = (db: CommandCenterDb, title = "Fix the checkout button") =>
+const newTask = (db: ExecutiveCenterDb, title = "Fix the checkout button") =>
   db.createTask({ projectId: "p1", title, assignedSeatId: "seat_builder", useSwarm: true });
 /** A model pool of an agent's or a GM's own. */
 const own = (...entries: AutoModelPlanEntry[]): ModelChoiceEntry[] =>
   entries.map((e) => ({ providerId: e.providerId, model: e.model, reasoningLevel: "high", permissionMode: null }));
 const select = (
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   extra: Partial<Parameters<typeof selectAdaptiveModelCandidates>[1]> = {},
 ) => {
   const selection = selectAdaptiveModelCandidates(db, {
@@ -251,7 +251,7 @@ const select = (
   return { ...selection, models: selection.candidates.map((c) => `${c.providerId}/${c.model}`) };
 };
 /** Starts a worker for a new task; a refusal to start is a valid outcome. */
-async function startWorker(room: RoomPluginApi, db: CommandCenterDb, title?: string) {
+async function startWorker(room: RoomPluginApi, db: ExecutiveCenterDb, title?: string) {
   const task = newTask(db, title);
   await dispatchTaskStep(room, db, task.id, { force: true }).catch(() => undefined);
   return db.getTask(task.id)!;
@@ -657,13 +657,13 @@ describe("only the owner's list does ordinary work", () => {
   it.each([
     [
       "the agent",
-      (db: CommandCenterDb) =>
+      (db: ExecutiveCenterDb) =>
         db.upsertSeat({ id: "seat_builder", name: "Builder", role: "Builder", modelMode: "custom", modelPool: own(GEMINI) }),
       "seat_auto",
     ],
     [
       "the agent in this project",
-      (db: CommandCenterDb) =>
+      (db: ExecutiveCenterDb) =>
         db.upsertProjectSeatOverride({ projectId: "p1", seatId: "seat_builder", modelMode: "custom", modelPool: own(GEMINI) }),
       "project_auto",
     ],
@@ -693,24 +693,24 @@ describe("only the owner's list does ordinary work", () => {
   it.each([
     [
       "the Executive GM",
-      (db: CommandCenterDb) =>
+      (db: ExecutiveCenterDb) =>
         db.upsertSeat({ id: "seat_gm", name: "GM", role: "General Manager", modelMode: "custom", modelPool: own(GEMINI) }),
-      (room: RoomPluginApi, db: CommandCenterDb) => ensureExecutiveGmThread(room, db, { forceRecreate: true }),
+      (room: RoomPluginApi, db: ExecutiveCenterDb) => ensureExecutiveGmThread(room, db, { forceRecreate: true }),
     ],
     [
       "all project GMs",
-      (db: CommandCenterDb) => db.setAllProjectsGmDefault({ mode: "custom", modelPool: own(GEMINI) }),
-      (room: RoomPluginApi, db: CommandCenterDb) => ensureProjectGmThread(room, db, "p1", { forceRecreate: true }),
+      (db: ExecutiveCenterDb) => db.setAllProjectsGmDefault({ mode: "custom", modelPool: own(GEMINI) }),
+      (room: RoomPluginApi, db: ExecutiveCenterDb) => ensureProjectGmThread(room, db, "p1", { forceRecreate: true }),
     ],
     [
       "one project's GM",
-      (db: CommandCenterDb) => db.updateProjectProfile({ projectId: "p1", gmMode: "custom", gmModelPool: own(GEMINI) }),
-      (room: RoomPluginApi, db: CommandCenterDb) => ensureProjectGmThread(room, db, "p1", { forceRecreate: true }),
+      (db: ExecutiveCenterDb) => db.updateProjectProfile({ projectId: "p1", gmMode: "custom", gmModelPool: own(GEMINI) }),
+      (room: RoomPluginApi, db: ExecutiveCenterDb) => ensureProjectGmThread(room, db, "p1", { forceRecreate: true }),
     ],
     [
       "one project's GM without a model name",
-      (db: CommandCenterDb) => db.updateProjectProfile({ projectId: "p1", gmMode: "custom", gmProviderId: "acp-antigravity" }),
-      (room: RoomPluginApi, db: CommandCenterDb) => ensureProjectGmThread(room, db, "p1", { forceRecreate: true }),
+      (db: ExecutiveCenterDb) => db.updateProjectProfile({ projectId: "p1", gmMode: "custom", gmProviderId: "acp-antigravity" }),
+      (room: RoomPluginApi, db: ExecutiveCenterDb) => ensureProjectGmThread(room, db, "p1", { forceRecreate: true }),
     ],
   ] as const)("a model saved for %s is skipped when it is not in the list", async (_who, save, start) => {
     const db = setup([CODEX, CLAUDE]);
@@ -1078,12 +1078,12 @@ describe("a safety refusal goes through the owner's list, then to an uncensored 
     for (const id of ["claude-code", "acp-antigravity", "uncensored"]) healthy(db, id);
     return db;
   }
-  const refuse = (room: RoomPluginApi, db: CommandCenterDb, taskId: string, providerId: string) =>
+  const refuse = (room: RoomPluginApi, db: ExecutiveCenterDb, taskId: string, providerId: string) =>
     handleThreadEvent(room, db, "failed", db.getTask(taskId)!.activeThreadId!, "Refused", {
       category: "policy",
       providerId,
     });
-  const refusalLog = (db: CommandCenterDb) =>
+  const refusalLog = (db: ExecutiveCenterDb) =>
     db.getSnapshot().activity.filter((a) => a.kind.startsWith("safety_refusal"));
 
   it.each([
@@ -1292,7 +1292,7 @@ describe("a chat is judged by the model it really runs on", () => {
     });
     return db;
   }
-  const opened = (db: CommandCenterDb) => [
+  const opened = (db: ExecutiveCenterDb) => [
     getActiveAntigravityBucketCooldown("1p") === null,
     getActiveAntigravityBucketCooldown("3p") === null,
     health(db, "acp-antigravity").status !== "blocked",
@@ -1422,13 +1422,13 @@ describe("a chat is judged by the model it really runs on", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "cc-models-"));
     const { room } = fakeRoom();
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: room.sdk as never,
     });
     await plugin(bb);
     try {
-      const db = new CommandCenterDb(bb.storage.database() as never);
+      const db = new ExecutiveCenterDb(bb.storage.database() as never);
       db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
       db.updateProjectProfile({ projectId: "p1", autonomyMode: "full_autonomous", status: "active" });
       healthy(db, "codex");
@@ -1597,7 +1597,7 @@ describe("a manager switches an agent to another model", () => {
   it("the managers' tools never present a model that cannot start now", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "cc-models-"));
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: { list: async () => [], callRpc: async () => null },
@@ -1609,7 +1609,7 @@ describe("a manager switches an agent to another model", () => {
     });
     try {
       await plugin(bb);
-      const db = new CommandCenterDb(bb.storage.database() as never);
+      const db = new ExecutiveCenterDb(bb.storage.database() as never);
       db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
       db.setGmThreadId("thr_gm");
       db.setSmartHarnessPolicy({
@@ -1653,9 +1653,9 @@ describe("a manager switches an agent to another model", () => {
 
 describe("while no allowed model can run, work waits and comes back by itself", () => {
   /** Everything the board stores about a task, so the reason for the wait has to be somewhere in it. */
-  const told = (db: CommandCenterDb, taskId: string) => JSON.stringify(db.getTask(taskId));
-  const kinds = (db: CommandCenterDb) => db.getSnapshot().activity.map((a) => a.kind);
-  const openEscalations = (db: CommandCenterDb) => db.listEscalations({ openOnly: true });
+  const told = (db: ExecutiveCenterDb, taskId: string) => JSON.stringify(db.getTask(taskId));
+  const kinds = (db: ExecutiveCenterDb) => db.getSnapshot().activity.map((a) => a.kind);
+  const openEscalations = (db: ExecutiveCenterDb) => db.listEscalations({ openOnly: true });
   const HOUR = 60 * MIN;
   let start = 0;
   const at = (ms: number) => vi.setSystemTime(start + ms);
@@ -1982,7 +1982,7 @@ describe("without a signed-in provider nothing starts, and the owner is told wha
   it("the buttons of the board answer with the reason, and see the sign-in at once", async () => {
     let providers = states("unauthenticated");
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: { list: async () => [], callRpc: async () => null },

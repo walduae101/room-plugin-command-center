@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { ProjectProfile, TaskItem } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
-import { type CommandCenterDb, leftOverWorkKey } from "./db";
+import { type ExecutiveCenterDb, leftOverWorkKey } from "./db";
 import { BRANCHES, enqueueTaskForMergeTrain, namesIn, readFolder, runGit } from "./merge-train";
 import { ensureProjectGmThread, publishSnapshot } from "./orchestrator";
 import { wrapUntrustedData } from "./prompt-guard";
@@ -44,7 +44,7 @@ export type LeftOverWork = {
 
 const NOTHING: LeftOverWork = { checkedAt: 0, target: "", head: "", branches: [], told: {}, notNeeded: {} };
 
-export function readLeftOverWork(db: CommandCenterDb, projectId: string): LeftOverWork {
+export function readLeftOverWork(db: ExecutiveCenterDb, projectId: string): LeftOverWork {
   try {
     return { ...NOTHING, ...JSON.parse(db.getMeta(leftOverWorkKey(projectId)) ?? "{}") };
   } catch {
@@ -58,7 +58,7 @@ const isOpen = (work: LeftOverWork, branch: LeftBranch): boolean => work.notNeed
 export const listOpenBranches = (work: LeftOverWork): LeftBranch[] => work.branches.filter((b) => isOpen(work, b));
 
 /** Only a project that something happens in: its branches do not change otherwise. */
-export function hasRecentWork(db: CommandCenterDb, project: ProjectProfile, now: number): boolean {
+export function hasRecentWork(db: ExecutiveCenterDb, project: ProjectProfile, now: number): boolean {
   return db.listProjectTasks(project.projectId).some((t) => t.stage !== "done" || now - t.updatedAt < RECENT_MS);
 }
 
@@ -73,7 +73,7 @@ const teamMayAct = (project: ProjectProfile): boolean =>
  */
 export async function checkLeftOverWork(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   project: ProjectProfile,
   now = Date.now(),
 ): Promise<LeftOverWork> {
@@ -166,7 +166,7 @@ export async function checkLeftOverWork(
   return work;
 }
 
-function save(db: CommandCenterDb, projectId: string, work: LeftOverWork): LeftOverWork {
+function save(db: ExecutiveCenterDb, projectId: string, work: LeftOverWork): LeftOverWork {
   db.saveLeftOverWork(projectId, JSON.stringify(work), listOpenBranches(work).length);
   return work;
 }
@@ -215,7 +215,7 @@ const describeLine = (b: LeftBranch): string =>
  */
 export async function sendLeftOverWork(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   { onlyNews = false } = {},
 ): Promise<number> {
@@ -263,7 +263,7 @@ export async function sendLeftOverWork(
 
 /** The manager has looked at branches and does not need them. Returns how many are still open. */
 export function dropLeftOverWork(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   names: readonly string[],
   why: string,

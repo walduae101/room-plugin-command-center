@@ -11,7 +11,7 @@ import {
   type RiskLevel,
 } from "../shared/ui-model";
 import { getCachedCapabilities } from "./capability-registry";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { clampEffortToSupported } from "./efforts";
 import { redactSensitiveText } from "./redaction";
 import {
@@ -250,7 +250,7 @@ type PrioritySlotDef = {
 };
 
 function resolvePrioritySlots(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   requireUncensored: boolean,
 ): PrioritySlotDef[] {
   return resolveEffectivePrioritySlots(db, { requireUncensored }).map((slot) => ({
@@ -278,7 +278,7 @@ export class NoModelAvailableError extends Error {
   readonly ownerMessage: { ar: string; en: string };
 
   constructor(
-    db: CommandCenterDb,
+    db: ExecutiveCenterDb,
     choices: ReadonlyArray<{ providerId: string; model?: string | null }>,
     opts: { label: string; cause?: unknown },
   ) {
@@ -340,7 +340,7 @@ export type SmartHarnessSelection = {
 };
 
 export function buildSmartHarnessCandidates(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   args: {
     seatId?: string | null;
     seatRole?: string;
@@ -843,7 +843,7 @@ export function buildSmartHarnessCandidates(
  *   for emergency resilience when the entire custom pool fails.
  */
 export function selectAdaptiveModelCandidates(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   args: {
     seatId: string;
     projectId: string;
@@ -1091,7 +1091,7 @@ export function selectAdaptiveModelCandidates(
  * so independent review avoids blind spots shared with the Builder provider.
  */
 export function selectCrossProviderCriticHint(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   builderProviderId: string | null | undefined,
 ): string | null {
   const now = Date.now();

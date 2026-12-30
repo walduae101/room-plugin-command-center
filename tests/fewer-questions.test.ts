@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { maybeCompactThreadContext, resetContextCompactionCooldownForTest } from "../src/server/context-hygiene";
 import { extractAndRecordSupportThreadTokenUsage, clearCostGovernorState } from "../src/server/cost-governor";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { syncAllActivePendingInteractions } from "../src/server/interaction-bridge";
 import {
   PROJECT_GM_TOOLS_FINGERPRINT,
@@ -99,8 +99,8 @@ function cloudroom(chats: Chat[], extra: Record<string, unknown> = {}) {
   return { room, byId, list, questions, writes, threads };
 }
 
-function board(): CommandCenterDb {
-  const db = new CommandCenterDb(new Database(":memory:"));
+function board(): ExecutiveCenterDb {
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
   for (const providerId of ["codex", "claude-code"]) {
     db.upsertProviderHealth({ providerId, status: "allowed", usedPercent: 10, resetsAtMs: null, windows: [], ready: true });
@@ -109,7 +109,7 @@ function board(): CommandCenterDb {
 }
 
 /** The project has its manager's chat, made by this version of the plugin. */
-function giveManager(db: CommandCenterDb): void {
+function giveManager(db: ExecutiveCenterDb): void {
   db.updateProjectProfile({ projectId: "p1", gmThreadId: "thr_p1" });
   db.setProjectGmToolsFingerprint("p1", "custom", PROJECT_GM_TOOLS_FINGERPRINT);
 }
@@ -140,7 +140,7 @@ describe("the check of each minute asks about all chats at once", () => {
 });
 
 describe("open questions of the agents", () => {
-  function team(db: CommandCenterDb) {
+  function team(db: ExecutiveCenterDb) {
     db.setGmThreadId("thr_gm");
     giveManager(db);
     db.setAgentSeatThread("seat_builder", "p1", "thr_seat", "x");
@@ -173,7 +173,7 @@ describe("open questions of the agents", () => {
 });
 
 describe("the size of a conversation", () => {
-  const look = async (room: RoomPluginApi, db: CommandCenterDb, thresholdPct = 75) =>
+  const look = async (room: RoomPluginApi, db: ExecutiveCenterDb, thresholdPct = 75) =>
     maybeCompactThreadContext(room, db, {
       threadId: "thr_gm",
       projectId: null,
@@ -232,7 +232,7 @@ describe("the size of a conversation", () => {
 });
 
 describe("the health of the chats", () => {
-  const allow = (db: CommandCenterDb, providerId: string, model: string) =>
+  const allow = (db: ExecutiveCenterDb, providerId: string, model: string) =>
     db.setSmartHarnessPolicy({
       autoModelPlanMode: "strict_allowlist",
       autoModelPlan: [{ providerId, model, reasoningEffort: "auto", enabled: true }],
@@ -340,7 +340,7 @@ describe("the health of the chats", () => {
 
 describe("the check of each minute", () => {
   it("lets Cloudroom answer others between the projects", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects(Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, name: `Shop ${i}`, kind: "standard" })));
     const { room } = cloudroom([]);
     let turns = 0;

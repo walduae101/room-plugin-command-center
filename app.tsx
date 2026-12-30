@@ -102,7 +102,7 @@ function isInspectorTarget(value: unknown): value is InspectorTarget {
 
 const INSPECTOR_TAB = {
   id: "agent-inspector",
-  panelId: "command-center",
+  panelId: "executive-center",
   title: arabic`Details (التفاصيل)`,
   icon: "Search",
   layout: "flush" as const,
@@ -112,7 +112,7 @@ const INSPECTOR_TAB = {
 
 const GM_TAB = {
   id: "gm-chat",
-  panelId: "command-center",
+  panelId: "executive-center",
   title: "GM Chat",
   icon: "MessageSquare",
   layout: "flush" as const,
@@ -139,7 +139,7 @@ function SearchIcon() {
 
 /* ── Global Bridge (hydration + realtime) ─────────────────────────────────── */
 
-function CommandCenterBridge() {
+function ExecutiveCenterBridge() {
   const { snapshot, locale } = useBoardUi();
   const navigate = useRoomNavigate();
 
@@ -202,7 +202,7 @@ function CommandCenterBridge() {
           label: language === "ar" ? arabic`افتحه` : "Open it",
           onClick: () => {
             pressNotice(notice);
-            navigate.toPluginPanel("command-center");
+            navigate.toPluginPanel("executive-center");
           },
         },
       });
@@ -280,7 +280,7 @@ function AgentInspector() {
       <StaleBoardLine />
       <TaskSheet
         taskId={targetState ? targetState.target?.taskId ?? null : inspectedTaskId}
-        onLeave={() => navigate.toPluginPanel("command-center")}
+        onLeave={() => navigate.toPluginPanel("executive-center")}
         onOpenChat={openChat}
       />
     </div>
@@ -310,9 +310,9 @@ function ThreadHeaderBadge() {
         <button
           type="button"
           className={waiting.length > 0 ? "cc-badge-trigger cc-badge-alert" : "cc-badge-trigger"}
-          aria-label={`Command Center: ${said}`}
+          aria-label={`Executive Center: ${said}`}
         >
-          {waiting.length > 0 ? (ar ? arabic`ينتظرك: ${waiting.length}` : `For you: ${waiting.length}`) : "Command Center"}
+          {waiting.length > 0 ? (ar ? arabic`ينتظرك: ${waiting.length}` : `For you: ${waiting.length}`) : "Executive Center"}
         </button>
       </Popover.Trigger>
       <Popover.Portal>
@@ -336,7 +336,7 @@ function ThreadHeaderBadge() {
             className="cc-answer-btn cc-answer-main"
             onClick={() => {
               setOpen(false);
-              navigate.toPluginPanel("command-center");
+              navigate.toPluginPanel("executive-center");
             }}
           >
             {ar ? arabic`افتح اللوحة` : "Open the board"}
@@ -349,12 +349,12 @@ function ThreadHeaderBadge() {
 
 /* ── Main App-Like Executive Board ────────────────────────────────────────── */
 
-function CommandCenterPanel({ subPath }: { subPath: string }) {
+function ExecutiveCenterPanel({ subPath }: { subPath: string }) {
   return (
     <KeepFocus>
       <Guarded says={MISSING.page} frame="cc-shell">
         <WithBoard place="page">
-          <CommandCenterBoard subPath={subPath} />
+          <ExecutiveCenterBoard subPath={subPath} />
         </WithBoard>
       </Guarded>
     </KeepFocus>
@@ -363,7 +363,7 @@ function CommandCenterPanel({ subPath }: { subPath: string }) {
 
 const SEES_ALL = { ar: arabic`تظهر الآن كل المشاريع.`, en: "You now see all projects." };
 
-function CommandCenterBoard({ subPath }: { subPath: string }) {
+function ExecutiveCenterBoard({ subPath }: { subPath: string }) {
   const {
     snapshot,
     locale,
@@ -708,7 +708,7 @@ function CommandCenterBoard({ subPath }: { subPath: string }) {
     if (typeof document === "undefined") return;
     const prev = document.title;
     if (waitingCount > 0) {
-      document.title = `(${waitingCount}) Command Center`;
+      document.title = `(${waitingCount}) Executive Center`;
     }
     return () => {
       document.title = prev;
@@ -733,7 +733,7 @@ function CommandCenterBoard({ subPath }: { subPath: string }) {
                 <polygon points="10,10 16,8 14,14 8,16" fill="currentColor" />
               </svg>
             </span>
-            <bdi dir="ltr">Command Center</bdi>
+            <bdi dir="ltr">Executive Center</bdi>
           </span>
         ) : (
           <>
@@ -1081,22 +1081,22 @@ function useRoomAppPanelSafe() {
 
 export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({
-    id: "command-center-bridge",
-    component: CommandCenterBridge,
+    id: "executive-center-bridge",
+    component: ExecutiveCenterBridge,
   });
 
   app.slots.navPanel({
-    id: "command-center",
-    title: "Command Center",
+    id: "executive-center",
+    title: "Executive Center",
     icon: "Compass",
-    path: "command-center",
-    component: CommandCenterPanel,
+    path: "executive-center",
+    component: ExecutiveCenterPanel,
     fixedTabs: [GM_TAB, INSPECTOR_TAB],
   });
 
   app.slots.experimental_threadHeaderAction({
     id: "cc-header-badge",
-    title: "Command Center",
+    title: "Executive Center",
     component: ThreadHeaderBadge,
   });
 });

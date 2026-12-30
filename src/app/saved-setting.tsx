@@ -123,7 +123,7 @@ export function useSavedSetting(locale: BoardLocale) {
     return inTurn(touches, () =>
       orNoAnswer(send()).catch((err: unknown) => {
         clearTimeout(slow);
-        console.warn("[command-center]", err);
+        console.warn("[executive-center]", err);
         say({ text: ownerErrorText(err, otherwise, ar), failed: true });
         end(null);
         return null;

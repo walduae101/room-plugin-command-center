@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   reconcileActiveWorkersWithModelController,
   spawnWithSmartFailover,
@@ -13,7 +13,7 @@ import {
 const NOW = Date.UTC(2026, 11, 28, 0, 0, 0);
 const WEEKLY_RESET = NOW + 6 * 24 * 3600_000;
 
-function seedCodex(db: CommandCenterDb, usedPercent: number): void {
+function seedCodex(db: ExecutiveCenterDb, usedPercent: number): void {
   const exhausted = usedPercent >= 100;
   const window = {
     label: "Weekly limit",
@@ -56,8 +56,8 @@ function seedCodex(db: CommandCenterDb, usedPercent: number): void {
   });
 }
 
-function seedDb(codexUsedPercent: number): CommandCenterDb {
-  const db = new CommandCenterDb(new Database(":memory:"));
+function seedDb(codexUsedPercent: number): ExecutiveCenterDb {
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "proj_q", name: "QuotaProj", kind: "standard" }]);
   db.updateProjectProfile({ projectId: "proj_q", autonomyMode: "full_autonomous", status: "active" });
   seedCodex(db, codexUsedPercent);
@@ -184,7 +184,7 @@ describe("orchestrator routing sites treat an exhausted quota with no cooldown a
     } as unknown as RoomPluginApi;
   }
 
-  function seedDoingTask(db: CommandCenterDb): string {
+  function seedDoingTask(db: ExecutiveCenterDb): string {
     const task = db.createTask({ projectId: "proj_q", title: "Fix checkout", assignedSeatId: "seat_builder" });
     db.updateTask(task.id, { stage: "doing", activeThreadId: "thr_codex", lastHeartbeatAt: NOW - 5_000 });
     return task.id;

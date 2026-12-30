@@ -10,7 +10,7 @@ import {
 import { vi } from "vitest";
 import plugin from "../server";
 import { clearCostGovernorState } from "../src/server/cost-governor";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { clearAutonomousContinuationState, PROJECT_GM_TOOLS_FINGERPRINT } from "../src/server/orchestrator";
 import type { ScreenNotice } from "../src/server/screen-notice";
 import { runWatchdogSweep } from "../src/server/watchdog";
@@ -100,7 +100,7 @@ export async function startTeam({ chats = false } = {}) {
   };
 
   let host = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       hosts: { list: async () => [] },
@@ -134,7 +134,7 @@ export async function startTeam({ chats = false } = {}) {
           : {}),
         spawn: async (args: (typeof spawned)[number]) => {
           spawned.push(args);
-          return putThread(`thr_new_${spawned.length}`, "active", args.projectId, { originPluginId: "command-center" });
+          return putThread(`thr_new_${spawned.length}`, "active", args.projectId, { originPluginId: "executive-center" });
         },
         send: async (send: Send) => {
           await underWay.get(send.threadId)?.();
@@ -182,7 +182,7 @@ export async function startTeam({ chats = false } = {}) {
     await settle();
   };
   const team = {
-    db: new CommandCenterDb(host.bb.storage.database() as never),
+    db: new ExecutiveCenterDb(host.bb.storage.database() as never),
     room: host.bb,
     /** What Cloudroom was asked, and other answers of it with `stub`. */
     cloudroom: () => host.harness.inspection.sdk,
@@ -255,7 +255,7 @@ export async function startTeam({ chats = false } = {}) {
     /** The plugin's own regular check after some time. It also carries out what he pressed. */
     check: async (ms = MINUTE) => {
       vi.setSystemTime(Date.now() + ms);
-      await host.harness.behavior.runSchedule("command-center-watchdog");
+      await host.harness.behavior.runSchedule("executive-center-watchdog");
       await settle();
     },
     /** The next look of the watchdog. */
@@ -268,7 +268,7 @@ export async function startTeam({ chats = false } = {}) {
       host = await host.harness.lifecycle.reload(plugin);
       start();
       team.room = host.bb;
-      team.db = new CommandCenterDb(host.bb.storage.database() as never);
+      team.db = new ExecutiveCenterDb(host.bb.storage.database() as never);
     },
   };
   team.db.syncProjects(projects as never);

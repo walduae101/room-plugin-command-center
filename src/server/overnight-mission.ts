@@ -19,7 +19,7 @@ import {
 } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
 import { isDailyBudgetUsedUp } from "./cost-governor";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { isGenuineHumanWallText, questionAbout } from "./escalations";
 import { withoutMerges } from "./merge-train";
 import {
@@ -91,7 +91,7 @@ export type NightOptions = {
  */
 export async function startOvernightMission(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts: NightOptions = {},
 ): Promise<{ mission: OvernightMissionState }> {
   // A second start would replace the way back to before the night with one into the middle of it.
@@ -109,7 +109,7 @@ export async function startOvernightMission(
 
 async function startNight(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts: NightOptions,
 ): Promise<{ mission: OvernightMissionState }> {
   const clickedAt = Date.now();
@@ -236,7 +236,7 @@ async function startNight(
 /** In the background: Cloudroom's commands can take seconds, and the night is on already. */
 async function prepareHost(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   night: number,
   wants: { autoCompact: boolean; keepAwake: boolean },
 ): Promise<void> {
@@ -248,7 +248,7 @@ async function prepareHost(
 /** The first tasks start now instead of at the next look of the watchdog. */
 async function wakeTeams(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   { startedAt, projectIds }: OvernightMissionState,
 ): Promise<void> {
   for (const projectId of projectIds) {
@@ -262,7 +262,7 @@ async function wakeTeams(
 
 function endNight(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   mission: OvernightMissionState,
   now: number,
   ownerIsThere: boolean,
@@ -284,7 +284,7 @@ function endNight(
 /** Ends the night at once. The final checks of its report go on in the background. */
 export async function stopOvernightMission(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts?: { generateHandover?: boolean; now?: number },
 ): Promise<{
   mission: OvernightMissionState | null;
@@ -310,7 +310,7 @@ export async function stopOvernightMission(
  */
 export async function tickOvernightMissionLifecycle(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   now = Date.now(),
 ): Promise<{ handoverTriggered: boolean; reason?: "all_done" | "wake_up_hour" }> {
   const mission = db.getOvernightMission();
@@ -348,7 +348,7 @@ const countNews = (report: MorningHandoverReport): string =>
   ].join();
 
 /** Every open task of tonight waits for the owner, was put aside, or builds on such a task. */
-function isNightsWorkDone(db: CommandCenterDb, mission: OvernightMissionState, now: number): boolean {
+function isNightsWorkDone(db: ExecutiveCenterDb, mission: OvernightMissionState, now: number): boolean {
   const tasks = new Map<string, TaskItem>();
   for (const projectId of mission.projectIds) {
     const project = db.getProject(projectId);
@@ -392,7 +392,7 @@ const ROLLBACK_GIT_TIMEOUT_MS = 120_000;
 const PREVIEW_TIMEOUT_MS = 20_000;
 
 /** The way back of a project; its commit when it uses Git, else a copy in the plugin's folder. */
-const pointBeforeNight = (db: CommandCenterDb, projectId: string) =>
+const pointBeforeNight = (db: ExecutiveCenterDb, projectId: string) =>
   db.getOvernightMission()?.checkpoints.find((c) => c.projectId === projectId);
 
 /**
@@ -400,7 +400,7 @@ const pointBeforeNight = (db: CommandCenterDb, projectId: string) =>
  * could not be counted. Files made since then stay in a project whose copy is in the plugin's folder.
  */
 export async function previewOvernightRollback(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
 ): Promise<{ changedFiles: number | null; newFilesStay: boolean }> {
   const cp = pointBeforeNight(db, projectId);
@@ -437,7 +437,7 @@ type RollbackResult = {
 /** Takes a project back to before the night. A merge or check that is under way there ends first. */
 export function rollbackProjectToOvernightCheckpoint(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
 ): Promise<RollbackResult> {
   const cwd = db.getProject(projectId)?.sourcePath;
@@ -455,12 +455,12 @@ export function rollbackProjectToOvernightCheckpoint(
  * Rolls a project back to the commit saved before the overnight mission, with the edits that were not
  * committed at that time.
  * Nothing is lost: uncommitted edits (tracked and untracked) and the commits being left
- * are pinned under `refs/command-center/pre-rollback/` first. If any of that cannot be
+ * are pinned under `refs/executive-center/pre-rollback/` first. If any of that cannot be
  * confirmed, nothing is reset.
  */
 async function resetToOvernightCheckpoint(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
 ): Promise<RollbackResult> {
   const say = sayInBoardLanguage(db);
@@ -509,7 +509,7 @@ async function resetToOvernightCheckpoint(
     return fail(inside.stderr || head.stderr || "no commit here", NOT_SAVED);
   }
 
-  const refBase = `refs/command-center/pre-rollback/${formatStamp()}`;
+  const refBase = `refs/executive-center/pre-rollback/${formatStamp()}`;
   if (head.stdout !== targetSha) {
     const headRef = `${refBase}-head`;
     const pinned = await git("update-ref", headRef, head.stdout);
@@ -532,7 +532,7 @@ async function resetToOvernightCheckpoint(
     );
   };
   if (dirty.stdout.length > 0) {
-    const label = "command-center-pre-overnight-rollback";
+    const label = "executive-center-pre-overnight-rollback";
     let saved = "stash@{0}";
     if (dirty.stdout.split(/\r?\n/).some((line) => line.startsWith("?? "))) {
       const push = await git("stash", "push", "-u", "-m", label);

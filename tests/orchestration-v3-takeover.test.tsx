@@ -7,7 +7,7 @@ import { fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   discoverHostCapabilities,
   formatCapabilitiesForPrompt,
@@ -51,7 +51,7 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
   });
 
   function makeDb(mode: "supervised" | "autopilot_gated" | "full_autonomous" = "full_autonomous") {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     db.updateProjectProfile({
@@ -441,7 +441,7 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
     await plugin(room as never);
 
     try {
-      const db = new CommandCenterDb(sqlite);
+      const db = new ExecutiveCenterDb(sqlite);
       const task = db.createTask({ projectId: "proj_atlas", title: "OAuth login check" });
       db.updateTask(task.id, { stage: "doing", activeThreadId: "thr_tko" }, "owner");
 
@@ -554,7 +554,7 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
       { component: Settings },
       { locale: "ar", at: "new service" },
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         rpc: {
           connectMcpConnector: (input: unknown) => {
             connected.push(input);

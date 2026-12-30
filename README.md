@@ -1,6 +1,6 @@
-# Command Center
+# Executive Center
 
-Command Center is a plugin for Cloudroom. You describe a project in your own words, and a team of AI agents plans it, builds it and shows you the result. You see everything on one page and are asked only when a decision is really yours.
+Executive Center is a plugin for Cloudroom. You describe a project in your own words, and a team of AI agents plans it, builds it and shows you the result. You see everything on one page and are asked only when a decision is really yours.
 
 [العربية](#العربية)
 
@@ -9,12 +9,12 @@ Command Center is a plugin for Cloudroom. You describe a project in your own wor
 1. **Install it.** In Cloudroom Desktop open **Plugins**, click the download icon (**Install plugin from a link**), paste this address and click **Install**:
 
    ```text
-   https://github.com/walduae101/room-plugin-command-center
+   https://github.com/walduae101/room-plugin-executive-center
    ```
 
    Cloudroom builds the plugin on your computer and asks you to approve it.
 2. **Have one AI account ready.** The agents work with the AI programs that you are signed in to in Cloudroom, for example Codex or Claude Code.
-3. **Open it.** Choose **Command Center** in Cloudroom. A fresh install starts in English. For Arabic, open the gear and change **Language** under **Preferences and alerts**.
+3. **Open it.** Choose **Executive Center** in Cloudroom. A fresh install starts in English. For Arabic, open the gear and change **Language** under **Preferences and alerts**.
 4. **Start a project with one sentence.** Press **New project** and answer "What should your team build?", for example "An online perfume shop that is easy to use on a phone". Press **Start**. The team chooses a name if you give none. You can also paste a GitHub link, choose from your GitHub account, or choose a folder on your computer.
 5. **Answer what the team asks.** The manager of the project makes a plan and gives the work to agents. For something with a screen you are usually shown pictures of a few designs first, and you choose one.
 6. **Look at the result.** Press a finished piece of work to see its pictures, what changed and how it was checked. Then approve it, ask for changes, or leave it to the manager.
@@ -88,7 +88,7 @@ A project has its own settings too: models, rules, pictures and files the team g
 
 **What is stored where**
 
-- The board keeps its data in a database on your computer, in Cloudroom's data folder: `<dataDir>/plugins/command-center/data.db`. Pictures and copies that it makes itself lie beside it, outside your project folders.
+- The board keeps its data in a database on your computer, in Cloudroom's data folder: `<dataDir>/plugins/executive-center/data.db`. Pictures and copies that it makes itself lie beside it, outside your project folders.
 - The plugin sends no usage statistics and uses no outside server of its own.
 - The board becomes a web page only if you publish it. You choose whether it is private or open to anyone with the link. Hosting uses your Cloud Credits.
 
@@ -104,7 +104,7 @@ A project has its own settings too: models, rules, pictures and files the team g
 
 **Safety points**
 
-- Command Center saves the state of a project before big steps, such as the first start, a night, or new work that goes into the project. You can also save one by hand and restore one from the settings of the project.
+- Executive Center saves the state of a project before big steps, such as the first start, a night, or new work that goes into the project. You can also save one by hand and restore one from the settings of the project.
 - In a project with Git, safety points are kept in the project's own repository, outside your branches. For a folder without Git, a private copy is kept in the plugin's data folder.
 - With Git, each agent normally works in a copy of its own, and accepted work is then added to the project.
 - Secret files, locked files, files over 100 MB and whatever goes beyond 500 MB in all are left out of a safety point. It is no replacement for a backup of your own.
@@ -124,19 +124,19 @@ A project has its own settings too: models, rules, pictures and files the team g
 ## Install, update and remove from the command line
 
 ```sh
-room-cli plugin install https://github.com/walduae101/room-plugin-command-center --yes
+room-cli plugin install https://github.com/walduae101/room-plugin-executive-center --yes
 ```
 
 To follow the 1.x versions:
 
 ```sh
-room-cli plugin install git:https://github.com/walduae101/room-plugin-command-center.git@semver:^1.0.0 --yes
+room-cli plugin install git:https://github.com/walduae101/room-plugin-executive-center.git@semver:^2.0.0 --yes
 ```
 
 To update, press **Update now** when the board says **Update ready**, or run:
 
 ```sh
-room-cli plugin update command-center
+room-cli plugin update executive-center
 ```
 
 With the desktop app you still approve an install or an update in the app.
@@ -144,10 +144,20 @@ With the desktop app you still approve an install or an update in the app.
 To remove it:
 
 ```sh
-room-cli plugin remove command-center
+room-cli plugin remove executive-center
 ```
 
-On Windows, first set **Share of your computer** to **No limit** and wait a minute. Otherwise programs that are already limited stay so until they end. Removing also deletes the plugin's settings in Cloudroom. Your project folders stay where they are. If you want to keep the history of the board, or the safety points of folders without Git, copy `<dataDir>/plugins/command-center` first.
+On Windows, first set **Share of your computer** to **No limit** and wait a minute. Otherwise programs that are already limited stay so until they end. Removing also deletes the plugin's settings in Cloudroom. Your project folders stay where they are. If you want to keep the history of the board, or the safety points of folders without Git, copy `<dataDir>/plugins/executive-center` first.
+
+### If you used Command Center
+
+Executive Center is the new name of Command Center from this address. Cloudroom knows a plugin by its id, so an update cannot change the name. Install Executive Center once with the address above. At its first start it does the rest:
+
+1. It copies your projects, results, settings, safety points and the chats of the team.
+2. It turns the old plugin off. The tools of both have the same names, so do not run them side by side.
+3. It opens with your board. A large board needs up to a minute, and the page stays empty meanwhile. Work that is under way goes on.
+
+Your old data stays where it was. When the new board looks right, you can remove the old plugin with `room-cli plugin remove command-center`. If the move fails, the old plugin is turned on again, and Cloudroom shows a note at Executive Center. The Command Center on Cloudroom's **Plugins** page belongs to another author, and Executive Center leaves it alone.
 
 ## Honest limits
 
@@ -173,7 +183,7 @@ npm run build
 `npm run dev` rebuilds and reloads the plugin after every change. To install your own copy:
 
 ```sh
-room-cli plugin install path:/absolute/path/to/room-plugin-command-center --yes
+room-cli plugin install path:/absolute/path/to/room-plugin-executive-center --yes
 ```
 
 ### Where things are
@@ -190,17 +200,17 @@ The plugin gives the agents 33 tools whose names begin with `hq_`, for example `
 ### Commands
 
 ```sh
-room-cli command-center status
-room-cli command-center portfolio
-room-cli command-center tasks [projectId]
-room-cli command-center agents
-room-cli command-center decisions
-room-cli command-center gm
-room-cli command-center audit-human [projectId]
-room-cli command-center defaults
-room-cli command-center apply-defaults --file ./defaults.json
-room-cli command-center sweep [--unblock <projectId>]
-room-cli command-center overnight <status|start|stop|handover>
+room-cli executive-center status
+room-cli executive-center portfolio
+room-cli executive-center tasks [projectId]
+room-cli executive-center agents
+room-cli executive-center decisions
+room-cli executive-center gm
+room-cli executive-center audit-human [projectId]
+room-cli executive-center defaults
+room-cli executive-center apply-defaults --file ./defaults.json
+room-cli executive-center sweep [--unblock <projectId>]
+room-cli executive-center overnight <status|start|stop|handover>
 ```
 
 Every command works in a terminal that does not belong to a chat. A chat, and a terminal you open inside it, reads only its own project, with `status`, `portfolio`, `tasks`, `agents`, `decisions` and `audit-human`. The Executive GM's chat reads everything and may run `sweep` and `overnight handover`. No chat can run `apply-defaults`, `sweep --unblock`, `overnight start` or `overnight stop`. The activity log records each change made here with its caller.
@@ -211,7 +221,7 @@ Every command works in a terminal that does not belong to a chat. A chat, and a 
 - Other plugins may only read the board. Calls that approve, answer, publish, delete or change something are refused to them.
 - Cloudroom does not tell a plugin whether your window or an agent's shell made a local call. Approvals, and actions that go public or cannot be undone, are therefore recorded as made "through a local call".
 
-Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [GitHub issues](https://github.com/walduae101/room-plugin-command-center/issues).
+Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [GitHub issues](https://github.com/walduae101/room-plugin-executive-center/issues).
 
 ---
 
@@ -219,19 +229,19 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 
 <div dir="rtl">
 
-مركز القيادة (Command Center) إضافة لبرنامج Cloudroom. تصف مشروعك بكلماتك، فيخطط له فريق من وكلاء الذكاء الاصطناعي ويبنيه ويعرض عليك النتيجة. ترى كل شيء في صفحة واحدة، ولا تُسأل إلا حين يكون القرار لك أنت.
+مركز القيادة (Executive Center) إضافة لبرنامج Cloudroom. تصف مشروعك بكلماتك، فيخطط له فريق من وكلاء الذكاء الاصطناعي ويبنيه ويعرض عليك النتيجة. ترى كل شيء في صفحة واحدة، ولا تُسأل إلا حين يكون القرار لك أنت.
 
 ### أول ربع ساعة
 
 1. **ثبّتها.** في Cloudroom Desktop افتح **Plugins**، ثم اضغط أيقونة التنزيل (**Install plugin from a link**)، والصق هذا العنوان واضغط **Install**:
 
    ```text
-   https://github.com/walduae101/room-plugin-command-center
+   https://github.com/walduae101/room-plugin-executive-center
    ```
 
    يبني Cloudroom الإضافة على جهازك ويطلب موافقتك عليها.
 2. **جهّز حساباً واحداً للذكاء الاصطناعي.** يعمل الوكلاء ببرامج الذكاء الاصطناعي التي سجّلت الدخول إليها في Cloudroom، مثل Codex أو Claude Code.
-3. **افتحها.** اختر **Command Center** في Cloudroom. تبدأ الإضافة بالإنجليزية بعد التثبيت. للعربية افتح الترس وغيّر **Language** تحت **Preferences and alerts**.
+3. **افتحها.** اختر **Executive Center** في Cloudroom. تبدأ الإضافة بالإنجليزية بعد التثبيت. للعربية افتح الترس وغيّر **Language** تحت **Preferences and alerts**.
 4. **ابدأ مشروعاً بجملة واحدة.** اضغط **مشروع جديد** وأجب عن سؤال «ماذا تريد أن يبني فريقك؟»، مثل: «متجر عطور على الإنترنت، سهل على الهاتف». ثم اضغط **ابدأ**. إن لم تكتب اسماً اختاره الفريق. وتستطيع أيضاً أن تلصق رابط GitHub، أو تختار من حسابك في GitHub، أو تختار مجلداً من جهازك.
 5. **أجب عما يسألك عنه الفريق.** يضع مدير المشروع خطة ويوزع العمل على الوكلاء. إن كان للعمل شاشة، تُعرض عليك غالباً صور عدة تصاميم أولاً لتختار واحداً.
 6. **انظر إلى النتيجة.** اضغط العمل المنجز لترى صوره وما الذي تغيّر وكيف فُحص. ثم اعتمده، أو اطلب تعديلاً، أو اترك القرار للمدير.
@@ -305,7 +315,7 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 
 **ما الذي يُحفظ وأين**
 
-- تحفظ اللوحة بياناتها في قاعدة بيانات على جهازك داخل مجلد بيانات Cloudroom: `<dataDir>/plugins/command-center/data.db`. والصور والنسخ التي تصنعها بنفسها تبقى بجانبها خارج مجلدات مشاريعك.
+- تحفظ اللوحة بياناتها في قاعدة بيانات على جهازك داخل مجلد بيانات Cloudroom: `<dataDir>/plugins/executive-center/data.db`. والصور والنسخ التي تصنعها بنفسها تبقى بجانبها خارج مجلدات مشاريعك.
 - لا ترسل الإضافة إحصاءات استعمال، ولا تستعمل خادماً خارجياً خاصاً بها.
 - لا تصبح اللوحة صفحة ويب إلا إذا نشرتها أنت. وتختار هل تكون خاصة أم مفتوحة لكل من لديه الرابط. تستهلك الاستضافة من رصيد Cloud Credits لديك.
 
@@ -321,7 +331,7 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 
 **نقاط الأمان**
 
-- يحفظ Command Center حالة المشروع قبل الخطوات الكبيرة، مثل البدء الأول، أو الليل، أو دخول عمل جديد إلى المشروع. وتستطيع أن تحفظ نقطة بنفسك وأن تسترجع نقطة من إعدادات المشروع.
+- يحفظ Executive Center حالة المشروع قبل الخطوات الكبيرة، مثل البدء الأول، أو الليل، أو دخول عمل جديد إلى المشروع. وتستطيع أن تحفظ نقطة بنفسك وأن تسترجع نقطة من إعدادات المشروع.
 - في المشروع الذي يستعمل Git تُحفظ النقاط في مستودع المشروع نفسه خارج فروعك. وللمجلد الذي لا يستعمل Git تُحفظ نسخة خاصة في مجلد بيانات الإضافة.
 - مع Git يعمل كل وكيل عادة في نسخة خاصة به، ثم يُضاف العمل المقبول إلى المشروع.
 - لا تشمل نقطة الأمان ملفات الأسرار، ولا الملفات المقفلة، ولا الملفات التي تزيد على 100 MB، ولا ما يتجاوز 500 MB في المجموع. وهي لا تغنيك عن نسخة احتياطية من عندك.
@@ -341,19 +351,19 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 ### التثبيت والتحديث والإزالة من سطر الأوامر
 
 ```sh
-room-cli plugin install https://github.com/walduae101/room-plugin-command-center --yes
+room-cli plugin install https://github.com/walduae101/room-plugin-executive-center --yes
 ```
 
 لمتابعة إصدارات 1.x:
 
 ```sh
-room-cli plugin install git:https://github.com/walduae101/room-plugin-command-center.git@semver:^1.0.0 --yes
+room-cli plugin install git:https://github.com/walduae101/room-plugin-executive-center.git@semver:^2.0.0 --yes
 ```
 
 للتحديث اضغط **تحديث الآن** حين تقول اللوحة **يتوفر تحديث**، أو نفّذ:
 
 ```sh
-room-cli plugin update command-center
+room-cli plugin update executive-center
 ```
 
 مع تطبيق سطح المكتب تبقى الموافقة على التثبيت أو التحديث لك داخل التطبيق.
@@ -361,10 +371,20 @@ room-cli plugin update command-center
 للإزالة:
 
 ```sh
-room-cli plugin remove command-center
+room-cli plugin remove executive-center
 ```
 
-على Windows اجعل «كم يستهلك فريقك من جهازك» على **بلا حد** أولاً وانتظر دقيقة، وإلا بقي الحد على البرامج العاملة حتى تنتهي. وتحذف الإزالة أيضاً إعدادات الإضافة في Cloudroom. وتبقى مجلدات مشاريعك في مكانها. إن أردت الاحتفاظ بسجل اللوحة، أو بنقاط الأمان للمجلدات التي لا تستعمل Git، فانسخ `<dataDir>/plugins/command-center` أولاً.
+على Windows اجعل «كم يستهلك فريقك من جهازك» على **بلا حد** أولاً وانتظر دقيقة، وإلا بقي الحد على البرامج العاملة حتى تنتهي. وتحذف الإزالة أيضاً إعدادات الإضافة في Cloudroom. وتبقى مجلدات مشاريعك في مكانها. إن أردت الاحتفاظ بسجل اللوحة، أو بنقاط الأمان للمجلدات التي لا تستعمل Git، فانسخ `<dataDir>/plugins/executive-center` أولاً.
+
+### إن كنت تستعمل Command Center
+
+‏Executive Center هو الاسم الجديد لإضافة Command Center من هذا العنوان. يعرف Cloudroom الإضافة بمعرّفها، فلا يستطيع التحديث أن يغيّر الاسم. ثبّت Executive Center مرة واحدة من العنوان أعلاه، وعند أول تشغيل يكمل الباقي وحده:
+
+1. ينسخ مشاريعك ونتائجك وإعداداتك ونقاط الأمان ومحادثات الفريق.
+2. يوقف الإضافة القديمة. أدوات الاثنتين بالأسماء نفسها، فلا تشغّلهما معاً.
+3. يفتح لوحتك كما كانت. تحتاج اللوحة الكبيرة إلى دقيقة، وتبقى الصفحة فارغة أثناءها. ويستمر العمل الجاري.
+
+تبقى بياناتك القديمة في مكانها. وحين تتأكد من اللوحة الجديدة احذف الإضافة القديمة بالأمر `room-cli plugin remove command-center`. وإن فشل النقل عادت القديمة إلى العمل وأظهر Cloudroom ملاحظة عند Executive Center. أما Command Center الموجودة في صفحة **Plugins** في Cloudroom فهي لمؤلف آخر، ولا يمسّها Executive Center.
 
 ### حدود يجب أن تعرفها
 
@@ -382,14 +402,14 @@ room-cli plugin remove command-center
 - لتثبيت نسختك أنت:
 
   ```sh
-  room-cli plugin install path:/absolute/path/to/room-plugin-command-center --yes
+  room-cli plugin install path:/absolute/path/to/room-plugin-executive-center --yes
   ```
 
 - يسجّل `server.ts` الأدوات والاستدعاءات والأوامر، ومنطقها في `src/server`. وفي `app.tsx` إطار الواجهة، وصفحاتها وبطاقاتها في `src/app`. وفي `src/shared` ما يستعمله الطرفان، ومنه القواعد في `owner-gates.ts` التي تحدد ما تُسأل عنه.
 - تعطي الإضافة الوكلاء 33 أداة تبدأ أسماؤها بـ `hq_`. تتحقق كل أداة من دور الوكيل الذي يستدعيها ومن مشروعه.
-- أوامر `room-cli command-center` ومن يحق له كل أمر منها مذكورة في القسم الإنجليزي تحت [Commands](#commands)، وملاحظات الأمان تحت [Security notes](#security-notes).
+- أوامر `room-cli executive-center` ومن يحق له كل أمر منها مذكورة في القسم الإنجليزي تحت [Commands](#commands)، وملاحظات الأمان تحت [Security notes](#security-notes).
 
-التغييرات في [CHANGELOG.md](CHANGELOG.md). للمشكلات والأسئلة: [GitHub issues](https://github.com/walduae101/room-plugin-command-center/issues).
+التغييرات في [CHANGELOG.md](CHANGELOG.md). للمشكلات والأسئلة: [GitHub issues](https://github.com/walduae101/room-plugin-executive-center/issues).
 
 </div>
 

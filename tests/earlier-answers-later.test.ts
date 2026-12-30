@@ -165,8 +165,8 @@ describe("what he writes in a chat", () => {
     ["in any other chat of the team", (team: Team) => team.writeIn("thr_former_boss", "Publish nothing before Friday")],
   ] as const)("%s is read with his answers", async (_, writes) => {
     const { team } = await start();
-    for (const boss of ["thr_boss", "thr_former_boss"]) team.putThread(boss, "idle", "proj_nova", { originPluginId: "command-center" });
-    team.putThread("thr_gm_atlas", "idle", PROJECT, { originPluginId: "command-center" });
+    for (const boss of ["thr_boss", "thr_former_boss"]) team.putThread(boss, "idle", "proj_nova", { originPluginId: "executive-center" });
+    team.putThread("thr_gm_atlas", "idle", PROJECT, { originPluginId: "executive-center" });
     team.db.setGmThreadId("thr_boss");
     reader(team, SETTLED);
     const id = finished(team);

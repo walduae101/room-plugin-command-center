@@ -13,7 +13,7 @@ import {
   mergeStatusLabel,
   type MergeQueueStatus,
 } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { asHeMeant } from "./owner-answers";
 import { askOwnerAboutGate } from "./owner-decisions";
 
@@ -48,7 +48,7 @@ const clip = (text: string, max: number) => {
 };
 
 /** What the owner decides on: the goal, the finished work, the checks that really ran, pictures. */
-function buildFinalApprovalUiSpec(db: CommandCenterDb, projectId: string): InteractionUiSpec {
+function buildFinalApprovalUiSpec(db: ExecutiveCenterDb, projectId: string): InteractionUiSpec {
   const ar = db.getLocale() === "ar";
   const project = db.getProject(projectId);
   const tasks = db.listProjectTasks(projectId).filter((t) => t.stage === "done");
@@ -144,7 +144,7 @@ function buildFinalApprovalUiSpec(db: CommandCenterDb, projectId: string): Inter
  */
 export function askFinalApproval(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   summary: string | null,
 ): DecisionCard {
@@ -184,7 +184,7 @@ export function askFinalApproval(
  */
 export function proposeCompletion(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   summary: string | null,
 ): DecisionCard | string {
@@ -221,7 +221,7 @@ export function proposeCompletion(
  */
 export function followFinalApproval(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   now = Date.now(),
 ): boolean {

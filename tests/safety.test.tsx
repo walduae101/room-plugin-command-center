@@ -14,7 +14,7 @@ import plugin from "../server";
 import { ProjectMemoryPanel } from "../src/app/ProjectMemoryPanel";
 import { SafetyNotice } from "../src/app/SafetyPoints";
 import { resetUiStateForTest } from "../src/app/store";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { buildLiveSnapshot } from "../src/server/live-board";
 import { dispatchTaskStep } from "../src/server/orchestrator";
 import { startOvernightMission } from "../src/server/overnight-mission";
@@ -68,7 +68,7 @@ function makeBoard(folder: string) {
   const data = tempDir("data");
   const sqlite = new Database(path.join(data, "data.db"));
   open.push(sqlite);
-  const db = new CommandCenterDb(sqlite);
+  const db = new ExecutiveCenterDb(sqlite);
   db.setLocale("en");
   db.syncProjects([{ id: "proj_s", name: "Safe", kind: "standard" }]);
   db.updateProjectProfile({ projectId: "proj_s", sourcePath: folder });
@@ -92,7 +92,7 @@ function makeBoard(folder: string) {
 async function makeHost() {
   let projects = 0;
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: tempDir("host"),
     sdk: {
       hosts: { list: async () => [{ id: "host_1", name: "PC", status: "connected", platform: "win32" }] },
@@ -192,7 +192,7 @@ describe("a safety point holds what the owner would lose", () => {
     const res = await board.save();
 
     expect(res.ok).toBe(true);
-    expect(res.dirtyCheckpointRef).toMatch(/^refs\/command-center\/dirty-checkpoints\//);
+    expect(res.dirtyCheckpointRef).toMatch(/^refs\/executive-center\/dirty-checkpoints\//);
     const changed = git(repo, "-c", "core.quotepath=false", "diff", "--name-status", "HEAD", res.dirtyCheckpointRef!);
     expect(changed.split(/\r?\n/).sort()).toEqual(["A\tdocs/خطة.txt", "A\tnew.txt", "D\told.txt", "M\ta.txt"]);
     expect(git(repo, "show", `${res.dirtyCheckpointRef}:docs/خطة.txt`)).toBe("plan");
@@ -346,7 +346,7 @@ describe("a safety point holds what the owner would lose", () => {
 
 describe("safety points do not pile up", () => {
   const refs = (dir: string, where: string[] = []) =>
-    git(dir, ...where, "for-each-ref", "--format=%(refname)", "refs/command-center").split(/\r?\n/).filter(Boolean);
+    git(dir, ...where, "for-each-ref", "--format=%(refname)", "refs/executive-center").split(/\r?\n/).filter(Boolean);
 
   it("keeps a limited number, always the newest one, and the one the night rollback needs", async () => {
     const repo = makeRepo();
@@ -362,9 +362,9 @@ describe("safety points do not pile up", () => {
         } as never);
       }
     }
-    git(repo, "update-ref", "refs/command-center/pre-rollback/20260101-000000", "HEAD");
+    git(repo, "update-ref", "refs/executive-center/pre-rollback/20260101-000000", "HEAD");
     const expected = [saved[0]!, saved[2]!, saved[3]!].flatMap((r) => [r.checkpointRef!, r.dirtyCheckpointRef!]);
-    expect(refs(repo).sort()).toEqual([...expected, "refs/command-center/pre-rollback/20260101-000000"].sort());
+    expect(refs(repo).sort()).toEqual([...expected, "refs/executive-center/pre-rollback/20260101-000000"].sort());
   });
 
   it("makes no second point before a start when nothing has changed, but always one the owner asks for", async () => {
@@ -552,7 +552,7 @@ describe("when no copy can be made the owner reads it once and work goes on", ()
     };
     const room = {
       ...board.room,
-      pluginId: "command-center",
+      pluginId: "executive-center",
       sdk: {
         projects: { list: async () => [] },
         threads: {
@@ -737,7 +737,7 @@ describe("a new project gets its Git repository", () => {
 
     const id = await host.create(folder);
 
-    expect(git(folder, "log", "--format=%an <%ae>")).toBe("Command Center <command-center@localhost>");
+    expect(git(folder, "log", "--format=%an <%ae>")).toBe("Executive Center <executive-center@localhost>");
     expect(git(folder, "symbolic-ref", "--short", "HEAD")).toBe("main");
     expect(git(folder, "status", "--porcelain")).toBe("");
     expect(fs.readFileSync(settings, "utf8")).toBe("");
@@ -873,7 +873,7 @@ describe("a new project gets its Git repository", () => {
 });
 
 describe("the owner sees where his files are safe and acts on it", () => {
-  const snapshotWith = (...state: Parameters<CommandCenterDb["setProjectSafetyState"]>) => {
+  const snapshotWith = (...state: Parameters<ExecutiveCenterDb["setProjectSafetyState"]>) => {
     const { db } = makeBoard(tempDir("ui"));
     db.setLocale("ar");
     db.updateProjectProfile({ projectId: "proj_s", ultimateGoal: "متجر صغير" });
@@ -935,7 +935,7 @@ describe("the owner sees where his files are safe and acts on it", () => {
   it("offers Git with the settings of the project, and never a button that cannot work", () => {
     const show = (snapshot: BoardSnapshot, component: typeof SafetyNotice | typeof ProjectMemoryPanel) => {
       const props = { projectId: "proj_s", memory: memoryIn(snapshot), locale: "ar" as const };
-      const slot = renderSlot({ component: component as typeof SafetyNotice }, props, { pluginId: "command-center" });
+      const slot = renderSlot({ component: component as typeof SafetyNotice }, props, { pluginId: "executive-center" });
       onTestFinished(() => slot.lifecycle.unmount());
       return within(slot.container);
     };
@@ -967,7 +967,7 @@ describe("the owner sees where his files are safe and acts on it", () => {
       { component: ProjectMemoryPanel },
       { projectId: "proj_s", memory: memoryIn(snapshot), locale: "ar", agentWorking: true },
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         rpc: {
           createProjectSafetyCheckpoint: () => ({ ok: true, message: "حُفظت نسخة أمان.", snapshot }),
           listProjectSafetyPoints: () => ({ points }),

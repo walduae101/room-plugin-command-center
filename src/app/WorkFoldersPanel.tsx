@@ -116,7 +116,7 @@ export function WorkFoldersPanel({ locale, open, onToggle }: { locale: BoardLoca
       ) : null}
       {noAnswer ? (
         <p className="cc-setting-failed" role="alert">
-          {ar ? arabic`لم يصل رد من Command Center. حاول من جديد بعد قليل.` : "No answer from Command Center. Try again in a moment."}
+          {ar ? arabic`لم يصل رد من Executive Center. حاول من جديد بعد قليل.` : "No answer from Executive Center. Try again in a moment."}
         </p>
       ) : null}
       {cleanUp && !running ? (

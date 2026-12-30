@@ -38,7 +38,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     let spawnSeq = 0;
 
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: {

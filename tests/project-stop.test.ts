@@ -133,7 +133,7 @@ describe("the wish to stop stays until nobody works or he goes on", () => {
     await stopProject(team);
     team.stopped.length = 0;
     // An agent that Cloudroom started late, and a manager woken by the end of his helper.
-    team.putThread("thr_late", "active", "proj_atlas", { originPluginId: "command-center" });
+    team.putThread("thr_late", "active", "proj_atlas", { originPluginId: "executive-center" });
     team.putThread("thr_gm_atlas", "active");
     await team.sweep();
     expect([...team.stopped].sort()).toEqual(["thr_gm_atlas", "thr_late"]);

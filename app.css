@@ -1,4 +1,4 @@
-/* The look of the Command Center.
+/* The look of the Executive Center.
    Strict 8/16/24px spacing scale, equal 16px card padding, concentric radii
    (16px outer -> 8px inner), Western 0-9 tabular-nums, logical RTL/LTR properties,
    >= 48px mobile touch targets, selective reduced motion. */
@@ -2709,7 +2709,7 @@
   overflow-wrap: anywhere;
 }
 
-/* ── UI audit fixes F1-F7 (task_my68qxb1_3az5uq, see C:/projects/CommandCenter/UI_AUDIT.md) ── */
+/* ── UI audit fixes F1-F7 (task_my68qxb1_3az5uq, see C:/projects/ExecutiveCenter/UI_AUDIT.md) ── */
 
 /* F2: the host ring (lime on light) is ~1.09:1 on light surfaces. Blend it with the
    foreground so the ring stays >= 3:1 on light, dark and overnight surfaces alike.

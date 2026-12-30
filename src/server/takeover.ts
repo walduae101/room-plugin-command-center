@@ -8,7 +8,7 @@ import { computerUseTitle } from "../shared/owner-queue";
 import { taskName, type TakeoverKind, type TakeoverSession, type TaskItem } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
 import { notePagesLeftOpen, revealOrReleaseTaskBrowser } from "./browser-and-terminal";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import {
   callOffHandBack,
   HAND_BACK_MARK,
@@ -66,7 +66,7 @@ async function bestEffortRevokeComputerUse(
  */
 async function releaseSessionToOwner(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: { taskId: string; threadId: string; browserTabId?: string | null; keepTurn?: boolean },
 ): Promise<boolean> {
   await callOffHandBack(room, db, input.threadId);
@@ -102,7 +102,7 @@ async function releaseSessionToOwner(
  */
 async function endAttemptsForOwner(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   askingThreadId?: string | null,
 ): Promise<TaskItem> {
@@ -138,7 +138,7 @@ export const TASK_FINISHED_ERROR =
   "TASK_FINISHED: this task is approved and closed, so there is no session to hand over.";
 
 /** Stepping into the session of a task he stopped means that its work goes on. */
-function endOwnerStop(db: CommandCenterDb, taskId: string): void {
+function endOwnerStop(db: ExecutiveCenterDb, taskId: string): void {
   if (db.getTask(taskId)?.blockedKind === "owner_hold") {
     db.updateTask(taskId, { stage: "doing" }, "owner");
   }
@@ -156,7 +156,7 @@ export function isOpenTakeover(session: TakeoverSession): boolean {
 type OwnersSession = { session: TakeoverSession; threadId: string | null; stopUnconfirmed: boolean };
 
 /** The task's own thread now; the one on the card can be older. */
-function currentTakeoverThreadId(db: CommandCenterDb, session: TakeoverSession): string | null {
+function currentTakeoverThreadId(db: ExecutiveCenterDb, session: TakeoverSession): string | null {
   const active = db.getTask(session.taskId)?.activeThreadId;
   if (active) return active;
   return session.threadId.startsWith("detached_") ? null : session.threadId;
@@ -193,14 +193,14 @@ const ASKS_FOR_HAND_BACK =
   /(?:إعادة|اعادة|إرجاع|تعيد|تعد|أعيد|أعد|أرجع|ترجع)\s+(?:\S+\s+)?التحكم|أنهيت|استئناف الوكيل|\b(?:hand|give|giving|return)\w*\s+(?:\S+\s+){0,2}(?:back|control)\b/iu;
 
 /** A question that only asks him to press the button of a card he already has. No answer to it would close that card. */
-export function askedOnHisCard(db: CommandCenterDb, taskId: string, words: readonly string[]): string | null {
+export function askedOnHisCard(db: ExecutiveCenterDb, taskId: string, words: readonly string[]): string | null {
   if (!db.findOpenTakeoverByTask(taskId) || !ASKS_FOR_HAND_BACK.test(words.join("\n"))) return null;
   return "OWNER_ALREADY_ASKED: The owner has not seen this question. He already has a card for this task, and only its own buttons give the work back to the team. Go on with other work, and ask only what that card does not ask.";
 }
 
 export async function requestAgentTakeoverHandoff(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     taskId: string;
     kind: TakeoverKind;
@@ -329,7 +329,7 @@ export async function requestAgentTakeoverHandoff(
  */
 export async function takeOverTaskLive(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
 ): Promise<OwnersSession> {
   const found = db.getTask(taskId);
@@ -384,7 +384,7 @@ export async function takeOverTaskLive(
  */
 async function sendHandBack(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   card: TakeoverSession,
   task: TaskItem,
   threadId: string,
@@ -440,7 +440,7 @@ async function sendHandBack(
 
 export async function markTakeoverHumanActive(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   takeoverId: string,
 ): Promise<OwnersSession> {
   const existing = db.getTakeoverSession(takeoverId);
@@ -466,7 +466,7 @@ export async function markTakeoverHumanActive(
 }
 
 /** He has stepped into it, or pressed its button: his words count before they are sent, and also when that failed. */
-export const isInHisHands = (db: CommandCenterDb, card: TakeoverSession): boolean =>
+export const isInHisHands = (db: ExecutiveCenterDb, card: TakeoverSession): boolean =>
   card.status !== "waiting_human" || db.listHeldActions().some((act) => act.key === heldKey.handBack(card.id));
 
 type Asked = Pick<TakeoverSession, "kind" | "instructionsAr" | "summary">;
@@ -481,7 +481,7 @@ export const asksTheSame = (a: Asked, b: Asked): boolean =>
  */
 export async function resumeTaskFromTakeover(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     takeoverId: string;
     ownerNote?: string;

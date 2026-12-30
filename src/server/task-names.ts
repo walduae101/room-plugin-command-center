@@ -4,7 +4,7 @@ import { findOwnerGate, normalizeForMatching } from "../shared/owner-gates";
 import { plainTitle } from "../shared/ui-model";
 import { BoundedMap } from "./bounded-map";
 import { buildAiServiceModelCandidates, completeWithAiServicesFailover } from "./critic";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { publishSnapshot } from "./orchestrator";
 import { insiderWords } from "./owner-question";
 import { wrapUntrustedData } from "./prompt-guard";
@@ -42,7 +42,7 @@ const isInLanguage = (text: string, ar: boolean) => /\p{Script=Arabic}/u.test(te
 const STAGE_ORDER = { review: 0, blocked: 1, doing: 2, backlog: 3, done: 4 } as const;
 
 /** The tasks he may read about that have no name for him in the language of the board, the first ones first. */
-export function tasksWithoutName(db: CommandCenterDb): TaskItem[] {
+export function tasksWithoutName(db: ExecutiveCenterDb): TaskItem[] {
   const ar = db.getLocale() === "ar";
   const projects = db.listProjects().filter((p) => !p.hidden);
   const atRest = new Set(projects.filter((p) => p.pausedByOwner).map((p) => p.projectId));
@@ -96,7 +96,7 @@ const NAMES_SCHEMA = {
   required: ["names"],
 } as const;
 
-async function askForNames(room: RoomPluginApi, db: CommandCenterDb, tasks: readonly TaskItem[], ar: boolean): Promise<Map<number, unknown>> {
+async function askForNames(room: RoomPluginApi, db: ExecutiveCenterDb, tasks: readonly TaskItem[], ar: boolean): Promise<Map<number, unknown>> {
   const oneLine = (text: string, most: number) => text.replace(/\s+/g, " ").trim().slice(0, most);
   const answer = (await completeWithAiServicesFailover(room, db, {
     logLabel: "Naming tasks for the owner",
@@ -137,7 +137,7 @@ async function askForNames(room: RoomPluginApi, db: CommandCenterDb, tasks: read
  * regular check starts it every minute and does not wait for it; mostly there is nothing to do.
  * Returns how many tasks got one.
  */
-export async function nameTasksForOwner(room: RoomPluginApi, db: CommandCenterDb, now = Date.now()): Promise<number> {
+export async function nameTasksForOwner(room: RoomPluginApi, db: ExecutiveCenterDb, now = Date.now()): Promise<number> {
   if (calling || typeof room.experimental_aiServices?.complete !== "function") return 0;
   const wait = Number(db.getMeta(NEXT_CALL_AT) ?? 0) - now;
   // A clock that was set back must not hold the names up for longer than the pause itself.

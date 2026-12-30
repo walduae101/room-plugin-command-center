@@ -12,7 +12,7 @@ import { boardSnapshotSchema } from "../src/shared/model";
 import { selectAdaptiveModelCandidates } from "../src/server/adaptive-router";
 import { clampEffortToSupported } from "../src/server/efforts";
 import { buildAiServiceModelCandidates } from "../src/server/critic";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   clearAccountTelemetryStateForTest,
   discoverAllProviderCatalogs,
@@ -56,8 +56,8 @@ const ON_CODEX = "codex/gpt-6.3-astra";
 const ON_CLAUDE = "claude-code/claude-opus-5-5[1m]";
 
 /** Without `plan` the owner uses every active provider. */
-function setup(plan?: AutoModelPlanEntry[], extra: Partial<SmartHarnessPolicy> = {}): CommandCenterDb {
-  const db = new CommandCenterDb(new Database(":memory:"));
+function setup(plan?: AutoModelPlanEntry[], extra: Partial<SmartHarnessPolicy> = {}): ExecutiveCenterDb {
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
   db.setSmartHarnessPolicy({
     allowCloudCreditsForUncensored: true, syncCloudroomDefaultProvider: true,
@@ -89,7 +89,7 @@ function liveRoom(lists: ModelLists = realLists(), sdk: Record<string, unknown> 
 
 async function discover(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts: Parameters<typeof discoverAllProviderCatalogs>[2] = { force: true },
 ) {
   const { providers } = await discoverAllProviderCatalogs(room, db, opts);
@@ -98,7 +98,7 @@ async function discover(
 }
 
 const select = (
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   extra: Partial<Parameters<typeof selectAdaptiveModelCandidates>[1]> = {},
 ) => {
   const selection = selectAdaptiveModelCandidates(db, {
@@ -110,8 +110,8 @@ const select = (
   });
   return { ...selection, models: selection.candidates.map((c) => `${c.providerId}/${c.model}`) };
 };
-const gone = (db: CommandCenterDb) => db.getSnapshot().noLongerOfferedModels;
-const health = (db: CommandCenterDb, providerId: string) =>
+const gone = (db: ExecutiveCenterDb) => db.getSnapshot().noLongerOfferedModels;
+const health = (db: ExecutiveCenterDb, providerId: string) =>
   db.listProviderHealth().find((h) => h.providerId === providerId)!;
 /** A stored quota window. */
 const quota = (label: string, usedPercent: number, resetsAtMs: number | null): ProviderWindowQuota => ({
@@ -123,7 +123,7 @@ const quota = (label: string, usedPercent: number, resetsAtMs: number | null): P
   daysLeft: null,
   hoursLeft: null,
 });
-const usable = (db: CommandCenterDb, providerId: string, model: string) =>
+const usable = (db: ExecutiveCenterDb, providerId: string, model: string) =>
   getModelAvailability(db, { providerId, model }).usable;
 
 beforeEach(() => {
@@ -475,12 +475,12 @@ describe("a provider is blocked only for its own fault, and never without an end
   it("the start of the plugin repairs the rows of older versions, before Cloudroom has answered anything", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "cc-models-"));
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: { projects: { list: () => new Promise(() => undefined) } } as never,
     });
     try {
-      const db = new CommandCenterDb(bb.storage.database() as never);
+      const db = new ExecutiveCenterDb(bb.storage.database() as never);
       const now = Date.now();
       const store = bb.storage.database().prepare(
         `INSERT INTO provider_health
@@ -926,7 +926,7 @@ describe("a used-up model family stops only its own models", () => {
   /** The plugin itself; its first start does not get past the project list, so nothing else runs. */
   async function withPlugin(
     run: (desk: {
-      db: CommandCenterDb;
+      db: ExecutiveCenterDb;
       bb: RoomPluginApi;
       harness: PluginHarness;
       emit: (rateLimits: RateLimitReport) => Promise<void>;
@@ -937,12 +937,12 @@ describe("a used-up model family stops only its own models", () => {
   ) {
     const dir = mkdtempSync(path.join(os.tmpdir(), "cc-models-"));
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: { projects: { list: () => new Promise(() => undefined) }, ...sdk } as never,
     });
     try {
-      const db = new CommandCenterDb(bb.storage.database() as never);
+      const db = new ExecutiveCenterDb(bb.storage.database() as never);
       db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
       db.setSmartHarnessPolicy({ autoModelPlanMode: "strict_allowlist", autoModelPlan: [CODEX, CLAUDE] });
       for (const providerId of ["codex", "claude-code"]) {
@@ -1174,7 +1174,7 @@ describe("a used-up model family stops only its own models", () => {
   });
 
   it("a chat that ended at its family's limit pauses that family, any other limit pauses the provider", async () => {
-    const failed = (db: CommandCenterDb, errorText: string) =>
+    const failed = (db: ExecutiveCenterDb, errorText: string) =>
       pauseFailedProvider(db, { providerId: "claude-code", model: CLAUDE.model, kind: "limit", errorText });
     const known = setup([CODEX, CLAUDE]);
     known.upsertProviderHealth({

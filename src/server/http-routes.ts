@@ -2,7 +2,7 @@ import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import {
   buildEvidenceMediaResponse,
   buildEvidenceTextResponse,
@@ -27,9 +27,9 @@ const EXT_TO_MIME: Record<string, string> = {
 
 const MAX_PREVIEW_BYTES = 15 * 1024 * 1024;
 
-export function registerCommandCenterHttpRoutes(
+export function registerExecutiveCenterHttpRoutes(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   iconCache: ProjectIconCache<ProjectIconAsset>,
   getEvidencePolicy: () => EvidencePathPolicy,
   getEvidenceMediaPolicy?: () => EvidencePathPolicy,

@@ -39,7 +39,7 @@ export function BoardPage({
   // Only what he has changed himself; everything else follows the published page.
   const [typedName, setTypedName] = useState<string | null>(null);
   const [tickedPublic, setTickedPublic] = useState<boolean | null>(null);
-  const name = typedName ?? site?.slug ?? "command-center-hq";
+  const name = typedName ?? site?.slug ?? "executive-center-hq";
   const isPublic = tickedPublic ?? (site?.isPublic === true && site.problem !== "not_private");
 
   useEffect(() => {

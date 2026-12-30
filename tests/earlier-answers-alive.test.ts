@@ -221,7 +221,7 @@ describe("the regular check", () => {
     for (let i = 0; i < 3; i += 1) await team.sweep(2);
     const atRest = read.length;
     team.db.setGmThreadId?.("thr_exec" as never);
-    team.putThread("thr_exec", "idle", "proj_nova", { originPluginId: "command-center" } as never);
+    team.putThread("thr_exec", "idle", "proj_nova", { originPluginId: "executive-center" } as never);
     for (let i = 0; i < 10; i += 1) {
       team.putThread("thr_exec", "idle");
       await team.writeIn("thr_exec", `How is Nova doing? (${i})`);

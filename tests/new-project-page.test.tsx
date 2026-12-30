@@ -56,7 +56,7 @@ function sheet({ Window = NewProject, projects = mine as ProjectProfile[], acts 
   const answer = (more: object) => ({ ...more, snapshot: { ...emptyBoardSnapshot(), locale, heldActions: lines } });
   const props = (open: boolean) => ({ open, onClose, onFromAccount, onWhenAsked, onOpenProject, projects, acts: lines, locale });
   const view = renderSlot({ component: Window } as never, props(true) as never, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     rpc: {
       holdOwnerAction: async ({ press, ...input }: Pressed & { press?: string }) => {
         presses.push(press);

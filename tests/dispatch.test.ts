@@ -10,7 +10,7 @@ import {
   makeThreadResponse,
 } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   applyHumanEscalationChoice,
   cancelAllEscalationTimers,
@@ -174,12 +174,12 @@ function fakeCloudroom(opts?: { sharedEnvironment?: boolean }) {
 function setup(opts?: { cap?: number; sharedEnvironment?: boolean; sourcePath?: string }) {
   const { sdk, ...cloudroom } = fakeCloudroom(opts);
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     realtime: { publish: vi.fn() },
     sdk,
   };
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "proj_a", name: "Alpha", kind: "standard" }]);
   db.updateProjectProfile({
     projectId: "proj_a",
@@ -197,19 +197,19 @@ function setup(opts?: { cap?: number; sharedEnvironment?: boolean; sourcePath?: 
 async function startPlugin() {
   const { sdk, ...cloudroom } = fakeCloudroom();
   const host = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: projectFolder("plain"),
     sdk: sdk as never,
   });
   await plugin(host.bb);
   const drive = ({ bb, harness }: typeof host) => {
-    const db = new CommandCenterDb(bb.storage.database());
+    const db = new ExecutiveCenterDb(bb.storage.database());
     return {
       rpc: harness.behavior.callRpc,
       hand: actsOn(bb, db),
       /** The plugin's own data. */
       db,
-      sweep: () => harness.behavior.runSchedule("command-center-watchdog"),
+      sweep: () => harness.behavior.runSchedule("executive-center-watchdog"),
       /** The command `sweep` of the terminal. */
       sweepByHand: async () => JSON.parse((await harness.behavior.runCli(["sweep"])).stdout!) as object,
       /** Calls a board tool from the chat `threadId`, which the board created with `metadata`. */
@@ -1454,7 +1454,7 @@ describe("the tools of the managers and agents", () => {
     let told = "";
     hooks.onSpawn = (args) => { told = JSON.stringify(args); };
     await dispatch(db.createTask({ projectId: "proj_a", title: "Write the help page" }).id);
-    expect(told).toContain("Command Center is the record of who works on what");
+    expect(told).toContain("Executive Center, called Command Center before, is the record of who works on what");
   });
 
   it("a task that waits for the owner's word needs a question he can see", async () => {
@@ -1775,7 +1775,7 @@ describe("the tools of the managers and agents", () => {
 });
 
 describe("tasks on hold", () => {
-  const hold = (db: CommandCenterDb, taskId: string, blockedReason: string) =>
+  const hold = (db: ExecutiveCenterDb, taskId: string, blockedReason: string) =>
     db.updateTask(taskId, { stage: "blocked", blockedKind: "gm_dependency_hold", blockedReason }, "owner");
 
   it("one that builds on an unfinished task goes on by itself after it, and its agent hears why it was held", async () => {

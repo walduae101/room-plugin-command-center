@@ -11,7 +11,7 @@ import {
   makePluginAgentConfigurationContext,
 } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   isSafeAbsoluteLocalPath,
   isSafeExternalWorkerArtifactPath,
@@ -34,7 +34,7 @@ import {
 } from "../src/server/orchestrator";
 import { startOvernightMission } from "../src/server/overnight-mission";
 import { emptyBoardSnapshot } from "../src/shared/ui-model";
-import { registerCommandCenterHttpRoutes } from "../src/server/http-routes";
+import { registerExecutiveCenterHttpRoutes } from "../src/server/http-routes";
 import { ProjectIconCache, type ProjectIconAsset } from "../src/server/project-icons";
 import { CommandPalette } from "../src/app/CommandPalette";
 import { ApprovalEvidenceView } from "../src/app/ApprovalEvidenceView";
@@ -56,7 +56,7 @@ describe("Pre-Ship Deep Audit Security & Reliability Fixes", () => {
   });
 
   it("P0-1: db excludes non-image designOptions[].previewPath and isolates image paths from text allowlist", () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([
       {
         id: "proj_a",
@@ -142,7 +142,7 @@ describe("Pre-Ship Deep Audit Security & Reliability Fixes", () => {
   });
 
   it("P1-5: interaction-bridge auto-resolver strictly prefers allow_once (never session-wide allow_for_session)", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([
       {
         id: "proj_auto",
@@ -221,7 +221,7 @@ describe("Pre-Ship Deep Audit Security & Reliability Fixes", () => {
     fs.writeFileSync(path.join(srcDir, ".env"), "API_KEY=supersecret12345\n", "utf8");
     fs.writeFileSync(path.join(srcDir, "signing.key"), "PRIVATE KEY", "utf8");
 
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([
       { id: "p_src", name: "Source", kind: "standard", gitRemoteUrl: null, sources: [{ path: srcDir, isDefault: true }] },
       { id: "p_dst", name: "Target", kind: "standard", gitRemoteUrl: null, sources: [{ path: dstDir, isDefault: true }] },
@@ -259,7 +259,7 @@ describe("Pre-Ship Deep Audit Security & Reliability Fixes", () => {
     const dir = makeTempDir("cc-scope-");
     tempDirs.push(dir);
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         projects: {
@@ -388,7 +388,7 @@ describe("Pre-Ship Deep Audit Security & Reliability Fixes", () => {
     tempDirs.push(dir);
     const pngPath = path.join(dir, "ok.png");
     fs.writeFileSync(pngPath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const routes = new Map<string, (c: unknown) => Promise<Response>>();
     const room = {
       log: { debug: vi.fn() },
@@ -399,7 +399,7 @@ describe("Pre-Ship Deep Audit Security & Reliability Fixes", () => {
       },
     };
     const cache = new ProjectIconCache<ProjectIconAsset>(async () => null);
-    registerCommandCenterHttpRoutes(room as never, db, cache, () => ({ allowedRoots: [dir], rootsPreResolved: true }));
+    registerExecutiveCenterHttpRoutes(room as never, db, cache, () => ({ allowedRoots: [dir], rootsPreResolved: true }));
     const handler = routes.get("GET /preview-image")!;
     const res = await handler({
       req: {
@@ -474,7 +474,7 @@ describe("5 Pre-Ship Upgrades", () => {
     fs.utimesSync(tmpFile, oldDate, oldDate);
 
     const sqlite = new Database(path.join(dir, "data.db"));
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([
       { id: "p_pf", name: "PF", kind: "standard", gitRemoteUrl: null, sources: [] },
     ]);

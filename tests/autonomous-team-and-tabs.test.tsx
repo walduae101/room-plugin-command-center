@@ -7,7 +7,7 @@ import {
   makeThreadResponse,
 } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   buildNumberedAgentTabs,
   resolveSeatRoleKey,
@@ -35,7 +35,7 @@ function createMockRoom() {
   const spawned: Array<Record<string, unknown>> = [];
   let seq = 0;
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     realtime: { publish: vi.fn() },
     sdk: {
@@ -95,7 +95,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
 
   it("numbers duplicate roles with Western digits, maps bespoke role keys, and keeps status real-data-only", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_a", name: "Meridian", kind: "standard" }]);
     const b2 = db.hireProjectAgent({
       projectId: "proj_a",
@@ -147,7 +147,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
 
   it("counts every Reviewer as a Reviewer, so a security expert is still hired", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_a", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_a", autonomyMode: "full_autonomous", status: "active" });
     const seat = (fields: { name: string; role: string; specialty: string }) =>
@@ -171,7 +171,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
 
   it("raises maxConcurrentSwarms cap to 8 (Decision 1. ج) and handles agent_messages cascade delete/merge", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([
       { id: "proj_a", name: "Meridian", kind: "standard" },
       { id: "proj_b", name: "Sable", kind: "standard" },
@@ -204,7 +204,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
 
   it("delivers peer messages immediately with anti-ping-pong rate limiting, secret redaction, and project isolation (Decision 2. أ)", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([
       { id: "proj_a", name: "Meridian", kind: "standard" },
       { id: "proj_b", name: "Sable", kind: "standard" },
@@ -287,7 +287,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
 
   it("auto-staffs missing specialists & numbered roles, awakens GM + seats, and avoids overlapping ownedPaths", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_a", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_a",
@@ -355,7 +355,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
 
   it("a project whose every task waits for the owner's word wakes its manager until he is asked", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_a", name: "Games", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_a", autonomyMode: "full_autonomous", status: "active" });
     const phones = db.createTask({ projectId: "proj_a", title: "Release on two phones", useSwarm: false });
@@ -383,7 +383,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
   it("wakes a manager less and less often while nothing changes, and at once in the normal rhythm when something does", async () => {
     clearTeamOrchestratorState();
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_q", name: "Quiet", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_q", autonomyMode: "full_autonomous", status: "active" });
     const { room } = createMockRoom();
@@ -404,7 +404,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
   });
 
   it("registers all 4 collaboration tools cleanly with exact role counts and strict security isolation", async () => {
-    const { bb, harness } = createFakePluginHost({ pluginId: "command-center" });
+    const { bb, harness } = createFakePluginHost({ pluginId: "executive-center" });
     await plugin(bb);
 
     expect(GM_TOOL_NAMES.length).toBe(25);

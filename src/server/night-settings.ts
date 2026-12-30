@@ -10,7 +10,7 @@ import {
   type ProjectProfile,
 } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { handOverReviews, publishSnapshot } from "./orchestrator";
 import { isWithinQuietHours } from "./phone-push";
 import { detectProjectVerifyCommands, listOwnChecks, setFoundChecks } from "./verification-harness";
@@ -132,7 +132,7 @@ export function turnOnHostSettings(want: { autoCompact: boolean; keepAwake: bool
 }
 
 /** Keeps with the night what Cloudroom said. What is off after all needs no turning off later. */
-export function noteHostSettings(db: CommandCenterDb, night: number | null, host: HostSettings): void {
+export function noteHostSettings(db: ExecutiveCenterDb, night: number | null, host: HostSettings): void {
   const mission = db.getOvernightMission();
   if (mission?.startedAt !== night) return;
   db.updateOvernightMission(night, { keepAwakeStatus: host.keepAwake ?? "unknown" });
@@ -145,7 +145,7 @@ export function noteHostSettings(db: CommandCenterDb, night: number | null, host
 }
 
 /** Turns off what the night had turned on. What the owner changed meanwhile stays; a failure is tried again. */
-function putHostBack(room: RoomPluginApi, db: CommandCenterDb, night: number | null, now: number): Promise<void> {
+function putHostBack(room: RoomPluginApi, db: ExecutiveCenterDb, night: number | null, now: number): Promise<void> {
   return inTurn(async () => {
     const pending = () => {
       const mission = db.getOvernightMission();
@@ -176,7 +176,7 @@ function putHostBack(room: RoomPluginApi, db: CommandCenterDb, night: number | n
   });
 }
 
-function nameHostSettingsStillOn(db: CommandCenterDb, on: { autoCompact: boolean; keepAwake: boolean }): string {
+function nameHostSettingsStillOn(db: ExecutiveCenterDb, on: { autoCompact: boolean; keepAwake: boolean }): string {
   const say = sayInBoardLanguage(db);
   const names = [
     on.autoCompact && say("اختصار المحادثات الطويلة", "shortening long chats"),
@@ -224,7 +224,7 @@ function listProjectChanges(project: ProjectProfile): NightChanges["projects"] {
 
 /** Everything a night will change in the owner's settings. It is stored before `applyNightSettings` runs. */
 export function listNightChanges(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projects: readonly ProjectProfile[],
   quietHours: NightQuietHours,
 ): Pick<NightChanges, "phone" | "projects"> {
@@ -235,7 +235,7 @@ export function listNightChanges(
   };
 }
 
-export function applyNightSettings(db: CommandCenterDb, changed: NightChanges): void {
+export function applyNightSettings(db: ExecutiveCenterDb, changed: NightChanges): void {
   if (changed.phone) db.setPhonePushSettings(changed.phone.night);
   for (const { projectId, before, night } of changed.projects) {
     db.updateProjectProfile({ projectId, ...night });
@@ -244,7 +244,7 @@ export function applyNightSettings(db: CommandCenterDb, changed: NightChanges): 
   }
 }
 
-function logMode(db: CommandCenterDb, projectId: string, starts: boolean): void {
+function logMode(db: ExecutiveCenterDb, projectId: string, starts: boolean): void {
   const say = sayInBoardLanguage(db);
   db.logActivity({
     projectId,
@@ -260,7 +260,7 @@ function logMode(db: CommandCenterDb, projectId: string, starts: boolean): void 
 /** Chosen together with the mode of a project. */
 const MODE_SETTINGS = new Set<string>(["autonomyMode", "status", "autoAdvancePipeline", "autopilotEnabled"]);
 
-function putProjectBack(db: CommandCenterDb, { projectId, before, night }: NightProject): void {
+function putProjectBack(db: ExecutiveCenterDb, { projectId, before, night }: NightProject): void {
   const project = db.getProject(projectId);
   if (!project) return;
   // Another mode than the one of the night or the one before it is the owner's, with all that belongs to it.
@@ -282,11 +282,11 @@ function putProjectBack(db: CommandCenterDb, { projectId, before, night }: Night
   if (back.autonomyMode) logMode(db, projectId, false);
 }
 
-function putPhoneBack(db: CommandCenterDb, { before, night }: NonNullable<NightChanges["phone"]>): void {
+function putPhoneBack(db: ExecutiveCenterDb, { before, night }: NonNullable<NightChanges["phone"]>): void {
   if (isSame(quietHoursOf(db.getPhonePushSettings()), night)) db.setPhonePushSettings(before);
 }
 
-function saveChanges(db: CommandCenterDb, night: number | null, changed: NightChanges): void {
+function saveChanges(db: ExecutiveCenterDb, night: number | null, changed: NightChanges): void {
   const { phone, projects, autoCompact, keepAwake } = changed;
   db.updateOvernightMission(night, {
     changed: phone || projects.length > 0 || autoCompact || keepAwake ? changed : null,
@@ -294,7 +294,7 @@ function saveChanges(db: CommandCenterDb, night: number | null, changed: NightCh
 }
 
 /** Adds something the owner should read about this night. */
-function warnOwner(db: CommandCenterDb, night: number | null, warning: string): void {
+function warnOwner(db: ExecutiveCenterDb, night: number | null, warning: string): void {
   const warnings = db.getOvernightMission()?.warnings ?? [];
   if (!warnings.includes(warning)) db.updateOvernightMission(night, { warnings: [...warnings, warning] });
 }
@@ -303,7 +303,7 @@ function warnOwner(db: CommandCenterDb, night: number | null, warning: string): 
  * Puts the projects and the phone back after a night. The phone stays quiet until the quiet hours
  * that are running end, unless the owner is there.
  */
-export function putBoardSettingsBack(db: CommandCenterDb, now: number, ownerIsThere: boolean): void {
+export function putBoardSettingsBack(db: ExecutiveCenterDb, now: number, ownerIsThere: boolean): void {
   const mission = db.getOvernightMission();
   if (!mission?.changed || mission.active) return;
   const { changed, startedAt } = mission;
@@ -316,7 +316,7 @@ export function putBoardSettingsBack(db: CommandCenterDb, now: number, ownerIsTh
 /** Puts back everything the last night changed, as far as that is possible now. Called again until nothing is left. */
 export function putNightSettingsBack(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   now: number,
   ownerIsThere = false,
 ): void {
@@ -332,7 +332,7 @@ export function putNightSettingsBack(
 export type NightProject = NightChanges["projects"][number];
 
 /** What the end of this night will put back in a project. Null when no night runs, or it changed nothing there. */
-export function nightProjectOf(db: CommandCenterDb, projectId: string): NightProject | null {
+export function nightProjectOf(db: ExecutiveCenterDb, projectId: string): NightProject | null {
   const mission = db.getOvernightMission();
   return (mission?.active && mission.changed?.projects.find((change) => change.projectId === projectId)) || null;
 }
@@ -341,7 +341,7 @@ export function nightProjectOf(db: CommandCenterDb, projectId: string): NightPro
  * For an undo: the end of the night will put back again what it was going to. When the night has ended
  * meanwhile, the answer is what the project has to go back to now.
  */
-export function putNightProjectBack(db: CommandCenterDb, was: NightProject): NightProjectSettings {
+export function putNightProjectBack(db: ExecutiveCenterDb, was: NightProject): NightProjectSettings {
   const mission = db.getOvernightMission();
   if (!mission?.active || !mission.changed) {
     return Object.fromEntries(Object.entries(was.before).filter(([key]) => MODE_SETTINGS.has(key))) as NightProjectSettings;
@@ -350,7 +350,7 @@ export function putNightProjectBack(db: CommandCenterDb, was: NightProject): Nig
   return {};
 }
 
-function saveNightProject(db: CommandCenterDb, change: NightProject): void {
+function saveNightProject(db: ExecutiveCenterDb, change: NightProject): void {
   const mission = db.getOvernightMission();
   if (!mission?.active || !mission.changed) return;
   const others = mission.changed.projects.filter((other) => other.projectId !== change.projectId);
@@ -384,7 +384,7 @@ export function placeMode(
 /** What belongs to a mode in which the team starts work by itself. */
 export type WorkSwitches = Pick<NightProjectSettings, "autoAdvancePipeline" | "autopilotEnabled">;
 
-export function saveMode(db: CommandCenterDb, projectId: string, mode: AutonomyMode, switches: WorkSwitches): void {
+export function saveMode(db: ExecutiveCenterDb, projectId: string, mode: AutonomyMode, switches: WorkSwitches): void {
   const project = db.getProject(projectId);
   if (!project) return;
   const was = nightProjectOf(db, projectId);
@@ -401,7 +401,7 @@ export function saveMode(db: CommandCenterDb, projectId: string, mode: AutonomyM
  * He wants less than the project works with now, and something more than he had before. The first holds at once.
  * If a night that gave it ends before the second counts, the project goes back to what it had.
  */
-export function lowerMode(db: CommandCenterDb, project: ProjectProfile, mode: AutonomyMode): void {
+export function lowerMode(db: ExecutiveCenterDb, project: ProjectProfile, mode: AutonomyMode): void {
   const tonight = nightProjectOf(db, project.projectId);
   if (tonight && hasNightsMode(project, tonight)) saveNightProject(db, { ...tonight, night: { ...tonight.night, autonomyMode: mode } });
   db.updateProjectProfile({ projectId: project.projectId, autonomyMode: mode });

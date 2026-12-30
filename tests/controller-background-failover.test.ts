@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { isHostFaultText } from "../src/server/orchestrator";
 import { syncUnifiedModelController } from "../src/server/unified-model-controller";
 
@@ -28,7 +28,7 @@ function liveConfig(defaultProviderId: string) {
 }
 
 function setup() {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.setSmartHarnessPolicy({
     enabled: true,
     syncCloudroomDefaultProvider: true,

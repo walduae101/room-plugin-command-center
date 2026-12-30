@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import type { MessageDispatchHookContext, RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { checkedOutBranch, readHead } from "./git";
 import { readLeftOverWork } from "./left-over-work";
 import { hasArrived, isInside, runGit } from "./merge-train";
@@ -24,7 +24,7 @@ type OwnWork = { mark: string; text: string };
  * when their chat began and never moves again. Before a message wakes one of them, its folder is moved to
  * where the project stands now. Work of its own in there is never touched, only talked about.
  */
-export function createReadingCopies(room: RoomPluginApi, db: CommandCenterDb, isDisposed: () => boolean) {
+export function createReadingCopies(room: RoomPluginApi, db: ExecutiveCenterDb, isDisposed: () => boolean) {
   /** Where the project and a copy stood when the copy was looked at last. */
   const seen = new Map<string, string>();
   const running = new Map<string, Promise<void>>();

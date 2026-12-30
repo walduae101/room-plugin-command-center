@@ -7,7 +7,7 @@ import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudr
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import plugin from "../server";
 import { BoardPage } from "../src/app/BoardPage";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { carryOutPageAnswer, refreshBoardSite, roomCli } from "../src/server/site-publisher";
 import { checkAndCloseCompletedMilestones } from "../src/server/watchdog";
 import type { BoardSnapshot, PublishedSiteInfo } from "../src/shared/ui-model";
@@ -28,7 +28,7 @@ const sitesOn = { plugins: { list: async () => [{ id: "sites", enabled: true, st
 async function makeHost(...pages: Parameters<typeof stubHosting>) {
   const hosting = stubHosting(...pages);
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     sdk: {
       ...sitesOn,
       projects: { list: async () => [] },
@@ -243,7 +243,7 @@ describe("the page is what the owner chose, and the board says what Cloudroom sa
 
   it("shows that a page is public which an older version had recorded as private", async () => {
     const { bb, rpc, page } = await makeHost({ hq: { visibility: "public", html: "old" } });
-    new CommandCenterDb(bb.storage.database()).setPublishedSite({ slug: "hq", url: "https://hq.cloudroom.page", isPublic: false, publishedAt: 5 });
+    new ExecutiveCenterDb(bb.storage.database()).setPublishedSite({ slug: "hq", url: "https://hq.cloudroom.page", isPublic: false, publishedAt: 5 });
     await rpc("checkBoardSite");
     expect(await page()).toEqual({ slug: "hq", url: "https://hq.cloudroom.page", isPublic: true, publishedAt: 5, problem: "not_private" });
   });
@@ -270,7 +270,7 @@ describe("agents update the owner's page and nothing else", () => {
     hosting.calls.length = 0;
     expect(await agent()).toMatchObject({ ok: true, status: "refreshed" });
     expect(await agent({ slug: "hq", isPublic: true })).toMatchObject({ ok: true, status: "refreshed" });
-    expect(hosting.pages.get("hq")).toMatchObject({ visibility: "public", html: expect.stringContaining("Command Center") });
+    expect(hosting.pages.get("hq")).toMatchObject({ visibility: "public", html: expect.stringContaining("Executive Center") });
     expect(hosting.uploads()).toEqual(["upload hq", "upload hq"]);
     expect((await page())!.publishedAt).toBeGreaterThanOrEqual(first.publishedAt);
     expect(await questions()).toEqual([]);
@@ -336,7 +336,7 @@ describe("agents update the owner's page and nothing else", () => {
     await answer(question!.id, question!.choices[0]!);
     // The page is closed first, then the new content goes up.
     await vi.waitFor(() =>
-      expect(hosting.pages.get("hq")).toMatchObject({ visibility: "private", html: expect.stringContaining("Command Center") }),
+      expect(hosting.pages.get("hq")).toMatchObject({ visibility: "private", html: expect.stringContaining("Executive Center") }),
     );
     expect((await page())?.isPublic).toBe(false);
   });
@@ -382,7 +382,7 @@ describe("agents update the owner's page and nothing else", () => {
   it("a question that was taken back counts as a no", async () => {
     const { bb, hosting, agent, questions } = await makeHost();
     await agent({ slug: "hq" });
-    new CommandCenterDb(bb.storage.database()).deleteDecision((await questions())[0]!.id);
+    new ExecutiveCenterDb(bb.storage.database()).deleteDecision((await questions())[0]!.id);
     expect(await agent({ slug: "hq" })).toMatchObject({ ok: false, status: "declined" });
     expect(hosting.uploads()).toEqual([]);
   });
@@ -408,7 +408,7 @@ describe("a finished milestone updates the page without holding up anything", ()
     const hosting = stubHosting(pages);
     const sqlite = new Database(":memory:");
     close.push(() => sqlite.close());
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.setLocale("en");
     db.syncProjects([{ id: "proj_m", name: "Shop", kind: "standard" }]);
     db.updateProjectProfile({
@@ -486,7 +486,7 @@ describe("the settings show what is published and lets the owner take it back", 
   function open(site: PublishedSiteInfo | null, answers: Record<string, (input: unknown) => unknown> = {}) {
     const sqlite = new Database(":memory:");
     close.push(() => sqlite.close());
-    const snapshot = { ...new CommandCenterDb(sqlite).getSnapshot(), publishedSite: site };
+    const snapshot = { ...new ExecutiveCenterDb(sqlite).getSnapshot(), publishedSite: site };
     const calls: Array<[string, unknown]> = [];
     const rpc = Object.fromEntries(
       Object.entries<(input: unknown) => unknown>({
@@ -505,7 +505,7 @@ describe("the settings show what is published and lets the owner take it back", 
         },
       ]),
     );
-    const view = renderSlot({ component: BoardPage }, { site, locale: "ar" }, { pluginId: "command-center", rpc });
+    const view = renderSlot({ component: BoardPage }, { site, locale: "ar" }, { pluginId: "executive-center", rpc });
     close.push(() => view.lifecycle.unmount());
     return { view, sent: (name: string) => calls.filter((call) => call[0] === name).map((call) => call[1]) };
   }
@@ -534,7 +534,7 @@ describe("the settings show what is published and lets the owner take it back", 
     expect(view.container.textContent).toContain("كل من لديه الرابط يقرأ أسماء مشاريعك");
     fireEvent.click(publish);
     await waitFor(() => expect(bad).toHaveBeenCalledWith("لم تُنشر الصفحة.", RTL));
-    expect(sent("publishBoardSite")).toEqual([{ slug: "command-center-hq", isPublic: true }]);
+    expect(sent("publishBoardSite")).toEqual([{ slug: "executive-center-hq", isPublic: true }]);
     await waitFor(() => expect(box(view).checked).toBe(true));
   });
 

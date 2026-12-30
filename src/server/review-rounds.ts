@@ -1,7 +1,7 @@
 import { cutAtWord } from "../shared/cut-text";
 import { SHOWN } from "../shared/field-limits";
 import type { AutonomyMode, EvidenceItem, TaskItem } from "../shared/model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { wrapUntrustedData } from "./prompt-guard";
 import { redactSensitiveText } from "./redaction";
 
@@ -118,7 +118,7 @@ export function orderModelsForRepair<T extends Model>(
 }
 
 /** What was already tried on a task without the owner, for the manager who decides how it goes on. */
-export function describeRepairs(db: CommandCenterDb, task: TaskItem): string {
+export function describeRepairs(db: ExecutiveCenterDb, task: TaskItem): string {
   if (task.autoRevisionCount === 0) return "";
   const requests = db.listChangeRequests(task.id);
   const models = db
@@ -145,7 +145,7 @@ export const CHANGE_REQUEST_SEATS: Record<ChangeRequestAuthor, string | null> = 
 
 /** Keeps a change request under its real author. It is no report of an agent, so nobody judges it. */
 export function recordChangeRequest(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
   author: ChangeRequestAuthor,
   request: { summary: string; details: string },

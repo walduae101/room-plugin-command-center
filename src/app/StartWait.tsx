@@ -47,7 +47,7 @@ function isWanted(taskId: string, ar: boolean): Promise<boolean> {
   const gate = task ? classifyOwnerBusinessGate(task).category : "none";
   if (!task || gate === "none") return Promise.resolve(true);
   if (places.length === 0) {
-    toast.info(ar ? arabic`هذا العمل يحتاج تأكيدك. ابدأه من صفحة Command Center.` : "This work needs your confirmation. Start it on the page of Command Center.");
+    toast.info(ar ? arabic`هذا العمل يحتاج تأكيدك. ابدأه من صفحة Executive Center.` : "This work needs your confirmation. Start it on the page of Executive Center.");
     return Promise.resolve(false);
   }
   answerWith(false);

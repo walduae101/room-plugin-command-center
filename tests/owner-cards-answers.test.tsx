@@ -258,7 +258,7 @@ function openHome(patch: Partial<BoardSnapshot>, rpc: RpcHandlers = {}, page?: (
     { component: Host },
     {},
     {
-      pluginId: "command-center",
+      pluginId: "executive-center",
       rpc: handlers as never,
       sdk: { threads: { events: { list: async () => [] } } } as never,
     },
@@ -2920,7 +2920,7 @@ describe("an answer that needs a word of his", () => {
         label="يحتاجك"
       />
     );
-    const view = renderSlot({ component: Cards }, {}, { pluginId: "command-center", rpc: { holdOwnerAction } as never });
+    const view = renderSlot({ component: Cards }, {}, { pluginId: "executive-center", rpc: { holdOwnerAction } as never });
     press(view.getByRole("button", { name: TIME }));
     expect(target).toMatchObject({ key: "decision_dec_1", chosen: TIME, limit: FIELD_LIMITS.decisionAnswer });
     await act(async () => void (await target!.send("")));

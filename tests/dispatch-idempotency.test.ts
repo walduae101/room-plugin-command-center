@@ -2,7 +2,7 @@
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { dispatchTaskStep } from "../src/server/orchestrator";
 import { START_RETRY_MINUTES } from "../src/server/task-start";
 
@@ -15,7 +15,7 @@ function setup() {
   const hooks: { failSpawn?: boolean } = {};
   let seq = 0;
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     realtime: { publish: vi.fn() },
     sdk: {
@@ -62,7 +62,7 @@ function setup() {
       environments: { diffFiles: vi.fn(async () => ({ files: [] })) },
     },
   } as never;
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "proj_a", name: "Alpha", kind: "standard" }]);
   db.updateProjectProfile({ projectId: "proj_a", autonomyMode: "autopilot_gated" });
   const task = db.createTask({ projectId: "proj_a", title: "Idempotent step", assignedSeatId: "seat_builder" });

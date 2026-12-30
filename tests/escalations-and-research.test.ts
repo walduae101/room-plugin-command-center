@@ -5,11 +5,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { L1_TIMEOUT_MS, sweepTimedOutEscalations } from "../src/server/escalations";
 import { byHand, createFakePluginHost } from "./by-hand";
 
-describe("Command Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder", () => {
+describe("Executive Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder", () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
@@ -28,7 +28,7 @@ describe("Command Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder",
     let seq = 0;
 
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: {
@@ -194,7 +194,7 @@ describe("Command Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder",
     expect(snap1.snapshot.escalations[0]?.level).toBe("project_gm");
 
     // Simulate L1 timeout via DB + sweepTimedOutEscalations
-    const db = new CommandCenterDb(bb.storage.database());
+    const db = new ExecutiveCenterDb(bb.storage.database());
     db.updateEscalation(escId, { levelEnteredAt: Date.now() - L1_TIMEOUT_MS - 1000 });
     const sweep = await sweepTimedOutEscalations(bb, db);
     expect(sweep.escalatedToL2).toContain(escId);

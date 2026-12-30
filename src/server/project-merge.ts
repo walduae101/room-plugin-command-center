@@ -5,7 +5,7 @@ import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { ProjectProfile, TaskItem } from "../shared/model";
 import { isolated } from "../shared/isolated";
 import { sayInBoardLanguage, type Say } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { isSafeAbsoluteLocalPath, isSensitiveLocalFile } from "./evidence-media";
 import { runImportCommand } from "./github-import";
 import { HEAVY_CACHE_DIRS } from "./heavy-cache-dirs";
@@ -435,7 +435,7 @@ function hasUnmergedChanges(task: TaskItem): boolean {
 
 export async function previewMergeProjects(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     sourceProjectIds: string[];
     targetProjectId: string;
@@ -612,7 +612,7 @@ export async function previewMergeProjects(
  * A task in review keeps its workspace until that ends.
  */
 function startOverInTarget(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   say: Say,
   task: TaskItem,
   source: ProjectProfile,
@@ -766,7 +766,7 @@ async function copySourceFiles(
 
 export async function executeMergeProjects(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     sourceProjectIds: string[];
     targetProjectId: string;
@@ -837,7 +837,7 @@ export async function executeMergeProjects(
     }
   };
   let unmergedTasks: TaskItem[] = [];
-  let dbRes: ReturnType<CommandCenterDb["mergeProjects"]>;
+  let dbRes: ReturnType<ExecutiveCenterDb["mergeProjects"]>;
   try {
     // An agent must not keep working in the source while its task moves to the target.
     for (const src of sources) stoppedAgents += await pauseHiddenProject(room, db, src.projectId);
@@ -880,7 +880,7 @@ export async function executeMergeProjects(
       if (archivedOps) archivedOpsThreads += 1;
     }
 
-    // C. Atomically merge Command Center SQLite data
+    // C. Atomically merge Executive Center SQLite data
     const sourceIdSet = new Set(sources.map((p) => p.projectId));
     const sourceTasks = () => db.getSnapshot().tasks.filter((t) => sourceIdSet.has(t.projectId));
     for (const src of sources) stoppedAgents += await stopProjectAgents(room, db, src.projectId);

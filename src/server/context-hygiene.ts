@@ -1,5 +1,5 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { BoundedMap } from "./bounded-map";
 import { findStopOf } from "./project-stop";
 import type { ThreadOverview } from "./thread-overview";
@@ -27,7 +27,7 @@ export function resetContextCompactionCooldownForTest(): void {
  */
 export async function maybeCompactThreadContext(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   args: {
     threadId: string | null | undefined;
     projectId: string | null;
@@ -101,7 +101,7 @@ export async function maybeCompactThreadContext(
             `[CONTEXT COMPACTED at ${usedPct}%]`,
             formatSafetyRule("ask for help with hq_worker_request_help"),
             formatOwnerRulesForPrompt(args.projectId ? db.getProjectMemory(args.projectId) : null),
-            "Continue your task from the live Command Center board state and keep all finished work.",
+            "Continue your task from the live Executive Center board state and keep all finished work.",
           ]
             .filter(Boolean)
             .join("\n\n")

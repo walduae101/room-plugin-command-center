@@ -1,7 +1,7 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { TaskItem } from "../shared/ui-model";
 import { BoundedMap } from "./bounded-map";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { lastObstacleReportAt } from "./escalations";
 import { handleThreadEvent, probeTaskWorker } from "./orchestrator";
 import { redactSensitiveText } from "./redaction";
@@ -46,7 +46,7 @@ async function readTurnEnd(room: RoomPluginApi, threadId: string, failed: boolea
 
 async function handleMissedTurn(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId: string,
   failed: boolean,
 ): Promise<void> {
@@ -93,7 +93,7 @@ export type WorkerState =
  */
 export async function checkWorker(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   now: number,
 ): Promise<WorkerState> {

@@ -5,13 +5,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { isStoodStill } from "../src/server/board-language";
 import { onlyBlockedStepsRemain } from "../src/server/escalations";
 import { classifyTaskRisk, isRiskWithinAutoCap } from "../src/shared/model";
 import { byHand, createFakePluginHost, letCount } from "./by-hand";
 
-describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Desk", () => {
+describe("Executive Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Desk", () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
@@ -28,7 +28,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
     let seq = 0;
 
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: {
@@ -84,7 +84,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
     };
 
     await plugin(bb);
-    return { harness, db: new CommandCenterDb(bb.storage.database()), spawned, sent };
+    return { harness, db: new ExecutiveCenterDb(bb.storage.database()), spawned, sent };
   }
 
   it.each([false, true])("holds all remaining blocked steps after prior work: %s", async (started) => {
@@ -114,15 +114,15 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
     const snapshot = async () => (await rpc("getBoardSnapshot", null) as {
       snapshot: { tasks: Array<{ stage: string; lastError: string | null }>; escalations: Array<{ id: string; taskId: string; level: string }> };
     }).snapshot;
-    await harness.behavior.runSchedule("command-center-watchdog");
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect((await snapshot()).tasks[0]?.stage).toBe("blocked");
     expect((await snapshot()).escalations).toHaveLength(0);
     expect(spawned).toHaveLength(priorSpawns);
     const ready = await byHand(harness).createSubtask({ taskId: id, title: "Ready to verify" }) as {
       snapshot: { subtasks: Array<{ id: string; title: string }> };
     };
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect((await snapshot()).escalations).toContainEqual(expect.objectContaining({ taskId: id }));
 
     // A dependency can become blocked while the recovery request is in flight.
@@ -136,7 +136,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
       escalationId: (await snapshot()).escalations[0]!.id, action: "steer",
       resolutionSummary: "All remaining work is on hold", workerGuidance: "Wait for prerequisites",
     } as never, ctx as never);
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     const after = await snapshot();
     expect(after.tasks[0]).toMatchObject({ stage: "blocked", lastError: null });
     expect(after.escalations.map(e => e.level)).toEqual(["resolved"]);
@@ -206,7 +206,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
     });
     await rpc("setProjectAutonomy", { projectId: "proj_alpha", autonomyMode: "full_autonomous" });
     await letCount(harness);
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     const after = await snapshot();
     expect(after.tasks[0]).toMatchObject({ stage: "blocked", lastError: null });
     expect(after.subtasks.map(s => s.status).sort()).toEqual(["blocked", "review"]);
@@ -394,7 +394,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
       paused: true,
     });
     const before = [spawned.length, sent.length];
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect([spawned.length, sent.length]).toEqual(before);
 
     await harness.lifecycle.dispose();

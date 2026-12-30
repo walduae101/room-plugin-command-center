@@ -1,6 +1,6 @@
 /**
  * Pure TypeScript (ZERO zod) declarative Generative UI model & client-safe synthesizer
- * for Command Center human-interaction surfaces.
+ * for Executive Center human-interaction surfaces.
  *
  * Security invariants:
  * - Zero raw HTML/JS from untrusted agent output.

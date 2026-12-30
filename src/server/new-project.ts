@@ -19,7 +19,7 @@ import {
   type Say,
 } from "./board-language";
 import { completeWithAiServicesFailover } from "./critic";
-import { LATER_PROJECTS, type CommandCenterDb } from "./db";
+import { LATER_PROJECTS, type ExecutiveCenterDb } from "./db";
 import { isSafeProjectSourceDir } from "./evidence-media";
 import { goalFromFolder } from "./goal-planner";
 import {
@@ -61,7 +61,7 @@ type ReposFromGithub = Omit<Parameters<typeof importGithubRepos>[2], "parentDire
 /** Adds a project that keeps its files in this folder, and plans it when its goal and its mode allow that. */
 export async function createProjectInFolder(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     name: string;
     /** He did not choose the name, so it gets a number when one of his projects has it. */
@@ -142,7 +142,7 @@ export async function createProjectInFolder(
 
 /** Gives a new project its goal and its mode. True when it is planned now: it has a goal, and he has not stopped all since. */
 function setUp(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   { ultimateGoal, autonomyMode }: { ultimateGoal?: string; autonomyMode?: AutonomyMode },
   askedAt: number,
@@ -163,13 +163,13 @@ function setUp(
   return Boolean(goal) && !waits;
 }
 
-const notCreated = (db: CommandCenterDb) =>
+const notCreated = (db: ExecutiveCenterDb) =>
   sayInBoardLanguage(db)("لم ينشئ Cloudroom المشروع. حاول مرة أخرى.", "Cloudroom did not create the project. Try again.");
 
-const listHisFolders = (room: RoomPluginApi, db: CommandCenterDb) =>
+const listHisFolders = (room: RoomPluginApi, db: ExecutiveCenterDb) =>
   orSay(room, sayInBoardLanguage(db), notCreated(db), () => listProjectFolders(room));
 
-const folderIsUsed = (db: CommandCenterDb, usedBy: KnownProject): OwnerError => {
+const folderIsUsed = (db: ExecutiveCenterDb, usedBy: KnownProject): OwnerError => {
   const say = sayInBoardLanguage(db);
   const name = isolated(usedBy.name);
   return new OwnerError(
@@ -185,7 +185,7 @@ const folderIsUsed = (db: CommandCenterDb, usedBy: KnownProject): OwnerError => 
   );
 };
 
-async function findComputer(room: RoomPluginApi, db: CommandCenterDb, wanted?: string | null): Promise<string> {
+async function findComputer(room: RoomPluginApi, db: ExecutiveCenterDb, wanted?: string | null): Promise<string> {
   const say = sayInBoardLanguage(db);
   const hosts = await orSay(room, say, notCreated(db), () => room.sdk.hosts.list());
   const id = wanted?.trim() || hosts.find((h) => h.status === "connected")?.id;
@@ -248,7 +248,7 @@ async function requireUsableFolder(say: Say, folder: string, mustBeThere: boolea
 }
 
 /** The folder his new projects go into: his choice, else where most of the others are. */
-function parentOf(db: CommandCenterDb, wanted: string | undefined): string {
+function parentOf(db: ExecutiveCenterDb, wanted: string | undefined): string {
   const chosen = wanted?.trim();
   if (chosen) return inHome(chosen);
   return usualParentFolder(db.getProjectSourcePaths().map((p) => p.sourcePath)) ?? path.join(os.homedir(), "Projects");
@@ -292,7 +292,7 @@ const asFolderName = (text: string): string => {
 /** What people will call it, and an English folder name for the tools. Without an answer: his own first words. */
 async function nameProject(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   idea: ProjectIdea & { kind: "idea" },
   chosen: string | undefined,
 ): Promise<{ name: string; folder: string }> {
@@ -328,7 +328,7 @@ async function nameProject(
   }
 }
 
-function askForGoal(db: CommandCenterDb, projectId: string, wasRead: boolean): void {
+function askForGoal(db: ExecutiveCenterDb, projectId: string, wasRead: boolean): void {
   const project = db.getProject(projectId);
   if (!project) return;
   const say = sayInBoardLanguage(db);
@@ -354,7 +354,7 @@ function askForGoal(db: CommandCenterDb, projectId: string, wasRead: boolean): v
 }
 
 /** He has said the goal another way. The question would hold up the work, and its answer would replace his words. */
-export function takeBackGoalQuestion(db: CommandCenterDb, projectId: string): void {
+export function takeBackGoalQuestion(db: ExecutiveCenterDb, projectId: string): void {
   const card = db.getDecision(db.getMeta(goalQuestionKey(projectId)) ?? "");
   if (card?.status !== "open") return;
   replaceQuestion(db, card, null);
@@ -376,7 +376,7 @@ const traceOf = ({ text, name }: Wish) => `new_project:${shortHash(text, name)}`
 /** Projects that start from one line: what he wants, a folder, or a link to GitHub. */
 export function createNewProjects(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   { isDisposed, onAdded }: { isDisposed: () => boolean; onAdded: (projectId: string) => void },
 ) {
   const reading = new Set<string>();

@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import type { ModelsChange } from "../src/server/rpc-contract";
 import { HOLD_MS } from "../src/shared/held-action";
 import { isSameSetting } from "../src/shared/press-order";
@@ -24,13 +24,13 @@ const own = (model: string) => ({ modelMode: "custom", modelPool: pool(model) })
 /** The real plugin with two projects, and three agents that have models of their own in the first one. */
 async function startBoard() {
   const root = await mkdtemp(path.join(os.tmpdir(), "cc-undo-"));
-  const { bb, harness } = createFakePluginHost({ pluginId: "command-center", dataDir: root });
+  const { bb, harness } = createFakePluginHost({ pluginId: "executive-center", dataDir: root });
   await plugin(bb);
   cleanups.push(async () => {
     await harness.lifecycle.dispose();
     await rm(root, { recursive: true, force: true });
   });
-  const db = new CommandCenterDb(bb.storage.database() as never);
+  const db = new ExecutiveCenterDb(bb.storage.database() as never);
   for (const id of ["alpha", "beta"]) db.updateProjectProfile({ projectId: id, name: id, autonomyMode: "autopilot_gated" });
   const agents = ["One", "Two", "Three"].map((name) => db.upsertSeat({ name, role: `Job ${name}`, ...own("gpt-6.3-astra") }).id);
   for (const seatId of agents) db.upsertProjectSeatOverride({ projectId: "alpha", seatId, ...own("gpt-6.3-nova") });
@@ -45,7 +45,7 @@ async function startBoard() {
     projects: db.listProjects().map((p) => [p.projectId, p.gmMode, p.gmModelPool, p.gmPoolStrategy, p.gmProviderId, p.gmModel, p.gmPermissionMode, p.ownModels ?? null]),
     managers: db.getAllProjectsGmDefault(),
   });
-  return { counts: () => letCount(bb), db, rpc, models, agents, reopen: () => new CommandCenterDb(bb.storage.database() as never) };
+  return { counts: () => letCount(bb), db, rpc, models, agents, reopen: () => new ExecutiveCenterDb(bb.storage.database() as never) };
 }
 
 const everybody = (agents: string[]) => ({
@@ -81,9 +81,9 @@ describe("the models of several agents, changed with one press", () => {
     const b = await startBoard();
     const before = b.models();
     const breakAt = (n: number) => {
-      const real = CommandCenterDb.prototype.upsertProjectSeatOverride;
+      const real = ExecutiveCenterDb.prototype.upsertProjectSeatOverride;
       let calls = 0;
-      vi.spyOn(CommandCenterDb.prototype, "upsertProjectSeatOverride").mockImplementation(function (this: CommandCenterDb, ...args) {
+      vi.spyOn(ExecutiveCenterDb.prototype, "upsertProjectSeatOverride").mockImplementation(function (this: ExecutiveCenterDb, ...args) {
         calls += 1;
         if (calls === n) throw new Error("The disk is full");
         return real.apply(this, args);
@@ -140,7 +140,7 @@ describe("a press about models", () => {
     b.db.updateProjectProfile({ projectId: "alpha", gmPermissionMode: "full" });
     b.db.setAllProjectsGmDefault({ modelPool: full("gpt-6.3-nova"), permissionMode: "accept-edits" });
     const team = [...b.agents, wide];
-    type Spec = ReturnType<CommandCenterDb["resolveSeatExecutionSpec"]> | ReturnType<CommandCenterDb["resolveGmExecutionSpec"]>;
+    type Spec = ReturnType<ExecutiveCenterDb["resolveSeatExecutionSpec"]> | ReturnType<ExecutiveCenterDb["resolveGmExecutionSpec"]>;
     /** What a start would really allow, whichever of the models it takes. */
     const allowed = ({ choices, permissionMode }: Spec) => [...new Set([permissionMode, ...choices.map((c) => c.permissionMode ?? permissionMode)])].join(" or ");
     const permissions = () =>
@@ -227,9 +227,9 @@ describe("one choice for all projects", () => {
     const modes = () => ["alpha", "beta"].map((id) => b.db.getProject(id)!.autonomyMode);
     const { before } = await b.rpc("setAllProjectsAutonomy", { autonomyMode: "supervised" });
     expect(modes()).toEqual(["supervised", "supervised"]);
-    const real = CommandCenterDb.prototype.updateProjectProfile;
+    const real = ExecutiveCenterDb.prototype.updateProjectProfile;
     let calls = 0;
-    const broken = vi.spyOn(CommandCenterDb.prototype, "updateProjectProfile").mockImplementation(function (this: CommandCenterDb, ...args) {
+    const broken = vi.spyOn(ExecutiveCenterDb.prototype, "updateProjectProfile").mockImplementation(function (this: ExecutiveCenterDb, ...args) {
       calls += 1;
       if (calls === 2) throw new Error("The disk is full");
       return real.apply(this, args);

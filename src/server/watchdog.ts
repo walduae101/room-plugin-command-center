@@ -2,7 +2,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { isolated } from "../shared/isolated";
 import { putOffByManager, sayInBoardLanguage, stoodStill } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import {
   breakAutonomousProjectDeadlock,
   checkGmWaitingHoldsForProject,
@@ -83,7 +83,7 @@ export function clearWatchdogState(): void {
  */
 export async function checkAndCloseCompletedMilestones(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
 ): Promise<string[]> {
   const project = db.getProject(projectId);
@@ -219,7 +219,7 @@ export async function checkAndCloseCompletedMilestones(
 }
 
 /** Nobody works on it although it is marked as running, so it blocks a work slot for nothing. */
-function hasNoAgent(db: CommandCenterDb, task: TaskItem, now: number): boolean {
+function hasNoAgent(db: ExecutiveCenterDb, task: TaskItem, now: number): boolean {
   return (
     task.stage === "doing" &&
     task.ownerKind === "agent" &&
@@ -240,7 +240,7 @@ function hasNoAgent(db: CommandCenterDb, task: TaskItem, now: number): boolean {
  */
 export async function runWatchdogSweep(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts?: { now?: number; staleThresholdMs?: number; isDisposed?: () => boolean },
 ): Promise<{
   recoveredTasks: string[];

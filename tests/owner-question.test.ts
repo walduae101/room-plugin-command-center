@@ -2,7 +2,7 @@
 import Database from "better-sqlite3";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   clearOwnerQuestionState,
   judgeOpenQuestions,
@@ -36,7 +36,7 @@ type Reading = { decision: OwnerGateCategory; onlyRights?: boolean; clear: boole
  * looks beside it for rights alone: `rightsAsked`.
  */
 function setup(reading?: Reading | Error | ((prompt: string) => Reading | Error)) {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
   const asked: string[] = [];
   const rightsAsked: string[] = [];
@@ -58,7 +58,7 @@ function setup(reading?: Reading | Error | ((prompt: string) => Reading | Error)
         }
       : {}),
   } as unknown as RoomPluginApi;
-  const ask = (extra: Partial<Parameters<CommandCenterDb["askDecision"]>[0]> = {}) =>
+  const ask = (extra: Partial<Parameters<ExecutiveCenterDb["askDecision"]>[0]> = {}) =>
     db.askDecision({ projectId: "p1", prompt: CLEAR.prompt, choices: CLEAR.choices, category: "approval", blocking: true, ...extra });
   /** A task that rests until `questionId` is answered. */
   const resting = (questionId: string) => {

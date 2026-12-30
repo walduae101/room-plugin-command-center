@@ -10,7 +10,7 @@ import plugin from "../server";
 import { resetAwarenessStoreForTest } from "../src/app/notifications-store";
 import { applySnapshot, resetUiStateForTest, SETTLE_MS } from "../src/app/store";
 import { keptState } from "../src/app/ui";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { UNDO_MS } from "../src/shared/held-action";
 import type { AutonomyMode, BoardLocale, BoardSnapshot, TaskItem } from "../src/shared/ui-model";
 import { createFakePluginHost } from "./by-hand";
@@ -57,7 +57,7 @@ async function openBoard(mode: AutonomyMode, locale: BoardLocale) {
   const thread = (id: string) =>
     makeThreadResponse({ id, projectId: agents.get(id)?.projectId ?? "proj_old", status: agents.get(id)?.role === "worker" ? "active" : "idle" } as never);
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       plugins: { list: async () => [] },
@@ -100,7 +100,7 @@ async function openBoard(mode: AutonomyMode, locale: BoardLocale) {
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   const rpc = harness.behavior.callRpc;
-  const db = new CommandCenterDb(bb.storage.database() as never);
+  const db = new ExecutiveCenterDb(bb.storage.database() as never);
   await rpc("syncCloudroomProjects", null);
   await rpc("setLocale", { locale });
   // Its folder shows where new ones go. It is not on his page.
@@ -110,7 +110,7 @@ async function openBoard(mode: AutonomyMode, locale: BoardLocale) {
   const load = async () => ((await rpc("getBoardSnapshot", null)) as { snapshot: BoardSnapshot }).snapshot;
   applySnapshot(await load(), { source: "rpc" });
   const client = new Proxy({} as Record<string, unknown>, { get: (_none, method: string) => (input: unknown) => rpc(method, input as never) });
-  const view = renderSlot(app.navPanels[0]!, { subPath: "" } as never, { pluginId: "command-center", rpc: client as never });
+  const view = renderSlot(app.navPanels[0]!, { subPath: "" } as never, { pluginId: "executive-center", rpc: client as never });
   await settle();
 
   /** The page hears what changed on the server. */
@@ -129,7 +129,7 @@ async function openBoard(mode: AutonomyMode, locale: BoardLocale) {
     atWork: () => tasks().filter((t) => t.stage === "doing").map((t) => t.title),
     /** The regular check of the board, as often as it comes in some minutes. */
     minutes: async (n: number) => {
-      for (let i = 0; i < n; i += 1) await harness.behavior.runSchedule("command-center-watchdog");
+      for (let i = 0; i < n; i += 1) await harness.behavior.runSchedule("executive-center-watchdog");
     },
     press: async (name: string, within_: HTMLElement = document.body) => {
       fireEvent.click(within(within_).getAllByRole("button", { name })[0]!);

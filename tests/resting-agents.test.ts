@@ -1,7 +1,7 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { MachineLimiter } from "../src/server/machine-limit";
 import { endRestingSessions } from "../src/server/resting-agents";
 import type { ThreadEntry } from "../src/server/thread-overview";
@@ -26,7 +26,7 @@ function chat(id: string, minutes: number, more: Record<string, unknown> = {}): 
     hasPendingInteraction: false,
     executionTarget: "local",
     activity: quiet,
-    originPluginId: "command-center",
+    originPluginId: "executive-center",
     lastActivityAt: at,
     updatedAt: at,
     ...more,
@@ -52,12 +52,12 @@ async function agentsUse(memoryPercent: number, allowed = 50): Promise<void> {
 }
 
 function setup(entries: ThreadEntry[]) {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   const chats = new Map(entries.map((entry) => [entry.id, entry]));
   const now = new Map(chats);
   const get = vi.fn(async ({ threadId }: { threadId: string }) => now.get(threadId));
   const stop = vi.fn(async (_: { threadId: string }) => ({ ok: true }));
-  const room = { pluginId: "command-center", sdk: { threads: { get, stop } } } as unknown as RoomPluginApi;
+  const room = { pluginId: "executive-center", sdk: { threads: { get, stop } } } as unknown as RoomPluginApi;
   return { db, chats, now, stop, room, stopped: () => stop.mock.calls.map(([call]) => call.threadId) };
 }
 

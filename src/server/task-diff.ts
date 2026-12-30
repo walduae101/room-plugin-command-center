@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { TaskItem } from "../shared/ui-model";
 import { BoundedMap } from "./bounded-map";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { runGit } from "./git";
 
 type Environments = RoomPluginApi["sdk"]["environments"];
@@ -34,7 +34,7 @@ const lastTarget = new BoundedMap<string, DiffTarget>(200);
  */
 export async function readTaskChanges(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
 ): Promise<TaskChanges | null> {
   const merge = await findMerge(db, task);
@@ -60,7 +60,7 @@ export async function readTaskChanges(
 /** The change of one file, compared with the same state as `readTaskChanges`. */
 export async function readTaskPatch(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   path: string,
 ): Promise<FilePatch | null> {
@@ -90,7 +90,7 @@ export async function readTaskPatch(
 /** What the work can be compared with, best first: the branch it goes into, then where it was cut from. */
 async function listDiffTargets(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   environmentId: string,
 ): Promise<DiffTarget[]> {
@@ -114,7 +114,7 @@ async function listDiffTargets(
 }
 
 /** The commits that brought a finished task into the project, one per branch, and the commit before them. */
-async function findMerge(db: CommandCenterDb, task: TaskItem): Promise<Merge | null> {
+async function findMerge(db: ExecutiveCenterDb, task: TaskItem): Promise<Merge | null> {
   if (task.stage !== "done") return null;
   const folder = db.getProject(task.projectId)?.sourcePath;
   const item = db.getMergedItemForTask(task.id);

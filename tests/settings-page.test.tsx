@@ -16,7 +16,7 @@ import { SETTINGS_PLACES, type SettingsPlace } from "../src/app/settings-places"
 import { applySnapshot, resetUiStateForTest, useBoardUi } from "../src/app/store";
 import { toast } from "../src/app/toast";
 import { keptState } from "../src/app/ui";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import type { MachineLimitStatus } from "../src/shared/machine-limit";
 import { emptyBoardSnapshot, type AgentSeat, type BoardLocale, type BoardSnapshot, type CapabilityInventory, type WorkFolders } from "../src/shared/ui-model";
 import { letCount } from "./by-hand";
@@ -66,7 +66,7 @@ async function open({
   at?: SettingsPlace;
   /** What this case answers itself instead of the server. */
   rpc?: Handlers;
-  before?: (db: CommandCenterDb) => void;
+  before?: (db: ExecutiveCenterDb) => void;
   /** The settings of this project instead of the page for all. */
   one?: string;
   answer?: CapabilityInventory;
@@ -74,7 +74,7 @@ async function open({
 } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "cc-settings-"));
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       projects: {
@@ -84,7 +84,7 @@ async function open({
       threads: { list: async () => [] },
     } as never,
   });
-  const db = new CommandCenterDb(bb.storage.database() as never);
+  const db = new ExecutiveCenterDb(bb.storage.database() as never);
   await plugin(bb);
   close.push(async () => {
     await harness.lifecycle.dispose();
@@ -210,7 +210,7 @@ describe("all settings on one page", () => {
 });
 
 describe("agents and projects", () => {
-  const differ = (db: CommandCenterDb) => {
+  const differ = (db: ExecutiveCenterDb) => {
     db.syncProjects([{ id: "p_Gamma", name: "Gamma", kind: "standard" }] as never);
     for (const projectId of ["p_Alpha", "p_Gamma"]) db.updateProjectProfile({ projectId, autonomyMode: "full_autonomous", designAutopilot: false });
     db.updateProjectProfile({ projectId: "p_Beta", autonomyMode: "supervised", designAutopilot: true });
@@ -687,7 +687,7 @@ describe("what most people never need", () => {
   });
 
   it("counts the usage by the names of the models, one line for each, and never shows a code of ours", async () => {
-    const used = (db: CommandCenterDb, threadId: string, modelKey: string, totalTokens: number) => db.upsertThreadTokenUsage({ projectId: "p_Alpha", threadId, modelKey, totalTokens });
+    const used = (db: ExecutiveCenterDb, threadId: string, modelKey: string, totalTokens: number) => db.upsertThreadTokenUsage({ projectId: "p_Alpha", threadId, modelKey, totalTokens });
     const page = await open({
       at: "usage",
       rpc: { getProviderModelCatalog: () => ({ providers: [{ providerId: "codex", displayName: "Codex", models: [{ providerId: "codex", model: "gpt-6.3-astra", displayName: "GPT-6.3-Astra" }] }] }) },
@@ -725,8 +725,8 @@ describe("models for each agent", () => {
     { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high", permissionMode: "auto" },
     { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "medium", permissionMode: "auto" },
   ];
-  const seat = (db: CommandCenterDb, name: string) => db.getSnapshot().seats.find((s) => s.name === name)!;
-  const two = (db: CommandCenterDb) => {
+  const seat = (db: ExecutiveCenterDb, name: string) => db.getSnapshot().seats.find((s) => s.name === name)!;
+  const two = (db: ExecutiveCenterDb) => {
     db.upsertSeat({ name: "Painter", role: "Pictures", scope: "global", hiredBy: "owner", modelMode: "custom", modelPool: POOL } as never);
     db.upsertSeat({ name: "Writer", role: "Texts", scope: "global", hiredBy: "owner" } as never);
   };
@@ -994,7 +994,7 @@ describe("changes that come faster than the server answers", () => {
 });
 
 describe("a press that comes late", () => {
-  const supervised = (db: CommandCenterDb) => db.updateProjectProfile({ projectId: "p_Alpha", autonomyMode: "supervised" });
+  const supervised = (db: ExecutiveCenterDb) => db.updateProjectProfile({ projectId: "p_Alpha", autonomyMode: "supervised" });
   const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 
   it("does not win over his press on the value that is shown again after no answer came", async () => {

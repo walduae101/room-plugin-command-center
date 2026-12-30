@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { clearTaskNamesState, nameTasksForOwner, usableName } from "../src/server/task-names";
 import { taskName, type BoardSnapshot } from "../src/shared/ui-model";
 import { byHand, createFakePluginHost } from "./by-hand";
@@ -19,7 +19,7 @@ const named = (titles: string[], name: (title: string, i: number) => string) => 
 
 /** A board with one project. `answer` is the AI: it gets the lines of the tasks and gives the names. */
 function setup(answer?: Answer, locale: "ar" | "en" = "en") {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.setLocale(locale);
   db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
   const prompts: string[] = [];
@@ -242,7 +242,7 @@ describe("the names never get in the way of the work", () => {
   it("the regular check starts the call and does not wait for it", async () => {
     const dataDir = await mkdtemp(path.join(os.tmpdir(), "cc-names-"));
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir,
       sdk: { plugins: { list: async () => [] }, projects: { list: async () => [{ id: "p1", name: "Shop", kind: "standard" }] } } as never,
     });
@@ -256,7 +256,7 @@ describe("the names never get in the way of the work", () => {
       const rpc = async (name: string, input: unknown = null) => (await harness.behavior.callRpc(name, input as never)) as { snapshot: BoardSnapshot };
       await rpc("syncCloudroomProjects");
       await byHand(harness).createTask({ projectId: "p1", title: "Show the map", useSwarm: false });
-      await harness.behavior.runSchedule("command-center-watchdog");
+      await harness.behavior.runSchedule("executive-center-watchdog");
       const title = async () => taskName((await rpc("getBoardSnapshot")).snapshot.tasks[0]!);
       expect(finish).toBeTypeOf("function");
       expect(await title()).toBe("Show the map");

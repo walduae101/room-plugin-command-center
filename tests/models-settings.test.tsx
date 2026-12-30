@@ -8,7 +8,7 @@ import { ProjectModels } from "../src/app/ProjectModels";
 import { applySnapshot, resetUiStateForTest, useBoardUi } from "../src/app/store";
 import { keptState } from "../src/app/ui";
 import { NoModelAvailableError } from "../src/server/adaptive-router";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { changeModels, followHisList, takeBackModels, type WithOwnModels } from "../src/server/model-changes";
 import { dispatchTaskStep } from "../src/server/orchestrator";
 import {
@@ -42,8 +42,8 @@ const LISTED: [string, string] = [CLAUDE.providerId, CLAUDE.model];
 const CODEX_NAME = "GPT-6.3-Astra";
 const CLAUDE_NAME = "Opus 5.5 (1M)";
 
-function setup(plan: AutoModelPlanEntry[]): CommandCenterDb {
-  const db = new CommandCenterDb(new Database(":memory:"));
+function setup(plan: AutoModelPlanEntry[]): ExecutiveCenterDb {
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
   db.updateProjectProfile({ projectId: "p1", autonomyMode: "full_autonomous", status: "active" });
   db.setSmartHarnessPolicy({ allowCloudCreditsForUncensored: true, syncCloudroomDefaultProvider: true, autoModelPlanMode: "strict_allowlist", autoModelPlan: plan });
@@ -92,7 +92,7 @@ function fakeRoom(defaultProviderId: string) {
 
 /** The settings page, fed with what the server saved. */
 function renderPage(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   locale: "ar" | "en",
   rpc: Record<string, (input: never) => Promise<unknown>> = {},
 ) {
@@ -387,7 +387,7 @@ describe("the settings show which saved models are not used", () => {
   }
 
   /** The agents of all projects, or those of project p1. */
-  function renderAgents(db: CommandCenterDb, { of, locale }: { of: "all" | "p1"; locale: "ar" | "en" }) {
+  function renderAgents(db: ExecutiveCenterDb, { of, locale }: { of: "all" | "p1"; locale: "ar" | "en" }) {
     applySnapshot(db.getSnapshot());
     const OneProject = () => {
       const { snapshot } = useBoardUi();

@@ -14,7 +14,7 @@ import {
   updateAwarenessPrefs,
 } from "../src/app/notifications-store";
 
-describe("Command Center awareness and studio sound catalog", () => {
+describe("Executive Center awareness and studio sound catalog", () => {
   it("contains 3 events × 10 distinct samples matching user picks (#1, #8, #4)", () => {
     expect(DEFAULT_CC_SOUND_SAMPLES).toEqual({
       approval: 1,
@@ -31,7 +31,7 @@ describe("Command Center awareness and studio sound catalog", () => {
     expect(CC_SOUND_SAMPLES.milestone[3]?.name).toBe("مقطوعة إنجاز تنفيذية");
   });
 
-  it("plays all 30 Command Center samples through Soft Limiter and respects snooze", () => {
+  it("plays all 30 Executive Center samples through Soft Limiter and respects snooze", () => {
     let compressorCreated = 0;
     let maxMasterGain = 0;
     const noop = () => {};

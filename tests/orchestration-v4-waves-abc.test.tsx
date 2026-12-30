@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent } from "@testing-library/react";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   clearPhonePushCooldowns,
   sendPhonePushAlert,
@@ -48,7 +48,7 @@ describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
   });
 
   function makeDb(mode: "supervised" | "full_autonomous" = "full_autonomous") {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     db.updateProjectProfile({
@@ -449,7 +449,7 @@ describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
     };
 
     const opts = {
-      pluginId: "command-center",
+      pluginId: "executive-center",
       rpc: {
         getTaskEvidenceDetails: () => ({ evidence: [] }),
         getCapabilitiesAndPolicies: () => ({ capabilities: snap.capabilities, snapshot: snap }),

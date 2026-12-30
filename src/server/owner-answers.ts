@@ -7,7 +7,7 @@ import {
 } from "../shared/owner-answer-intent";
 import type { ConfirmedMatter } from "../shared/governance-policy";
 import { saidNo, type HisPress } from "../shared/owner-meaning";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { wrapUntrustedData } from "./prompt-guard";
 
 /** The intent stored with the quick reply that has this text, or null when no quick reply says it. */
@@ -86,7 +86,7 @@ export function choicesAfterHisNo(
 
 /** What the owner's answer to an escalation card does with its task. */
 export function escalationAnswerIntent(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   esc: EscalationItem,
   answer: { solution: ResearchSolution | null; choice?: string; words?: string; pressed?: HisPress },
 ): OwnerAnswerIntent {
@@ -102,7 +102,7 @@ export function escalationAnswerIntent(
 }
 
 /** What the stored answer to a question does with the work it is about. */
-export function decisionAnswerIntent(db: CommandCenterDb, card: DecisionCard): OwnerAnswerIntent {
+export function decisionAnswerIntent(db: ExecutiveCenterDb, card: DecisionCard): OwnerAnswerIntent {
   const scope: OwnerAnswerScope = card.category === "approval" ? "gate" : "question";
   const stored = db.getChoiceIntents("decisions", card.id);
   const parts = card.selectedChoices.map(

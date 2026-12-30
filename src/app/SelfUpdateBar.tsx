@@ -170,7 +170,7 @@ export function SelfUpdateBar() {
     <div
       className="cc-update-bar-host"
       role="region"
-      aria-label={ar ? arabic`إشعار تحديث Command Center` : "Command Center update notification"}
+      aria-label={ar ? arabic`إشعار تحديث Executive Center` : "Executive Center update notification"}
       dir={ar ? "rtl" : "ltr"}
     >
       <div className="cc-update-pill">
@@ -180,7 +180,7 @@ export function SelfUpdateBar() {
             {ar ? arabic`يتوفر تحديث` : "Update ready"}
           </span>
           <span className="cc-update-sub cc-ltr-num">
-            Command Center {versionLabel}
+            Executive Center {versionLabel}
           </span>
           <span className="cc-update-note">
             {status.waitingApproval

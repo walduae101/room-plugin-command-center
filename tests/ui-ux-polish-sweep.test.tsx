@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { isolated } from "../src/shared/isolated";
 import {
   detectFirstWordDir,
@@ -88,7 +88,7 @@ describe("UI/UX Polish Sweep (Auto RTL/LTR, Cloudroom Links, Activity Sort & Pin
   });
 
   it("persists project pins, manual order, rejects unpinned IDs in orderedPinnedIds (Decision 1.b), and computes lastActivityAt", () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([
       { id: "p1", name: "One" },
       { id: "p2", name: "Two" },
@@ -160,7 +160,7 @@ describe("UI/UX Polish Sweep (Auto RTL/LTR, Cloudroom Links, Activity Sort & Pin
       },
       {},
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         rpc: {
           resolveAndPreviewChatFile: resolveSpy,
           openLocalChatFile: () => ({ ok: true, action: "reveal" as const }),
@@ -271,7 +271,7 @@ describe("UI/UX Polish Sweep (Auto RTL/LTR, Cloudroom Links, Activity Sort & Pin
         locale: "ar",
       },
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         rpc: {
           getTaskApprovalPackage: () => ({ package: pkg }),
           getTaskDiffFiles: () => ({

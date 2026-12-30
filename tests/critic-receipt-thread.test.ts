@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
 import { evaluateTaskWithCritic } from "../src/server/critic";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { buildTaskExecutionReceipt, extractThreadExecutionReceipt } from "../src/server/verification-harness";
 import { byHand, createFakePluginHost } from "./by-hand";
 
@@ -68,7 +68,7 @@ const withSeq = (items: Array<{ type: string }>): SeqEvent[] =>
   items.map((item, i) => ({ seq: i + 1, type: "item/completed", data: { item } }));
 
 function makeDb() {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "proj_alpha", name: "Alpha", gitRemoteUrl: null }]);
   return db;
 }
@@ -211,7 +211,7 @@ describe("hq_worker_submit_evidence captures the caller thread receipt", () => {
       thr_next: [cmdEvent("git status")],
     });
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: { list: async () => [] },
@@ -241,7 +241,7 @@ describe("hq_worker_submit_evidence captures the caller thread receipt", () => {
         title: "Receipt capture",
       })) as { snapshot: { tasks: Array<{ id: string; activeThreadId: string | null }> } };
       const t = created.snapshot.tasks[0]!;
-      const db = new CommandCenterDb(bb.storage.database());
+      const db = new ExecutiveCenterDb(bb.storage.database());
       // Only the agent of the task may report.
       db.updateTask(t.id, { stage: "doing", activeThreadId: "thr_caller" });
 

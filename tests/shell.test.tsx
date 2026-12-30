@@ -113,7 +113,7 @@ describe("the selection belongs to the window", () => {
     store.applySnapshot(next());
     store.setSelectedProjectId("p_maj");
     const room = renderSlot({ component: module.GmChatFixedTab }, {}, {
-      pluginId: "command-center",
+      pluginId: "executive-center",
       rpc: { getBoardSnapshot: () => ({ snapshot: next() }) } as never,
     });
     const openTab = () => room.container.querySelector('[role="tab"][aria-selected="true"]')?.textContent;
@@ -143,7 +143,7 @@ describe("the selection belongs to the window", () => {
     store.applySnapshot(next());
     store.setSelectedProjectId("p_maj");
     store.setActiveChatSeatId("seat_ada");
-    const room = renderSlot({ component: module.GmChatFixedTab }, {}, { pluginId: "command-center", rpc: {} as never });
+    const room = renderSlot({ component: module.GmChatFixedTab }, {}, { pluginId: "executive-center", rpc: {} as never });
     const chat = () => room.container.querySelector(".cc-fixed-chat [data-thread-id]")?.getAttribute("data-thread-id");
     expect(room.container.querySelector('[data-chat="agent"]')).toBeTruthy();
     expect(chat()).toBe("thr_ada");
@@ -324,7 +324,7 @@ describe("the panel shows the thing that was clicked", () => {
         getBoardSnapshot: () => ({ snapshot: board({ tasks }) }),
         getTaskEvidenceDetails: () => ({ evidence: [] }),
       } as never,
-      experimental_fixedTabTarget: { panelId: "command-center", tabId: "agent-inspector", target },
+      experimental_fixedTabTarget: { panelId: "executive-center", tabId: "agent-inspector", target },
     });
     return { view, says: () => view.container.textContent ?? "" };
   }
@@ -624,7 +624,7 @@ describe("the frame leads to what it names", () => {
     expect(page()).toContain(words.page);
 
     const badge = renderSlot(app.threadHeaderActions[0]! as never, {} as never, {} as never);
-    const button = badge.getByRole("button", { name: `Command Center: ${words.page}` });
+    const button = badge.getByRole("button", { name: `Executive Center: ${words.page}` });
     expect(button.textContent).toBe(words.short);
     await act(async () => button.click());
     const opened = within(badge.getByRole("dialog"));

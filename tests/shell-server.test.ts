@@ -9,7 +9,7 @@ import {
   makeThreadResponse,
 } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import type { BoardSnapshot } from "../src/shared/ui-model";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -21,7 +21,7 @@ async function setup() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "cc-shell-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       plugins: { list: async () => [] },
@@ -40,7 +40,7 @@ async function setup() {
   const rpc = harness.behavior.callRpc;
   const board = async () => ((await rpc("getBoardSnapshot", null)) as { snapshot: BoardSnapshot }).snapshot;
   await board();
-  return { bb, harness, rpc, board, db: new CommandCenterDb(bb.storage.database()) };
+  return { bb, harness, rpc, board, db: new ExecutiveCenterDb(bb.storage.database()) };
 }
 
 describe("the server does not depend on the project that is selected in a window", () => {

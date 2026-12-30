@@ -8,7 +8,7 @@ import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { createFakePluginHost } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
 import { selectAdaptiveModelCandidates } from "../src/server/adaptive-router";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { fullEffort, isFullEffort } from "../src/server/efforts";
 import { allAtFullEffort, followOrder, inOrder, withEffort } from "../src/server/model-order";
 import { clearAccountTelemetryStateForTest, discoverAllProviderCatalogs } from "../src/server/provider-telemetry";
@@ -26,7 +26,7 @@ import { OWNER_LIST as LIST, REAL_MODELS, listedModel, ownerEntry as entry, prov
 const NOBODY: ProviderCatalogGroup[] = [];
 const FREE = listedModel("opencode/big-pickle", "Big Pickle", "low medium high", "medium", "Free and unlimited");
 
-let db: CommandCenterDb;
+let db: ExecutiveCenterDb;
 let providers: ProviderCatalogGroup[];
 
 const saved = (patch: Partial<SmartHarnessPolicy> = {}) =>
@@ -38,7 +38,7 @@ const change = (patch: Partial<SmartHarnessPolicy>) =>
 
 beforeEach(async () => {
   clearAccountTelemetryStateForTest();
-  db = new CommandCenterDb(new Database(":memory:"));
+  db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
   for (const providerId of ["codex", "claude-code", "acp-antigravity", "acp-opencode"]) {
     db.upsertProviderHealth({ providerId, status: "allowed", usedPercent: 10, resetsAtMs: null, windows: [], ready: true });
@@ -315,7 +315,7 @@ describe("one press from the settings", () => {
   it("sorts, tells it once in the diary and hands the new board back", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "cc-order-"));
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         projects: { list: () => new Promise(() => undefined) },
@@ -323,7 +323,7 @@ describe("one press from the settings", () => {
       } as never,
     });
     try {
-      const board = new CommandCenterDb(bb.storage.database() as never);
+      const board = new ExecutiveCenterDb(bb.storage.database() as never);
       board.setSmartHarnessPolicy({ autoModelPlanMode: "strict_allowlist", autoModelPlan: LIST });
       await plugin(bb);
       const call = async (name: string, input: unknown) =>

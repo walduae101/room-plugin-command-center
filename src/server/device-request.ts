@@ -3,7 +3,7 @@ import type { TaskItem } from "../shared/model";
 import { findOwnerGate, mentionsTestDevice, TEST_DEVICE_RULE } from "../shared/owner-gates";
 import { BoundedMap } from "./bounded-map";
 import { completeWithAiServicesFailover, LAST_READER_ANSWERS_WITHIN_MS } from "./critic";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { wrapUntrustedData } from "./prompt-guard";
 import { redactSensitiveText } from "./redaction";
 
@@ -31,7 +31,7 @@ const answers = new BoundedMap<string, { only: boolean | null; at: number }>(200
  * the same. An AI reads the request, because lists of words took "unlock your phone and put the SIM card in"
  * for it too. Without an answer the request goes to the owner, as any other does.
  */
-export async function asksOnlyForTestDevice(room: RoomPluginApi, db: CommandCenterDb, texts: string[]): Promise<boolean> {
+export async function asksOnlyForTestDevice(room: RoomPluginApi, db: ExecutiveCenterDb, texts: string[]): Promise<boolean> {
   const request = [...new Set(texts.map((text) => redactSensitiveText(text).trim()))].filter(Boolean).join("\n");
   if (!mentionsTestDevice(request)) return false;
   if (!["none", "physical_hardware_or_keys"].includes(findOwnerGate(request, "report"))) return false;
@@ -58,17 +58,17 @@ export async function asksOnlyForTestDevice(room: RoomPluginApi, db: CommandCent
 const MOST_REFUSALS = 2;
 const REFUSALS_KEY = "device_request_refusals";
 /** The task at its step -> how often its agent was sent on without the owner. Kept in the data, or a restart would begin again. */
-const readRefusals = (db: CommandCenterDb): Record<string, number> => JSON.parse(db.getMeta(REFUSALS_KEY) ?? "{}");
-const stepKey = (db: CommandCenterDb, taskId: string) => `${taskId}:${db.getTask(taskId)?.currentStepIndex ?? 0}`;
+const readRefusals = (db: ExecutiveCenterDb): Record<string, number> => JSON.parse(db.getMeta(REFUSALS_KEY) ?? "{}");
+const stepKey = (db: ExecutiveCenterDb, taskId: string) => `${taskId}:${db.getTask(taskId)?.currentStepIndex ?? 0}`;
 
 /** The agent asked again after both refusals. Then the owner sees it: the opinion of an AI keeps no step from him. */
-export const insistsOnDevice = (db: CommandCenterDb, taskId: string) =>
+export const insistsOnDevice = (db: ExecutiveCenterDb, taskId: string) =>
   (readRefusals(db)[stepKey(db, taskId)] ?? 0) >= MOST_REFUSALS;
 
 /** What the agent hears instead of a card for the owner, or null when he is to be asked. */
 export async function testDeviceRefusal(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
   texts: string[],
 ): Promise<string | null> {
@@ -87,7 +87,7 @@ const heardAt = new BoundedMap<string, number>(200);
  * What a manager hears who puts a task off for a phone while other tasks stand behind it: one absent phone once held
  * up a whole project. A list of words does not know what the reason means, so the same call right after it counts.
  */
-export function deviceHoldsOthers(db: CommandCenterDb, task: Pick<TaskItem, "id" | "projectId" | "title">, reason: string): string | null {
+export function deviceHoldsOthers(db: ExecutiveCenterDb, task: Pick<TaskItem, "id" | "projectId" | "title">, reason: string): string | null {
   if (!mentionsTestDevice(`${task.title}\n${reason}`)) return null;
   const behind = db.listProjectTasks(task.projectId).filter((t) => t.stage !== "done" && t.dependsOn?.includes(task.id));
   if (behind.length === 0 || Date.now() - (heardAt.get(task.id) ?? 0) < HEARD_MS) return null;

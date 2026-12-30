@@ -44,7 +44,7 @@ import { asksOnlyForTestDevice, testDeviceRefusal } from "./device-request";
 import { listWorkingThreadIds } from "./missed-turns";
 import { countRepairs, isQuarantineRetry, setTaskAside } from "./quarantine";
 import { isStoodStill, sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { readForEarlierAnswer, SAID_AFTER_SIGN_IN, type Settled } from "./earlier-answers";
 import { completeWithAiServicesFailover } from "./critic";
 import { BoundedMap } from "./bounded-map";
@@ -131,7 +131,7 @@ const saidInFull = (esc: Obstacle): string =>
 const wholeObstacle = (esc: Obstacle): string => [...new Set([saidInFull(esc), esc.rawDetails])].filter(Boolean).join("\n");
 
 /** Which of the owner's 5 decisions an obstacle is about; "none" for what the managers settle. */
-function gateOfObstacle(db: CommandCenterDb, esc: Obstacle, more = ""): OwnerGateCategory {
+function gateOfObstacle(db: ExecutiveCenterDb, esc: Obstacle, more = ""): OwnerGateCategory {
   const title = db.getTask(esc.taskId)?.title ?? "";
   const words = [title, esc.obstacleSummary, esc.rawDetails, more].filter(Boolean).join("\n");
   if (onlySignsApp(words)) return "none";
@@ -145,20 +145,20 @@ function gateOfObstacle(db: CommandCenterDb, esc: Obstacle, more = ""): OwnerGat
  * Whether a card may go to the owner: for one of his 5 decisions always, for anything else only when he has
  * said that his team shall not settle obstacles by itself, and then after both managers have tried.
  */
-function mayAskOwner(db: CommandCenterDb, esc: Obstacle, gate: OwnerGateCategory): boolean {
+function mayAskOwner(db: ExecutiveCenterDb, esc: Obstacle, gate: OwnerGateCategory): boolean {
   if (gate !== "none" || esc.level === "human") return true;
   if (teamSettlesObstacles(db, esc.projectId)) return false;
   return esc.l2Attempts >= L2_MAX_ATTEMPTS || db.getProject(esc.projectId)?.autonomyMode === "supervised";
 }
 
 /** Why an obstacle comes to him that the managers could not settle, in words he knows. */
-const whyHim = (db: CommandCenterDb, gate: OwnerGateCategory): string =>
+const whyHim = (db: ExecutiveCenterDb, gate: OwnerGateCategory): string =>
   ownerGateReason(gate, db.getLocale() === "ar") ||
   sayInBoardLanguage(db)("لم يستطع الفريق حل هذا وحده.", "The team could not solve this on its own.");
 
 /** A question for the owner: which of his decisions it is, or why the managers keep it. */
 export function checkOwnerQuestion(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   esc: Obstacle,
   question: {
     /** Named by the caller; otherwise the texts tell. */
@@ -183,14 +183,14 @@ export function checkOwnerQuestion(
   };
 }
 
-const teamSettlesObstacles = (db: CommandCenterDb, projectId: string): boolean =>
+const teamSettlesObstacles = (db: ExecutiveCenterDb, projectId: string): boolean =>
   db.getProject(projectId)?.capabilityPolicy?.neverEscalateCodeBugsToHuman !== false;
 
 const mayBeAtWork = async (room: RoomPluginApi, threadId: string | null | undefined) =>
   (await probeThreadLiveness(room, threadId ?? null)).state !== "dead";
 
 /** An agent still works on the last automatic repair. */
-async function isBeingRepaired(room: RoomPluginApi, db: CommandCenterDb, esc: EscalationItem): Promise<boolean> {
+async function isBeingRepaired(room: RoomPluginApi, db: ExecutiveCenterDb, esc: EscalationItem): Promise<boolean> {
   const task = db.getTask(esc.taskId);
   if (!task || !esc.attempts.at(-1)?.action.startsWith("self_heal:")) return false;
   for (const threadId of listWorkingThreadIds(task)) if (await mayBeAtWork(room, threadId)) return true;
@@ -200,7 +200,7 @@ async function isBeingRepaired(room: RoomPluginApi, db: CommandCenterDb, esc: Es
 /** A manager may still answer. */
 async function isBeingHandled(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   esc: EscalationItem,
   elapsed: number,
 ): Promise<boolean> {
@@ -217,7 +217,7 @@ function isPutAside(task: TaskItem): boolean {
 }
 
 /** Closes the question when its task is finished, gone or put aside. True when it needs no answer any more. */
-function closeWithEndedTask(db: CommandCenterDb, esc: EscalationItem): boolean {
+function closeWithEndedTask(db: ExecutiveCenterDb, esc: EscalationItem): boolean {
   const task = db.getTask(esc.taskId);
   if (!task) db.closeEscalations(esc.taskId, "deleted");
   else if (task.stage === "done") db.closeEscalations(task.id, "done");
@@ -228,7 +228,7 @@ function closeWithEndedTask(db: CommandCenterDb, esc: EscalationItem): boolean {
 /** Open obstacles nobody works on now, with what hands them over again. */
 const handOverLater = new BoundedMap<string, () => Promise<unknown>>(500);
 
-const isStopped = (db: CommandCenterDb, projectId: string): boolean =>
+const isStopped = (db: ExecutiveCenterDb, projectId: string): boolean =>
   db.getProject(projectId)?.pausedByOwner === true;
 
 /**
@@ -237,7 +237,7 @@ const isStopped = (db: CommandCenterDb, projectId: string): boolean =>
  * an attempt, or afterwards with the error it ended in.
  */
 function mustWait(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   esc: Pick<EscalationItem, "id" | "projectId">,
   handOver: () => Promise<unknown>,
   err?: unknown,
@@ -251,7 +251,7 @@ function mustWait(
 }
 
 /** The time a manager has for an obstacle does not run while his project is stopped. */
-export function restartObstacleTimes(db: CommandCenterDb, projectId: string): void {
+export function restartObstacleTimes(db: ExecutiveCenterDb, projectId: string): void {
   for (const esc of db.listEscalations({ projectId, openOnly: true })) {
     if (esc.level !== "human") db.updateEscalation(esc.id, { levelEnteredAt: Date.now() });
   }
@@ -260,7 +260,7 @@ export function restartObstacleTimes(db: CommandCenterDb, projectId: string): vo
 /** What the team could not solve does not go on by itself; the other tasks do. */
 async function setObstacleAside(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   esc: EscalationItem,
   tried: string,
   reason: string,
@@ -308,7 +308,7 @@ async function setObstacleAside(
 
 async function selfHealCodeBugInsteadOfHuman(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   esc: EscalationItem,
   reason: string,
 ): Promise<EscalationItem> {
@@ -544,7 +544,7 @@ function normalizeThreeSolutions(raw: readonly ResearchSolution[]): ResearchSolu
  */
 export async function ensureOperationalProjectGmThread(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
 ): Promise<{ threadId: string; created: boolean }> {
   return withSingleFlightEnsure(`proj_ops:${projectId}`, false, async () => {
@@ -626,7 +626,7 @@ type RaiseWorkerObstacleInput = Parameters<typeof raiseWorkerObstacle>[2];
  */
 function scheduleL1Retry(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   escalationId: string,
   attempt: number,
   delayMs: number,
@@ -687,7 +687,7 @@ function inTime<T>(found: Promise<T | null>, by: number | undefined): Promise<T 
  */
 export async function raiseWorkerObstacle(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     taskId: string;
     summary: string;
@@ -935,7 +935,7 @@ const reportTurnEnded = new BoundedMap<string, number>(500);
  * the answer, which resumes it, so this is no finished step. The end of a later turn counts like any other.
  */
 export function endsTurnWaitingForAnswer(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
   threadId: string,
 ): boolean {
@@ -955,7 +955,7 @@ export function endsTurnWaitingForAnswer(
  */
 export async function resolveEscalation(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     escalationId: string;
     resolverLevel: "project_gm" | "executive_gm";
@@ -1072,7 +1072,7 @@ export async function resolveEscalation(
  */
 export async function escalateToExecutiveGm(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     escalationId: string;
     l1Summary: string;
@@ -1205,7 +1205,7 @@ const GOES_ON_WITHOUT = {
 /** The owner is not asked: the agent goes on with `rule`, or the managers decide finished work on what was checked. */
 async function goOnWithoutHim(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   esc: EscalationItem,
   without: keyof typeof GOES_ON_WITHOUT,
   rule: string,
@@ -1277,13 +1277,13 @@ const isHisStep = (task: TaskItem | null) => task?.stage === "review" && classif
 
 const isOnlyAboutRights = async (
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   esc: EscalationItem,
   asked: Parameters<typeof rightsRequest>[1] = {},
 ): Promise<boolean> => !isHisStep(db.getTask(esc.taskId)) && asksOnlyAboutRights(room, db, rightsRequest(esc, asked));
 
 /** For two readers of an obstacle: whoever looks for rights, and the one in his place. Both see all of it: a price can stand in its details. */
-export function obstacleForReaders(db: CommandCenterDb, esc: EscalationItem) {
+export function obstacleForReaders(db: ExecutiveCenterDb, esc: EscalationItem) {
   const request = rightsRequest(esc, {});
   const prompt = esc.plainSummary || esc.obstacleSummary;
   const behindIt = [...new Set([...request.about, ...request.context])].filter((text) => text && text !== prompt && text !== esc.whyHumanNeeded);
@@ -1294,7 +1294,7 @@ export function obstacleForReaders(db: CommandCenterDb, esc: EscalationItem) {
 }
 
 /** An obstacle that waits for the owner, unless he has answered it, also where that failed, or its project rests. */
-function openRightsObstacle(db: CommandCenterDb, id: string): EscalationItem | null {
+function openRightsObstacle(db: ExecutiveCenterDb, id: string): EscalationItem | null {
   const esc = db.getEscalation(id);
   if (esc?.level !== "human") return null;
   if (isStopped(db, esc.projectId)) return null;
@@ -1305,7 +1305,7 @@ function openRightsObstacle(db: CommandCenterDb, id: string): EscalationItem | n
 }
 
 /** Obstacles about rights that reached the owner before the board noticed such: the work goes on without him. */
-export async function takeRightsObstaclesAway(room: RoomPluginApi, db: CommandCenterDb): Promise<void> {
+export async function takeRightsObstaclesAway(room: RoomPluginApi, db: ExecutiveCenterDb): Promise<void> {
   for (const { id } of db.listEscalations({ openOnly: true })) {
     const esc = openRightsObstacle(db, id);
     if (!esc) continue;
@@ -1321,7 +1321,7 @@ export async function takeRightsObstaclesAway(room: RoomPluginApi, db: CommandCe
 }
 
 /** The team hears the rule instead of an answer of the owner, and the work goes on. */
-export const settleAsRights = (room: RoomPluginApi, db: CommandCenterDb, esc: EscalationItem, start?: Parameters<typeof goOnWithoutHim>[5]) =>
+export const settleAsRights = (room: RoomPluginApi, db: ExecutiveCenterDb, esc: EscalationItem, start?: Parameters<typeof goOnWithoutHim>[5]) =>
   goOnWithoutHim(room, db, esc, "rights", RIGHTS_RULE, start);
 
 /** Marks a question of the reviewer that another device answers, so that it is not raised again. */
@@ -1332,13 +1332,13 @@ export const SETTLED_WITHOUT_DEVICE = "settled_without_device";
  * and for a task and an answer: a second one of the same work about the same matter means that his answer did not do.
  */
 const RETURNED_WITH = "returned_with_his_answer:";
-const hasComeBack = (db: CommandCenterDb, taskId: string, { answerId }: Settled): boolean =>
+const hasComeBack = (db: ExecutiveCenterDb, taskId: string, { answerId }: Settled): boolean =>
   db.listEscalations({ taskId }).some((e) => e.attempts.some((a) => a.action === `${RETURNED_WITH}${answerId}`));
 
 /** Not one of the owner's decisions: the Project GM settles it with the option that was recommended, or with what he has said before. */
 async function giveBackToManagers(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   esc: EscalationItem,
   input: { plainSummary: string; recommendedAction?: string; choices?: string[] },
   settled?: Settled,
@@ -1412,7 +1412,7 @@ function whatHeReads(input: { plainSummary: string; whyHumanNeeded: string; choi
 /** Starts beside the readers of a question what `escalateToHuman` reads for a test device afterwards. */
 export const readObstacleForDeviceAhead = (
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: Parameters<typeof whatHeReads>[0],
 ): Promise<boolean> => asksOnlyForTestDevice(room, db, whatHeReads(cleanFreeText(input)).all);
 
@@ -1423,7 +1423,7 @@ export const readObstacleForDeviceAhead = (
  */
 export async function escalateToHuman(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     escalationId: string;
     plainSummary: string;
@@ -1587,7 +1587,7 @@ export async function escalateToHuman(
 }
 
 /** The project was stopped before the research was done: the question goes on with the choices it has. */
-function endResearchUnfinished(room: RoomPluginApi, db: CommandCenterDb, escalationId: string): EscalationItem {
+function endResearchUnfinished(room: RoomPluginApi, db: ExecutiveCenterDb, escalationId: string): EscalationItem {
   clearResearchFallbackTimer(escalationId);
   const updated = db.updateEscalation(escalationId, { researchStatus: "idle" });
   publishSnapshot(room, db);
@@ -1600,7 +1600,7 @@ function endResearchUnfinished(room: RoomPluginApi, db: CommandCenterDb, escalat
  */
 export async function synthesizeTop3Fallback(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   escalationId: string,
 ): Promise<EscalationItem> {
   const esc = db.getEscalation(escalationId);
@@ -1703,7 +1703,7 @@ export async function synthesizeTop3Fallback(
  */
 export async function triggerResearchForEscalation(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   escalationId: string,
 ): Promise<EscalationItem> {
   const esc = db.getEscalation(escalationId);
@@ -1792,7 +1792,7 @@ export async function triggerResearchForEscalation(
  */
 export async function submitResearchOptions(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   escalationId: string,
   solutions: readonly ResearchSolution[],
   suppliedUiSpec?: InteractionUiSpec | null,
@@ -1865,7 +1865,7 @@ type OwnerWord = {
  */
 async function followOwnerWord(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   word: OwnerWord,
 ): Promise<() => Promise<void>> {
@@ -1949,7 +1949,7 @@ async function followOwnerWord(
 }
 
 /** Nobody asks about what this task was stuck on any more: he has settled it. */
-function settleObstacles(db: CommandCenterDb, open: readonly EscalationItem[], summary: string): void {
+function settleObstacles(db: ExecutiveCenterDb, open: readonly EscalationItem[], summary: string): void {
   for (const { id } of open) {
     clearResearchFallbackTimer(id);
     db.updateEscalation(id, {
@@ -1961,11 +1961,11 @@ function settleObstacles(db: CommandCenterDb, open: readonly EscalationItem[], s
   }
 }
 
-const openObstaclesOf = (db: CommandCenterDb, task: Pick<TaskItem, "id" | "projectId">): EscalationItem[] =>
+const openObstaclesOf = (db: ExecutiveCenterDb, task: Pick<TaskItem, "id" | "projectId">): EscalationItem[] =>
   db.listEscalations({ projectId: task.projectId, openOnly: true }).filter((e) => e.taskId === task.id);
 
 /** The question a manager asked the owner about this task: what the task is stuck on is settled by its answer. */
-export function questionAbout(db: CommandCenterDb, taskId: string): DecisionCard | null {
+export function questionAbout(db: ExecutiveCenterDb, taskId: string): DecisionCard | null {
   const task = db.getTask(taskId);
   if (!task) return null;
   const asked = db.listOpenDecisions().filter((d) => d.taskId === taskId);
@@ -1981,7 +1981,7 @@ export function questionAbout(db: CommandCenterDb, taskId: string): DecisionCard
  */
 export async function settleObstacleWithAnswer(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   card: DecisionCard,
   answer: { label: string; summary: string; intent: OwnerAnswerIntent; restedByIt: boolean },
 ): Promise<(() => Promise<void>) | null> {
@@ -2029,7 +2029,7 @@ export async function settleObstacleWithAnswer(
 /** Applies the owner's choice or the researched solution he picked, and lets the work go on with it. */
 export async function applyHumanEscalationChoice(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     escalationId: string;
     solutionRank?: number;
@@ -2182,7 +2182,7 @@ export async function applyHumanEscalationChoice(
  */
 export async function handleEscalationAgentIdle(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId: string,
 ): Promise<boolean> {
   const researchEsc = db.findEscalationByResearchThread(threadId);
@@ -2225,7 +2225,7 @@ const SWEEP_READS_FOR_MS = 60_000;
 
 export async function sweepTimedOutEscalations(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   now = Date.now(),
 ): Promise<{ escalatedToL2: string[]; escalatedToHuman: string[]; recoveredResearch: string[] }> {
   const open = db.listEscalations({ openOnly: true });

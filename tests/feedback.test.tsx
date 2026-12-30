@@ -69,7 +69,7 @@ async function realBoard(locale: Locale, projects = ["Alpha"]) {
   const faults: { spawn?: Error; projects?: Error } = {};
   let seq = 0;
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       plugins: { list: async () => [] },
@@ -225,7 +225,7 @@ describe("the forms and buttons of the board", () => {
     const panel = renderSlot(
       { component: TaskDetails },
       { task: door, seat: null, subtasks: [], evidence: [], pipeline: null, locale: "en" },
-      { pluginId: "command-center", rpc: board.client as never },
+      { pluginId: "executive-center", rpc: board.client as never },
     );
     const start = () => fireEvent.click(panel.getByRole("button", { name: "Start now" }));
     byHand(board.harness).setTaskDependencies({ taskId: door.id, dependsOn: [paint.id] });
@@ -318,7 +318,7 @@ describe("the small panels", () => {
     const panel = renderSlot(
       { component: ProjectReferencesPanel },
       { projectId: "proj_0", references: [], locale: "en" },
-      { pluginId: "command-center", rpc: board.client as never },
+      { pluginId: "executive-center", rpc: board.client as never },
     );
     const error = vi.spyOn(toast, "error");
     fireEvent.click(panel.getByRole("button", { name: "Add a link" }));
@@ -346,7 +346,7 @@ describe("the small panels", () => {
         <SavedStrip locale="en" />
       </>
     );
-    const page = renderSlot({ component: Page }, {}, { pluginId: "command-center", rpc: board.client as never });
+    const page = renderSlot({ component: Page }, {}, { pluginId: "executive-center", rpc: board.client as never });
     // No count, no kinds in capital letters, no names of file types: only what he gave the team.
     const words = ["Add pictures or files", "Add a link", "Write a note", "Our shop", "shop.example", "Remove", "Colours", "Blue and white.", "Remove"];
     for (const word of words) expect(page.container.textContent).toContain(word);
@@ -374,7 +374,7 @@ describe("the small panels", () => {
     const panel = renderSlot(
       { component: TaskDetails },
       { task, seat: null, subtasks: [], evidence: [], pipeline: null, locale: "en" },
-      { pluginId: "command-center", rpc: board.client as never },
+      { pluginId: "executive-center", rpc: board.client as never },
     );
     const proof = () => panel.getByRole("textbox", { name: "Add what you found yourself" }) as HTMLInputElement;
     fireEvent.click(panel.getByRole("button", { name: "Technical details" }));
@@ -402,7 +402,7 @@ describe("the small panels", () => {
       task, seat: null, subtasks: [], evidence: [], pipeline: null, locale: "en" as const,
     });
     const panel = renderSlot({ component: TaskDetails }, shown(first), {
-      pluginId: "command-center",
+      pluginId: "executive-center",
       rpc: board.client as never,
     });
     const press = (name: string) => fireEvent.click(panel.getByRole("button", { name }));

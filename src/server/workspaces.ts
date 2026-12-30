@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { TaskItem } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { checkedOutBranch } from "./git";
 import {
   BRANCHES,
@@ -23,7 +23,7 @@ export type WorkPlace = { environmentId: string | null; branchName: string | nul
 export type BaseBranch = { kind: "default" } | { kind: "named"; name: string };
 
 /** Commits that the plugin makes by itself never depend on the owner's own Git identity, keys or hooks. */
-const AS_PLUGIN = ["-c", "commit.gpgsign=false", "-c", "user.name=Command Center", "-c", "user.email=command-center@localhost"];
+const AS_PLUGIN = ["-c", "commit.gpgsign=false", "-c", "user.name=Executive Center", "-c", "user.email=executive-center@localhost"];
 const SAVE_TIMEOUT_MS = 120_000;
 const FOLDER_POLL_MS = 1_000;
 
@@ -37,8 +37,26 @@ const WORKING = new Set(["active", "pending", "starting", "stopping"]);
 /** An agent works there now, or a message for it is on its way. */
 export const isAtWork = (chat: Chat): boolean => WORKING.has(chat.status) || chat.queuedWork === "waiting";
 
-/** Whether this plugin started a chat. Every other one is the owner's. */
-export const isTeamChat = (room: RoomPluginApi, chat: Pick<Chat, "originPluginId">): boolean => chat.originPluginId === room.pluginId;
+/** The id of this app before version 2, when it was called Command Center. */
+export const OLD_ID = "command-center";
+/** The note on the board that it was moved here from the old id, and when. */
+export const TAKEN_OVER_AT = "taken_over_at";
+const takenOverAt = new WeakMap<RoomPluginApi, number>();
+
+/** Whether this board came from the old id. */
+export function rememberTakeOver(room: RoomPluginApi, db: Pick<ExecutiveCenterDb, "getMeta">): boolean {
+  const at = Number(db.getMeta(TAKEN_OVER_AT)) || 0;
+  takenOverAt.set(room, at);
+  return at > 0;
+}
+
+/**
+ * Whether this plugin started a chat. Every other one is the owner's. Cloudroom never changes who started a chat,
+ * so the chats from before the move still carry the old id.
+ */
+export const isTeamChat = (room: RoomPluginApi, chat: { originPluginId?: string | null; createdAt?: number | null }): boolean =>
+  Boolean(chat.originPluginId) &&
+  (chat.originPluginId === room.pluginId || (chat.originPluginId === OLD_ID && (chat.createdAt ?? 0) < (takenOverAt.get(room) ?? 0)));
 
 /** All chats that fit, hidden ones too. It fails as a whole, so a part is never taken for all of them. */
 export async function listChats(
@@ -148,7 +166,7 @@ export async function resolveTaskWorktreeRoot(
  */
 export async function hydrateTaskEnvironmentFromThread(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
   threadId?: string | null,
   waitMs = 0,
@@ -183,7 +201,7 @@ export async function hydrateTaskEnvironmentFromThread(
 }
 
 /** The folder that the task used last in the project it belongs to now. */
-function findLastFolder(db: CommandCenterDb, task: TaskItem): string | undefined {
+function findLastFolder(db: ExecutiveCenterDb, task: TaskItem): string | undefined {
   return db
     .listTaskWorkspaces(task.id)
     .find((w) => w.environmentId && !w.discarded && w.projectId === task.projectId)?.environmentId;
@@ -202,7 +220,7 @@ export async function findPlaceOfChat(room: RoomPluginApi, threadId: string, wai
  */
 export async function putAwayAttempt(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   threadId: string,
 ): Promise<void> {
@@ -236,7 +254,7 @@ export const isFolderStillMade = (err: unknown): boolean => /still being prepare
 /** A folder that was put away and cannot be rebuilt would only fail after the start. */
 export async function canReuseFolder(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   environmentId: string,
 ): Promise<boolean> {
@@ -257,7 +275,7 @@ export async function canReuseFolder(
 /** What the next agent in a folder has to bring in first: work of its task that only another branch has. */
 export async function describeMissingWork(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   environmentId: string,
 ): Promise<string> {
@@ -337,7 +355,7 @@ export type FolderPlan = {
  * goes on; a task without a commit of its own starts from the branch that the project folder stands on,
  * which is the one its work is merged into. Uncommitted work of the old folders is saved first.
  */
-export async function planNewFolder(room: RoomPluginApi, db: CommandCenterDb, task: TaskItem): Promise<FolderPlan> {
+export async function planNewFolder(room: RoomPluginApi, db: ExecutiveCenterDb, task: TaskItem): Promise<FolderPlan> {
   const cwd = db.getProject(task.projectId)?.sourcePath ?? "";
   const places = db
     .listTaskWorkspaces(task.id)

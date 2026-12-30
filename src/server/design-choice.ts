@@ -5,7 +5,7 @@ import { normalizeForMatching } from "../shared/owner-gates";
 import { firstRoundOf } from "../shared/owner-queue";
 import { rankDesignOptionsByTaste, type DecisionCard, type DesignOption, type ProjectProfile, type TaskItem } from "../shared/model";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import {
   extractFileExtension,
   IMAGE_EXTENSIONS,
@@ -47,7 +47,7 @@ import {
 export { DESIGN_WAITS_MS };
 
 const PICTURE_PLACES = [
-  /(?:^|\/)\.gui-cloudroom\/plugins\/command-center\/(?:references|browser-evidence)\/[^/]/i,
+  /(?:^|\/)\.gui-cloudroom\/plugins\/(?:executive|command)-center\/(?:references|browser-evidence)\/[^/]/i,
   /(?:^|\/)\.gemini\/(?:antigravity|antigravity-cli)\/brain\/[a-z0-9_-]{8,}\/.+/i,
   /(?:^|\/)\.gui-cloudroom\/plugins\/environment-git-worktree\/host-data\/worktrees\/[^/]+\/.+/i,
 ];
@@ -83,7 +83,7 @@ function hasToFollow(task: TaskItem, project: ProjectProfile | null): boolean {
 }
 
 /** Screens that were finished while he had not chosen: nobody works on them, so only the manager can bring them to his choice. */
-function finishedMeanwhile(db: CommandCenterDb, { card, by }: ProjectLook): string {
+function finishedMeanwhile(db: ExecutiveCenterDb, { card, by }: ProjectLook): string {
   if (!card.projectId || !isLookOfScreens(card.prompt, card.taskId ? db.getTask(card.taskId) : null)) return "";
   const project = db.getProject(card.projectId);
   const done = db.listProjectTasks(card.projectId).filter((task) => {
@@ -101,7 +101,7 @@ const NOBODY_WORKS_ON_IT = "so nobody works on it by itself: give what follows f
 const askerIsFinished = (asker: TaskItem) => `The task of this question (${asker.id}) is finished already, ${NOBODY_WORKS_ON_IT}`;
 
 /** What still waits on the task from another answer about the same matter. */
-function dropOlderAnswers(db: CommandCenterDb, card: DecisionCard, taskId: string): void {
+function dropOlderAnswers(db: ExecutiveCenterDb, card: DecisionCard, taskId: string): void {
   const prompts = [card, ...roundsOf(db, card)].map((round) => `(${round.prompt})`);
   const isOlder = (said: string) =>
     /^(?:The owner has (?:chosen|answered in his own words)|Build this look) \(/.test(said) && prompts.some((prompt) => said.includes(prompt));
@@ -112,7 +112,7 @@ function dropOlderAnswers(db: CommandCenterDb, card: DecisionCard, taskId: strin
  * The task goes by this now, and not by what still waits on it from another answer about the same matter. An agent
  * that can build it hears it at once and is not told again. From a later step the task goes back to the one that builds.
  */
-async function giveToTask(room: RoomPluginApi, db: CommandCenterDb, card: DecisionCard, taskId: string, text: string): Promise<void> {
+async function giveToTask(room: RoomPluginApi, db: ExecutiveCenterDb, card: DecisionCard, taskId: string, text: string): Promise<void> {
   const task = db.getTask(taskId);
   if (!task || task.stage === "done") return;
   dropOlderAnswers(db, card, task.id);
@@ -123,14 +123,14 @@ async function giveToTask(room: RoomPluginApi, db: CommandCenterDb, card: Decisi
 }
 
 /** What rested in the task of this card rests for its other screen now, if he has still to choose that one. */
-function restForOther(db: CommandCenterDb, card: DecisionCard): void {
+function restForOther(db: ExecutiveCenterDb, card: DecisionCard): void {
   const asker = card.projectId ? tasksPutOffFor(db, card.projectId, card.id).find((task) => task.id === card.taskId) : undefined;
   const other = asker && stillToChoose(db, card);
   if (other) restOn(db, asker, { questionId: other.id, retryAt: null });
 }
 
 /** For the manager, who would otherwise start it. */
-function restsStill(db: CommandCenterDb, card: DecisionCard): string {
+function restsStill(db: ExecutiveCenterDb, card: DecisionCard): string {
   const task = card.taskId ? db.getTask(card.taskId) : null;
   const questionId = task?.stage === "backlog" ? db.getTaskStartState(task.id).retry?.questionId : undefined;
   const other = questionId && questionId !== card.id ? db.getDecision(questionId) : null;
@@ -138,7 +138,7 @@ function restsStill(db: CommandCenterDb, card: DecisionCard): string {
 }
 
 /** Gives the look to the task of the card and to all tasks that rested for it, and lets those go on. */
-async function handLookToTasks(room: RoomPluginApi, db: CommandCenterDb, card: DecisionCard, look: string): Promise<string[]> {
+async function handLookToTasks(room: RoomPluginApi, db: ExecutiveCenterDb, card: DecisionCard, look: string): Promise<string[]> {
   restForOther(db, card);
   const resting = card.projectId ? letTasksGoOn(db, card.projectId, card.id) : [];
   for (const id of new Set([...resting, ...(card.taskId ? [card.taskId] : [])])) await giveToTask(room, db, card, id, look);
@@ -146,18 +146,18 @@ async function handLookToTasks(room: RoomPluginApi, db: CommandCenterDb, card: D
 }
 
 /** He has answered this card in these seconds, and can still take it back. */
-const isAnswerOnItsWay = (db: CommandCenterDb, card: DecisionCard): boolean =>
+const isAnswerOnItsWay = (db: ExecutiveCenterDb, card: DecisionCard): boolean =>
   db.listHeldActions().some((act) => act.key === heldKey.answer(card.id) && act.state !== "failed");
 
 /** The task rests for another question from now on, or until a time, or no longer. */
-function restOn(db: CommandCenterDb, task: TaskItem, change: { questionId?: string; retryAt: number | null } | null): void {
+function restOn(db: ExecutiveCenterDb, task: TaskItem, change: { questionId?: string; retryAt: number | null } | null): void {
   const { retry } = db.getTaskStartState(task.id);
   const wait = change && retry ? { ...retry, ...change } : null;
   db.updateTaskStartState(task.id, { retry: wait });
   if (task.startWait?.code === "held") db.setTaskStartWait(task.id, wait);
 }
 
-async function tellAgent(room: RoomPluginApi, db: CommandCenterDb, task: TaskItem, text: string): Promise<void> {
+async function tellAgent(room: RoomPluginApi, db: ExecutiveCenterDb, task: TaskItem, text: string): Promise<void> {
   if (!task.activeThreadId || db.holdForHandBack(task.id, text)) return;
   await room.sdk.threads
     .send({ threadId: task.activeThreadId, mode: "auto", input: [{ type: "text", text, mentions: [] }] })
@@ -172,7 +172,7 @@ const followNow = (look: ProjectLook): string =>
 /** Whoever builds another screen of the project right now would otherwise finish it in a look of its own. */
 async function tellOtherScreens(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   card: DecisionCard,
   text: string,
   known: readonly string[],
@@ -207,7 +207,7 @@ async function seenBefore(options: readonly DesignOption[], rounds: readonly Dec
  */
 export async function proposeDesigns(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     projectId: string;
     taskId?: string | null;
@@ -357,7 +357,7 @@ export async function proposeDesigns(
  */
 export async function applyDesignChoice(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   card: DecisionCard,
   words: string | null,
   isAnotherAnswer: boolean,
@@ -422,7 +422,7 @@ export async function applyDesignChoice(
  * order he saw, to the agent of the task that asked and to the manager. Only that task goes on by itself and makes
  * new ones if he wants them. The others rest for the next question, or until the manager or the time lets them go on.
  */
-async function passOnHisWords(room: RoomPluginApi, db: CommandCenterDb, answer: ProjectLook, closed: string): Promise<boolean> {
+async function passOnHisWords(room: RoomPluginApi, db: ExecutiveCenterDb, answer: ProjectLook, closed: string): Promise<boolean> {
   const { card } = answer;
   const projectId = card.projectId!;
   restForOther(db, card);
@@ -458,7 +458,7 @@ async function passOnHisWords(room: RoomPluginApi, db: CommandCenterDb, answer: 
 
 /** Only the projects of a night go on without him. */
 /** The owner has not chosen in time, or he sleeps: the recommended look is built, and he can still choose another. */
-export async function goOnWithDesigns(room: RoomPluginApi, db: CommandCenterDb, now = Date.now()): Promise<number> {
+export async function goOnWithDesigns(room: RoomPluginApi, db: ExecutiveCenterDb, now = Date.now()): Promise<number> {
   const say = sayInBoardLanguage(db);
   let moved = 0;
   for (const { id } of db.listOpenDecisions()) {

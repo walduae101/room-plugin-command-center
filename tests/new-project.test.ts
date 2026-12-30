@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import { OwnerError } from "../src/server/board-language";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { CommandTimeoutError, importCommands } from "../src/server/github-import";
 import { createNewProjects } from "../src/server/new-project";
 import { buildLiveSnapshot } from "../src/server/live-board";
@@ -125,7 +125,7 @@ describe("a project out of one line", () => {
       return made;
     };
     const { bb: room, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: parent,
       sdk: {
         hosts: { list: async () => [{ id: "host_1", name: "PC", status: "connected", platform: "win32" }] },
@@ -159,7 +159,7 @@ describe("a project out of one line", () => {
         return answer;
       },
     };
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("en");
     db.syncProjects(projects);
     const added: string[] = [];
@@ -907,7 +907,7 @@ describe("a project out of one line", () => {
     vi.spyOn(os, "homedir").mockReturnValue(b.parent);
     github(withReadme);
     b.projects.length = 0;
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const make = createNewProjects(b.room, db, { isDisposed: () => false, onAdded: () => {} });
     const { results } = await make.importRepos({ repos: [{ fullName: "acme/honey" }] });
     expect(results).toMatchObject([{ status: "imported", targetPath: path.join(b.parent, "Projects", "honey") }]);

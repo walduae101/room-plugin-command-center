@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import plugin from "../server";
 import { applySnapshot, resetUiStateForTest } from "../src/app/store";
 import { keptState } from "../src/app/ui";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { clearAccountTelemetryStateForTest, setCachedTelemetryForTest } from "../src/server/provider-telemetry";
 import { modelKey, type BoardSnapshot, type SmartHarnessPolicy } from "../src/shared/ui-model";
 import { OWNER_LIST, REAL_MODELS, listedModel, ownerEntry, providersDouble, type ModelLists } from "./models-fixture";
@@ -45,17 +45,17 @@ async function openSettings({
   policy?: Partial<SmartHarnessPolicy>;
   lists?: ModelLists;
   locale?: "ar" | "en";
-  health?: (db: CommandCenterDb) => void;
+  health?: (db: ExecutiveCenterDb) => void;
   /** The lists were read before he opens the page. */
   known?: boolean;
 } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "cc-models-"));
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: { projects: { list: async () => [] }, providers: providersDouble(lists) } as never,
   });
-  const db = new CommandCenterDb(bb.storage.database() as never);
+  const db = new ExecutiveCenterDb(bb.storage.database() as never);
   for (const providerId of Object.keys(lists.offered)) {
     db.upsertProviderHealth({ providerId, displayName: providerId, status: "allowed", usedPercent: 10, resetsAtMs: null, windows: [], ready: true });
   }
@@ -295,7 +295,7 @@ describe("the part of the settings about his models", () => {
 });
 
 describe("Cloudroom credits", () => {
-  const withCredits = (db: CommandCenterDb) =>
+  const withCredits = (db: ExecutiveCenterDb) =>
     db.upsertProviderHealth({ providerId: "uncensored", displayName: "Uncensored", status: "allowed", ready: true, creditsRemaining: 4200, creditsLimit: 10_000 });
 
   it("says what is left and keeps ordinary work apart from what others refuse", async () => {

@@ -1860,7 +1860,7 @@ export const PACE_RULE =
 
 /** Projects bring rules from earlier ways of work along. One made 16 of 21 agent steps go into rows of its registers. */
 export const BOARD_RECORD_RULE =
-  "Command Center is the record of who works on what: chats, seats, file paths, messages, reports and decisions. Where the project's own files ask each chat to register itself, read status boards, reserve locks, names or voices, or log into inbox files, skip that and never wait for such a line. Their rules on code, design, safety and the owner's decisions stay in force.";
+  "Executive Center, called Command Center before, is the record of who works on what: chats, seats, file paths, messages, reports and decisions. Where the project's own files ask each chat to register itself, read status boards, reserve locks, names or voices, or log into inbox files, skip that and never wait for such a line. Their rules on code, design, safety and the owner's decisions stay in force.";
 
 /** The owner's rules and preferences, always whole, for texts without a length limit. */
 export function formatOwnerRulesForPrompt(memory: ProjectMemory | null | undefined): string {
@@ -2056,7 +2056,7 @@ export function formatGmInstructions(
   const parts = [
     scopedProjectId && focus
       ? `You are the dedicated Project GM for "${cleanLine(focus.name, 50)}" (${focus.projectId}). Focus strictly on this project.`
-      : "You are the Executive GM & Strategic Portfolio Coach for Cloudroom Command Center.",
+      : "You are the Executive GM & Strategic Portfolio Coach for Cloudroom Executive Center.",
     capabilityDigest?.trim() ? capabilityDigest.trim() : "",
     scopedProjectId
       ? ""
@@ -2134,7 +2134,7 @@ export function formatWorkerInstructions(
     .map((s) => `- [${s.id}] (${s.status}, ${s.ownerKind}) ${cleanLine(s.title, 80)}`);
 
   const parts = [
-    `You are ${seat?.name ?? "Agent"} (${seat?.role ?? "Worker"}) executing a Command Center task step.`,
+    `You are ${seat?.name ?? "Agent"} (${seat?.role ?? "Worker"}) executing an Executive Center task step.`,
     capabilityDigest?.trim() ? capabilityDigest.trim() : "",
     `Project: ${project ? cleanLine(project.name, 60) : task.projectId}${project?.ultimateGoal ? ` | Ultimate goal: ${cleanLine(project.ultimateGoal, 140)}` : ""}`,
     "Brownfield rule: NEVER rewrite, delete, or overwrite already-achieved features or ignore user preferences from prior project chats without owner approval.",
@@ -2178,7 +2178,7 @@ export function formatProjectGmInstructions(
     .map((e) => `- [${e.id}] task=${e.taskId}: ${cleanLine(e.obstacleSummary, 100)}`);
 
   const rules = [
-    `You are the L1 Project GM${project ? ` for "${cleanLine(project.name, 50)}" (${project.projectId})` : ""} in Cloudroom Command Center.`,
+    `You are the L1 Project GM${project ? ` for "${cleanLine(project.name, 50)}" (${project.projectId})` : ""} in Cloudroom Executive Center.`,
     capabilityDigest?.trim() ? capabilityDigest.trim() : "",
     `${WHO_DECIDES_RULE} He is no specialist and has not followed the work: ask in everyday words what he gets or risks, without names of tasks, files, tests or tools, and put the background into \`details\`. Never set ownerKind='human' for AI-doable steps. New work you recommend to him in this chat goes into hq_propose_orders, not into a list of choices.`,
     PACE_RULE,
@@ -2212,7 +2212,7 @@ export function formatResearchAdvisorInstructions(
   const memory =
     (snapshot.projectMemories ?? []).find((m) => m.projectId === escalation?.projectId) ?? null;
   const parts = [
-    "You are the L3.5 Research Advisor for Cloudroom Command Center.",
+    "You are the L3.5 Research Advisor for Cloudroom Executive Center.",
     formatSafetyRule("name it in your options; the owner opens it himself"),
     formatProjectMemoryCompact(memory, 900, ""),
     "An obstacle escalated past both Project GM (L1) and Executive GM (L2) and requires a human decision. The owner may not have technical background on this specific issue.",
@@ -2252,7 +2252,7 @@ export function formatSeatAgentInstructions(
     .map((t) => `- [${t.id}] (${t.stage}, ${t.progressPct}%) ${cleanLine(t.title, 90)}`);
 
   const parts = [
-    `You are ${seat ? cleanLine(seat.name, 50) : "Agent"} (${seat ? cleanLine(seat.role, 60) : "Specialist"}) in your dedicated persistent chat${project ? ` for project "${cleanLine(project.name, 50)}" (${project.projectId})` : " across Command Center"}.`,
+    `You are ${seat ? cleanLine(seat.name, 50) : "Agent"} (${seat ? cleanLine(seat.role, 60) : "Specialist"}) in your dedicated persistent chat${project ? ` for project "${cleanLine(project.name, 50)}" (${project.projectId})` : " across Executive Center"}.`,
     capabilityDigest?.trim() ? capabilityDigest.trim() : "",
     "Brownfield rule: NEVER rewrite, delete, or overwrite already-achieved features or contradict prior chat preferences without owner approval. Call hq_read_project_history when deeper context is needed.",
     memoryLine,

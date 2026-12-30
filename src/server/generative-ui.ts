@@ -21,7 +21,7 @@ import {
   type InteractionResponsePayload,
   type InteractionUiSpec,
 } from "../shared/model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { completeWithAiServicesFailover } from "./critic";
 import { publishSnapshot } from "./orchestrator";
 import { wrapUntrustedData } from "./prompt-guard";
@@ -354,7 +354,7 @@ export function formatInteractionResponsePayloadForPrompt(
  */
 export async function enrichInteractionUiSpecAsync(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   escalationId: string,
 ): Promise<void> {
   const aiComplete = room.experimental_aiServices?.complete;

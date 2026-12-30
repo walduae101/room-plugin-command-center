@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
 import { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { ensureExecutiveGmOpsThread } from "../src/server/orchestrator";
 import { escalateToExecutiveGm } from "../src/server/escalations";
 import {
@@ -26,16 +26,16 @@ import { formatOwnerGateRule, WHO_DECIDES_RULE } from "../src/shared/owner-gates
 import { InteractiveLinkBoundary } from "../src/app/InteractiveThreadChat";
 import { setLocalLocale } from "../src/app/store";
 
-function makePortfolioDb(): CommandCenterDb {
+function makePortfolioDb(): ExecutiveCenterDb {
   const sqlite = new Database(":memory:");
-  const db = new CommandCenterDb(sqlite);
+  const db = new ExecutiveCenterDb(sqlite);
   const names = [
     "Meridian",
     "Sable",
     "Atlas",
     "Tundra",
     "Basil",
-    "CommandCenter",
+    "ExecutiveCenter",
     "Cedar-Board",
     "Copper",
     "FernHill",
@@ -103,7 +103,7 @@ describe("what the Executive GM knows, and his chat inside Cloudroom", () => {
     expect(instructions).toContain("Completed 100%");
     expect(instructions).toContain("Tundra");
     expect(instructions).toContain("No Goal Yet (12)");
-    for (const name of ["Basil", "CommandCenter", "Cedar-Board", "Copper", "FernHill", "Harbor", "Kestrel", "MAPLE", "MarbleDownloader", "SandStone", "Tulip", "island-control"]) {
+    for (const name of ["Basil", "ExecutiveCenter", "Cedar-Board", "Copper", "FernHill", "Harbor", "Kestrel", "MAPLE", "MarbleDownloader", "SandStone", "Tulip", "island-control"]) {
       expect(instructions).toContain(name);
     }
   });

@@ -6,7 +6,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { recordThreadUsageAndCheckBudget } from "../src/server/cost-governor";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { clearInteractionBridgeState, syncThreadPendingInteractions } from "../src/server/interaction-bridge";
 import { buildMorningHandoverReport } from "../src/server/morning-report";
 import { emitRedeemSurplusBannerIfNeeded, setCachedTelemetryForTest } from "../src/server/provider-telemetry";
@@ -201,7 +201,7 @@ describe("when a piece of work was finished", () => {
 
   it("is worked out for work from before: its last approval, else its last report, else its last change", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_a", name: "Alpha" }]);
     const before = (title: string, { approved, reported }: { approved?: number; reported?: number[] }) => {
       const { id } = db.createTask({ projectId: "proj_a", title });
@@ -229,7 +229,7 @@ describe("when a piece of work was finished", () => {
     // The board as the version before left it.
     sqlite.exec("ALTER TABLE tasks DROP COLUMN finished_at");
 
-    const upgraded = new CommandCenterDb(sqlite);
+    const upgraded = new ExecutiveCenterDb(sqlite);
     expect(ids.map((id) => upgraded.getTask(id)!.finishedAt)).toEqual([5000, 4000, 9000, 9000]);
     expect(upgraded.getTask(open.id)!.finishedAt).toBeNull();
     expect(upgraded.getTask(ids[0]!)!.updatedAt).toBe(9000);

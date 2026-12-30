@@ -16,7 +16,7 @@ import { resetAwarenessStoreForTest } from "../src/app/notifications-store";
 import { applySnapshot, getUiState, resetUiStateForTest, setActiveTab, SETTLE_MS } from "../src/app/store";
 import { isolated, keptState } from "../src/app/ui";
 import { recordThreadUsageAndCheckBudget } from "../src/server/cost-governor";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { ownerHoldReason } from "../src/server/orchestrator";
 import { ownerGateReason } from "../src/shared/governance-policy";
 import {
@@ -114,7 +114,7 @@ async function openHome(base: Partial<BoardSnapshot> = {}, rpc: Handlers = {}, s
   const app = await loadPluginApp(() => import("../app"));
   applySnapshot(board(), { source: "rpc" });
   const view = renderSlot(app.navPanels[0]!, { subPath: "" } as never, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     // There is room beside the page for the details of a piece of work.
     experimental_openFixedTab: ({ tabId }) => tabId === "agent-inspector",
     sdk: { threads: { events: { list: (args: ListArgs) => chat.list(args) } } } as never,
@@ -2888,7 +2888,7 @@ describe("what got finished", () => {
         </>
       );
     }
-    const view = renderSlot({ component: Phone }, {}, { pluginId: "command-center" });
+    const view = renderSlot({ component: Phone }, {}, { pluginId: "executive-center" });
     onTestFinished(() => view.lifecycle.unmount());
     const field = () => view.getByRole("searchbox", { name: "Search the results" }) as HTMLInputElement;
     write(field(), "page");
@@ -3359,16 +3359,16 @@ describe("the page at different times", () => {
     const card = () => within(view.getByRole("region", { name: says.needs }));
     expect(view.getAllByRole("heading").map((h) => h.textContent)).toEqual([expect.any(String), "Question 0?", says.projects, says.recent]);
     expect(card().queryByRole("button", { name: says.next })).toBeNull();
-    expect(document.title).toBe("(1) Command Center");
+    expect(document.title).toBe("(1) Executive Center");
 
     await live({ decisions: asked(7) });
     expect(card().getAllByRole("heading").map((h) => h.textContent)).toEqual(["Question 0?"]);
     expect(card().getByText("1/7")).toBeTruthy();
     expect(view.getByRole("region", { name: says.needs }).innerHTML).toContain(says.place);
-    expect(document.title).toBe("(7) Command Center");
+    expect(document.title).toBe("(7) Executive Center");
     await press(/^Blue/);
     expect(card().getByRole("heading").textContent).toBe("Question 1?");
-    expect(document.title).toBe("(6) Command Center");
+    expect(document.title).toBe("(6) Executive Center");
   });
 
   it("counts in the title of the window only what waits for him, and gives the title back", async () => {
@@ -3380,11 +3380,11 @@ describe("the page at different times", () => {
     expect(view.getByRole("button", { name: WORDS.en.decided })).toBeTruthy();
     expect(document.title).toBe("Cloudroom");
     await live({ decisions: asked(2) });
-    expect(document.title).toBe("(2) Command Center");
+    expect(document.title).toBe("(2) Executive Center");
     await live({ decisions: [] });
     expect(document.title).toBe("Cloudroom");
     await live({ decisions: asked(3) });
-    expect(document.title).toBe("(3) Command Center");
+    expect(document.title).toBe("(3) Executive Center");
     view.lifecycle.unmount();
     expect(document.title).toBe("Cloudroom");
   });
@@ -3403,7 +3403,7 @@ describe("a notice", () => {
   /** The part of the plugin that hears the server on every page of Cloudroom. */
   async function openBridge() {
     const app = await loadPluginApp(() => import("../app"));
-    const bridge = renderSlot({ component: app.appOverlays[0]!.component }, {}, { pluginId: "command-center", rpc: {} as never });
+    const bridge = renderSlot({ component: app.appOverlays[0]!.component }, {}, { pluginId: "executive-center", rpc: {} as never });
     const hear = (notice: Heard) =>
       act(async () => {
         await bridge.behavior.emitRealtime("owner-attention", { kind: "approval", projectId: null, projectName: "Shop", taskId: null, reason: "", ...notice });
@@ -3543,7 +3543,7 @@ describe("a notice", () => {
     const [title, more] = shown.mock.calls[0]! as [string, { description: string; action: { label: string; onClick: () => void } }];
     expect([title, more.description, more.action.label]).toEqual(["The cart", WORDS[locale].waits, locale === "ar" ? "افتحه" : "Open it"]);
     act(() => more.action.onClick());
-    expect(bridge.navigateCalls).toMatchObject([{ method: "toPluginPanel", path: "command-center" }]);
+    expect(bridge.navigateCalls).toMatchObject([{ method: "toPluginPanel", path: "executive-center" }]);
 
     const { view } = await openHome({ projects: [shop, blog], tasks, locale });
     expect(within(view.getByRole("region", { name: WORDS[locale].needs })).getByRole("heading").textContent).toBe("The cart");
@@ -3561,7 +3561,7 @@ async function openRealHome(names: readonly string[]) {
     return makeThreadResponse({ id, projectId: chat?.projectId ?? "proj_0", environmentId: `env_${id}`, status: chat?.atWork ? "active" : "idle" } as never);
   };
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       plugins: { list: async () => [] },
@@ -3600,7 +3600,7 @@ async function openRealHome(names: readonly string[]) {
   await plugin(bb);
   leftOvers.push(() => harness.lifecycle.dispose());
   const rpc = harness.behavior.callRpc;
-  const db = new CommandCenterDb(bb.storage.database());
+  const db = new ExecutiveCenterDb(bb.storage.database());
   const load = async () => ((await rpc("getBoardSnapshot", null)) as { snapshot: BoardSnapshot }).snapshot;
   await load();
   await rpc("setLocale", { locale: "en" });
@@ -3624,8 +3624,8 @@ async function openRealHome(names: readonly string[]) {
     open: async () => {
       applySnapshot(await load(), { source: "rpc" });
       const client = new Proxy({} as Handlers, { get: (_none, method: string) => (input: unknown) => rpc(method, input) });
-      bridge = renderSlot({ component: app.appOverlays[0]!.component }, {}, { pluginId: "command-center", rpc: client as never });
-      view = renderSlot(app.navPanels[0]!, { subPath: "" } as never, { pluginId: "command-center", rpc: client as never });
+      bridge = renderSlot({ component: app.appOverlays[0]!.component }, {}, { pluginId: "executive-center", rpc: client as never });
+      view = renderSlot(app.navPanels[0]!, { subPath: "" } as never, { pluginId: "executive-center", rpc: client as never });
       await settle();
     },
     press: async (name: string) => {
@@ -3768,7 +3768,7 @@ describe("the stop and the resume on the real server", () => {
     await waitFor(() => expect(home.atWork()).toEqual([]));
 
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 24 * 60 * 60_000);
-    await home.harness.behavior.runSchedule("command-center-watchdog");
+    await home.harness.behavior.runSchedule("executive-center-watchdog");
     await settle();
     expect(home.project("Beta").pausedByOwner).toBe(true);
     expect(home.atWork()).toEqual([]);

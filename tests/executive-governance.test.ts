@@ -9,7 +9,7 @@ import {
   detectHoldOrIncompleteEvidence,
   humanizeTechnicalText,
 } from "../src/shared/governance-policy";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { evaluateTaskWithCritic } from "../src/server/critic";
 import {
   DEADLOCK_BREAK_COOLDOWN_MS,
@@ -34,7 +34,7 @@ function createTestRoom(opts?: { criticResult?: unknown }) {
   const sent: unknown[] = [];
   const published: Array<{ channel: string; payload: unknown }> = [];
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     realtime: {
       publish: (channel: string, payload: unknown) => {
@@ -157,7 +157,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
   it("normalizes decimal Critic confidence (0.95 -> 95) and auto-approves clean internal tasks", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_p", name: "Orbit", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_p",
@@ -198,7 +198,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
   it("shields HOLD and internal high-risk tasks into GM review instead of bothering owner", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_p",
@@ -286,10 +286,10 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
   it("enforces hard guards on hq_gm_review_task (blocks owner gates & HOLD failures, approves clean internal work)", async () => {
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
     });
     await plugin(bb);
-    new CommandCenterDb(bb.storage.database()).syncProjects([{ id: "proj_alpha", name: "Alpha", kind: "standard" }]);
+    new ExecutiveCenterDb(bb.storage.database()).syncProjects([{ id: "proj_alpha", name: "Alpha", kind: "standard" }]);
 
     await harness.behavior.callRpc("setProjectAutonomy", {
       projectId: "proj_alpha",
@@ -327,7 +327,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       projectId: "proj_alpha",
       signal: new AbortController().signal,
     };
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     for (const id of [internalId, ownerId]) {
       db.addEvidence({ taskId: id, kind: "report", summary: "Built and checked." });
       db.updateTask(id, { stage: "review" }, "owner");
@@ -419,7 +419,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
   it("parks defer_waiting in gm_dependency_hold without kickAutoSwarmQueue loops, auto-clears metadata on exit, and sends cooled-down unblock checks", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_p",
@@ -606,7 +606,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
   it("auto-resolves stale executive_review items in runWatchdogSweep (approve, defer, ask about a device, nudge idle GM)", async () => {
     resetExecutiveReviewCooldownForTest();
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_p", autonomyMode: "full_autonomous", maxAutoRevisions: 2 });
 
@@ -810,7 +810,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
   it("tells the manager twice to free the work behind the owner's question, and never asks him again", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_p", autonomyMode: "full_autonomous", autopilotEnabled: true, ultimateGoal: "Ship Atlas cleanly" });
     const phone = db.createTask({ projectId: "proj_p", title: "Try the sign-in on the phone", useSwarm: false });
@@ -851,7 +851,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
   it("clears stale activeThreadId on backlog transition and during DB startup cleanup", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_p", title: "Atlas worker task" });
 
@@ -864,17 +864,17 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
     // Simulate legacy DB row with stale active_thread_id in backlog
     sqlite.prepare("UPDATE tasks SET stage = 'backlog', active_thread_id = 'thr_legacy' WHERE id = ?").run(task.id);
-    const dbReopened = new CommandCenterDb(sqlite);
+    const dbReopened = new ExecutiveCenterDb(sqlite);
     expect(dbReopened.getTask(task.id)?.activeThreadId).toBeNull();
     sqlite.close();
   });
 
   it("prevents GM from disabling autoAdvancePipeline on autonomous projects via hq_set_project_goal", async () => {
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
     });
     await plugin(bb);
-    new CommandCenterDb(bb.storage.database()).syncProjects([{ id: "proj_alpha", name: "Alpha", kind: "standard" }]);
+    new ExecutiveCenterDb(bb.storage.database()).syncProjects([{ id: "proj_alpha", name: "Alpha", kind: "standard" }]);
     await harness.behavior.callRpc("setProjectAutonomy", {
       projectId: "proj_alpha",
       autonomyMode: "full_autonomous",
@@ -898,7 +898,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
   it("clears stale activeThreadId and dispatches backlog tasks in kickAutoSwarmQueue", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_p",
@@ -927,7 +927,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
   });
 
   it("starts work that only waits for a proof of rights again, with the rule, instead of asking the owner", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     resetDeadlockBreakCooldownForTest(db);
     clearRightsRequestState();
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
@@ -972,7 +972,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
   });
 
   it("a release that is not finished waits for a proof of rights as little as any other work", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     resetDeadlockBreakCooldownForTest(db);
     clearRightsRequestState();
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
@@ -998,7 +998,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     ["with dots", (text: string) => `${text.slice(0, 277).trim()}...`],
     ["without a sign", (text: string) => text.slice(0, 400)],
   ])("a hold that names a contract where the board cut its reason %s is his, and he reads of the contract", async (_how, inShort) => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     resetDeadlockBreakCooldownForTest(db);
     clearRightsRequestState();
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
@@ -1027,7 +1027,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     ["Somebody has to buy the hosting plan for 40 dollars right now, or the game goes offline.", true],
     ["Please confirm that you own the rights to the pictures on Google Play.", false],
   ])("of what the board cut off he reads '%s' beside another matter of his: %s", async (sentence, isRead) => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     resetDeadlockBreakCooldownForTest(db);
     clearRightsRequestState();
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
@@ -1053,7 +1053,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
   it("self-heals autoAdvancePipeline, wakes Executive GM with cooldown, and escalates to human after 2 unaddressed wakes", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     resetDeadlockBreakCooldownForTest(db);
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({

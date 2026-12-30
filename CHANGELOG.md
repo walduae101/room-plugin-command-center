@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.0.0 — 2026-12-30
+
+### What is new for you
+
+- **A new name.** Command Center is now Executive Center, in Arabic المركز التنفيذي. The name, the address on GitHub, the id in Cloudroom and the commands have changed. Everything else works as before.
+- **Your board moves by itself.** Cloudroom cannot rename a plugin with an update. Install Executive Center once from its new address. It brings your projects, results, settings, safety points and the chats of the team, and turns the old plugin off. Your old data stays where it was.
+- `room-cli command-center` is now `room-cli executive-center`.
+
+### ما الجديد لك
+
+<div dir="rtl">
+
+- **اسم جديد.** صار Command Center هو Executive Center، وبالعربية المركز التنفيذي. تغيّر الاسم والعنوان في GitHub والمعرّف في Cloudroom والأوامر، وبقي كل شيء آخر كما كان.
+- **تنتقل لوحتك وحدها.** لا يستطيع Cloudroom تغيير اسم إضافة بتحديث. ثبّت Executive Center مرة واحدة من عنوانها الجديد، فتحضر مشاريعك ونتائجك وإعداداتك ونقاط الأمان ومحادثات الفريق، وتوقف الإضافة القديمة. وتبقى بياناتك القديمة في مكانها.
+- صار الأمر `room-cli command-center` هو `room-cli executive-center`.
+
+</div>
+
+The versions below were published as Command Center.
+
 ## 1.1.0 — 2026-12-30
 
 ### What is new for you

@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { OwnerCards } from "../src/app/OwnerCards";
 import { applySnapshot, resetUiStateForTest, useBoardUi } from "../src/app/store";
 import { keptState } from "../src/app/ui";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { ownerQueue } from "../src/shared/owner-queue";
 import type { BoardLocale, SignInNeeded } from "../src/shared/ui-model";
 
@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 function openCard(signIn: Partial<SignInNeeded> & Pick<SignInNeeded, "kind">, { locale = "en" as BoardLocale, rpc = {} as Handlers } = {}) {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "proj_nova", name: "Nova" }]);
   db.setLocale(locale);
   const task = db.createTask({ projectId: "proj_nova", title: locale === "ar" ? "جلب الملاحظات" : "Bring the notes", ownerKind: "agent" });
@@ -52,7 +52,7 @@ function openCard(signIn: Partial<SignInNeeded> & Pick<SignInNeeded, "kind">, { 
   }
   applySnapshot(db.getSnapshot(), { source: "rpc" });
   const view = renderSlot({ component: Host }, {}, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     rpc: {
       checkSignIns: answer,
       goOnWithoutSignIn: answer,

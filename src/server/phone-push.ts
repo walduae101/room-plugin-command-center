@@ -3,7 +3,7 @@ import { heldKey } from "../shared/held-action";
 import type { OwnerQueueItem } from "../shared/owner-queue";
 import { isBudgetPause, isMergeUnderWay, makeId, type PhonePushSettings } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { BoundedMap } from "./bounded-map";
 import { queueOf } from "./live-board";
 import { redactSensitiveText } from "./redaction";
@@ -87,7 +87,7 @@ function wantsAlert(settings: PhonePushSettings, category: PhonePushCategory): b
   }
 }
 
-function readHeldAlerts(db: CommandCenterDb): HeldAlert[] {
+function readHeldAlerts(db: ExecutiveCenterDb): HeldAlert[] {
   try {
     const stored: unknown = JSON.parse(db.getMeta(HELD_ALERTS_KEY) ?? "[]");
     return Array.isArray(stored) ? (stored as HeldAlert[]) : [];
@@ -96,7 +96,7 @@ function readHeldAlerts(db: CommandCenterDb): HeldAlert[] {
   }
 }
 
-function storeHeldAlerts(db: CommandCenterDb, alerts: HeldAlert[]): void {
+function storeHeldAlerts(db: ExecutiveCenterDb, alerts: HeldAlert[]): void {
   db.setMeta(HELD_ALERTS_KEY, alerts.length > 0 ? JSON.stringify(alerts.slice(-MAX_HELD_ALERTS)) : null);
 }
 
@@ -126,14 +126,14 @@ function cardOf({ kind, id }: PhonePushSubject, waiting: readonly OwnerQueueItem
  * nor when he has just pressed an answer or put it off. `waiting` is what waits for him, for one who has it.
  */
 export const waitsForOwner = (
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   about: PhonePushSubject,
   now = Date.now(),
   waiting = queueOf(db, now).waiting,
 ): boolean => isNews(about) || cardOf(about, waiting) !== undefined;
 
 /** The card or the news that a held alert is about, or null once he need not hear of it. */
-function openSubject(db: CommandCenterDb, alert: HeldAlert, waiting: readonly OwnerQueueItem[]): string | null {
+function openSubject(db: ExecutiveCenterDb, alert: HeldAlert, waiting: readonly OwnerQueueItem[]): string | null {
   const { kind, id } = alert.about;
   if (!isNews(alert.about)) return cardOf(alert.about, waiting)?.key ?? null;
   const open = (projectId: string) => (db.getProject(projectId)?.hidden ? null : subjectKey(alert));
@@ -174,7 +174,7 @@ function listAlerts(alerts: HeldAlert[], total: number): string {
  */
 export async function sendHeldPhoneAlerts(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   now = Date.now(),
 ): Promise<void> {
   const settings = db.getPhonePushSettings();
@@ -228,7 +228,7 @@ export async function sendHeldPhoneAlerts(
 }
 
 /** An alert opens a chat. Without one of its own, that is the owner's with his manager. */
-const forPhone = (db: CommandCenterDb, { category, threadId, title, text }: Omit<HeldAlert, "about">) => ({
+const forPhone = (db: ExecutiveCenterDb, { category, threadId, title, text }: Omit<HeldAlert, "about">) => ({
   category,
   threadId: threadId ?? db.getGmThreadId(),
   title: redactSensitiveText(title).slice(0, TITLE_MAX),
@@ -236,14 +236,14 @@ const forPhone = (db: CommandCenterDb, { category, threadId, title, text }: Omit
 });
 
 /** Keeps an alert for the next look of the watchdog, which sends all that wait in one message. */
-export function holdPhoneAlert(db: CommandCenterDb, alert: HeldAlert): void {
+export function holdPhoneAlert(db: ExecutiveCenterDb, alert: HeldAlert): void {
   const subject = subjectKey(alert);
   const others = readHeldAlerts(db).filter((other) => subjectKey(other) !== subject);
   storeHeldAlerts(db, [...others, { ...forPhone(db, alert), about: alert.about }]);
 }
 
 /**
- * Relays urgent Command Center alerts to paired mobile phones via Cloudroom's official
+ * Relays urgent Executive Center alerts to paired mobile phones via Cloudroom's official
  * `room.sdk.cloudroom.phonePush` API. Respects owner preferences, Quiet Hours, & 60s cooldown.
  * An alert that says what it is about is held during the quiet hours, in that cooldown and when the phone
  * cannot be reached (see `sendHeldPhoneAlerts`); every other one is routine and is not sent then. An alert
@@ -251,7 +251,7 @@ export function holdPhoneAlert(db: CommandCenterDb, alert: HeldAlert): void {
  */
 export async function sendPhonePushAlert(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     category: PhonePushCategory;
     about?: PhonePushSubject;

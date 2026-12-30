@@ -3,7 +3,7 @@ import { fireEvent } from "@testing-library/react";
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   GM_TOOLS_FINGERPRINT,
   PROJECT_GM_TOOLS_FINGERPRINT,
@@ -30,7 +30,7 @@ function makeMockRoom(opts?: {
   const store = new Map(Object.entries(opts?.threads ?? {}));
 
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     realtime: { publish: vi.fn() },
     sdk: {
@@ -70,7 +70,7 @@ function makeMockRoom(opts?: {
 
 describe("GM tool-manifest auto-rotation, stuck research recovery & the details of a task", () => {
   it("rotates stale idle Executive GM thread with handoff and archives old thread, while deferring busy threads", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     db.setGmThreadId("thr_legacy_gm");
     // No fingerprint saved -> stale!
@@ -108,7 +108,7 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & the details 
   });
 
   it("rotates stale hidden L1 operational Project GM thread", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     db.updateProjectProfile({ projectId: "proj_atlas", projectGmOpsThreadId: "thr_old_ops" });
 
@@ -124,7 +124,7 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & the details 
   });
 
   it("recovers stuck researching escalations via fallback after 90s and localizes L2 timeout", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     const task = db.createTask({ projectId: "proj_atlas", title: "Blocked build", ownerKind: "agent" });
@@ -186,7 +186,7 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & the details 
   it("auto-recovers stuck researching escalation via 90s in-process timer and cancels when options arrive", async () => {
     vi.useFakeTimers();
     try {
-      const db = new CommandCenterDb(new Database(":memory:"));
+      const db = new ExecutiveCenterDb(new Database(":memory:"));
       db.setLocale("ar");
       db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
       const t1 = db.createTask({ projectId: "proj_atlas", title: "Device check", ownerKind: "agent" });
@@ -230,7 +230,7 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & the details 
   });
 
   it("the details of a task show committed files under the changed files and say in plain words when there are none", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "proj_atlas", name: "Atlas", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_atlas", title: "Add tabs to the map" });
     const file = { additions: 2, deletions: 0, changeKind: "added", patch: null, truncated: false };
@@ -255,7 +255,7 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & the details 
         { component: TaskDetails },
         { task, seat: null, subtasks: [], evidence: [], pipeline: null, locale },
         {
-          pluginId: "command-center",
+          pluginId: "executive-center",
           rpc: { getTaskEvidenceDetails: () => ({ evidence: [] }), getTaskDiffFiles: () => answer, getTaskDiffFile },
         },
       );
@@ -290,7 +290,7 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & the details 
   });
 
   it("the details of a task say in the owner's language what the project's checks found", () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "proj_atlas", name: "Atlas", kind: "standard" }]);
     const { id } = db.createTask({ projectId: "proj_atlas", title: "Add tabs to the map" });
     const check = (exitCode: number | null) => ({
@@ -328,7 +328,7 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & the details 
         const view = renderSlot(
           { component: TaskDetails },
           { task, project, seat: null, subtasks: [], evidence: [], pipeline: null, locale },
-          { pluginId: "command-center", rpc: { getTaskEvidenceDetails: () => ({ evidence: [] }) } },
+          { pluginId: "executive-center", rpc: { getTaskEvidenceDetails: () => ({ evidence: [] }) } },
         );
         fireEvent.click(view.getByRole("button", { name: locale === "ar" ? "التفاصيل التقنية" : "Technical details" }));
         expect(view.getByText(text)).toBeTruthy();

@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { waitReason } from "../src/server/task-start";
 import { boardSnapshotSchema } from "../src/shared/model";
 import { answerNeedsWords, choiceNeedsWords, choiceStopsWork } from "../src/shared/owner-answer-intent";
@@ -11,7 +11,7 @@ const HOUR = 60 * 60_000;
 const projectId = "proj_nova";
 
 function newBoard() {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: projectId, name: "Nova" }]);
   const task = (title: string) => db.createTask({ projectId, title, ownerKind: "agent" });
   const ask = (prompt: string, more: Partial<Parameters<typeof db.askDecision>[0]> = {}) =>

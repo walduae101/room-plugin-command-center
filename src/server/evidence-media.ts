@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { fileError } from "../shared/file-errors";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { isSafeProjectSvg } from "./project-icons";
 
 export const EVIDENCE_TEXT_MAX_BYTES = 512 * 1024;
@@ -198,7 +198,7 @@ const ALWAYS_SENSITIVE_PATH_SEG_RE =
 const GUI_CLOUDROOM_SEG_RE = /(?:^|\/)\.gui-cloudroom(?:\/|$)/i;
 const GEMINI_SEG_RE = /(?:^|\/)\.gemini(?:\/|$)/i;
 const SAFE_PLUGIN_DATA_RE =
-  /(?:^|\/)\.gui-cloudroom\/plugins\/command-center\/(?:references|browser-evidence|evidence-cache)\/[^/]/i;
+  /(?:^|\/)\.gui-cloudroom\/plugins\/(?:executive|command)-center\/(?:references|browser-evidence|evidence-cache)\/[^/]/i;
 const SAFE_CLOUDROOM_WORKTREE_RE =
   /(?:^|\/)\.gui-cloudroom\/plugins\/environment-git-worktree\/host-data\/worktrees\/[^/]+\/.+/i;
 const SAFE_GEMINI_BRAIN_RE =
@@ -368,7 +368,7 @@ export function isSafeExternalWorkerArtifactPath(
   // Plugin-owned temp subfolder only for general artifacts; general os.tmpdir() only for non-SVG visual media.
   if (isPathInsideRoots(filePath, [os.tmpdir()])) {
     const tmpRel = norm.slice(os.tmpdir().replaceAll("\\", "/").replace(/\/+$/, "").length + 1);
-    if (/^cloudroom-command-center-/i.test(tmpRel)) return true;
+    if (/^cloudroom-(?:executive|command)-center-/i.test(tmpRel)) return true;
     return NON_SVG_VISUAL_MEDIA_EXTENSIONS.has(ext);
   }
   // AppData/Local/*: NEVER allow configs/text/json/logs/svg — ONLY non-SVG visual media outside blocked app/browser/system dirs.
@@ -394,12 +394,12 @@ export function getCachedEvidenceFilePath(
   return path.join(cacheRoot, `evc_${hash}.${ext}`);
 }
 
-export function resolveEvidenceCacheRoot(db: CommandCenterDb): string {
+export function resolveEvidenceCacheRoot(db: ExecutiveCenterDb): string {
   const dbPath = db.getDbFilePath();
   const baseDir =
     dbPath && dbPath !== ":memory:"
       ? path.dirname(path.resolve(dbPath))
-      : path.join(os.tmpdir(), "cloudroom-command-center-evidence-cache");
+      : path.join(os.tmpdir(), "cloudroom-executive-center-evidence-cache");
   return path.join(baseDir, "evidence-cache");
 }
 
@@ -1610,7 +1610,7 @@ export async function resolveAndPreviewChatFile(
       name,
       ext,
       line,
-      mediaUrl: `/api/v1/plugins/command-center/http/evidence-media?path=${encodeURIComponent(real)}`,
+      mediaUrl: `/api/v1/plugins/executive-center/http/evidence-media?path=${encodeURIComponent(real)}`,
     };
   }
 

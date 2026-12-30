@@ -9,7 +9,7 @@ import { saidNo } from "../shared/owner-meaning";
 import type { OwnerDirective } from "../shared/ui-model";
 import { BoundedMap } from "./bounded-map";
 import { completeWithAiServicesFailover, LAST_READER_ANSWERS_WITHIN_MS, READERS_ANSWER_WITHIN_MS } from "./critic";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { formatInteractionResponsePayloadForPrompt } from "./generative-ui";
 import { decisionAnswerIntent, escalationAnswerIntent, pressedToo } from "./owner-answers";
 import { saidInLayout } from "./proof-of-rights";
@@ -93,10 +93,10 @@ const byHimself = (said: Pick<EarlierAnswer, "id" | "taskId" | "at" | "answer" |
 
 /** When he last changed what holds for the whole project. Without it, he did so before the board kept that. */
 const laidDownKey = (projectId: string) => `laid_down_at:${projectId}`;
-export const noteLaidDown = (db: CommandCenterDb, projectId: string): void => db.setMeta(laidDownKey(projectId), String(Date.now()));
+export const noteLaidDown = (db: ExecutiveCenterDb, projectId: string): void => db.setMeta(laidDownKey(projectId), String(Date.now()));
 
 /** What he has laid down for the whole project. It allows nothing: it can only take something from an answer. */
-function laidDown(db: CommandCenterDb, projectId: string): EarlierAnswer[] {
+function laidDown(db: ExecutiveCenterDb, projectId: string): EarlierAnswer[] {
   const at = Number(db.getMeta(laidDownKey(projectId)) ?? 0);
   const always = (id: string, text: string | undefined, note: string): EarlierAnswer[] =>
     text?.trim() ? [{ ...byHimself({ id, taskId: null, at, answer: text.trim(), isCut: false }, ""), notes: [note], isAlways: true }] : [];
@@ -120,7 +120,7 @@ function laidDown(db: CommandCenterDb, projectId: string): EarlierAnswer[] {
  * he wrote to other work, and what he wrote in the chats, and at the end what holds for the whole project. What the
  * team has chosen for him is not in it.
  */
-export function hisWords(db: CommandCenterDb, projectId: string, now = Date.now()): EarlierAnswer[] {
+export function hisWords(db: ExecutiveCenterDb, projectId: string, now = Date.now()): EarlierAnswer[] {
   const heard = new Set<string>();
   const work = db.listWorkAgreedBefore(projectId);
   const titleOf = (taskId: string | null) => {
@@ -203,7 +203,7 @@ export function hisWords(db: CommandCenterDb, projectId: string, now = Date.now(
   return [...[...words, ...written].sort((a, b) => b.at - a.at), ...laidDown(db, projectId)];
 }
 
-function reportedSince(db: CommandCenterDb, taskId: string | null, at: number): EarlierAnswer["since"] {
+function reportedSince(db: ExecutiveCenterDb, taskId: string | null, at: number): EarlierAnswer["since"] {
   const task = taskId ? db.getTask(taskId) : null;
   const reports = task ? db.listReports(task.id).filter(({ createdAt }) => createdAt > at) : [];
   return task && reports.length > 0
@@ -212,7 +212,7 @@ function reportedSince(db: CommandCenterDb, taskId: string | null, at: number): 
 }
 
 /** His answers to questions of the team, the newest first. */
-export const earlierAnswers = (db: CommandCenterDb, projectId: string, now = Date.now()): EarlierAnswer[] =>
+export const earlierAnswers = (db: ExecutiveCenterDb, projectId: string, now = Date.now()): EarlierAnswer[] =>
   hisWords(db, projectId, now).filter(({ question }) => question !== "");
 
 const CUT = "His words went on, and the rest is not here: whatever depends on it is new to him.";
@@ -306,7 +306,7 @@ export const clearEarlierAnswerState = () => {
 
 async function readOnce(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   answers: readonly EarlierAnswer[],
   matter: NewMatter,
   before?: { of?: string },
@@ -339,7 +339,7 @@ async function readOnce(
 /** Two models have to name the same answer: one alone that is wrong would keep a decision from him. */
 async function readTwice(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   answers: readonly EarlierAnswer[],
   matter: NewMatter,
   before?: FirstReading,
@@ -356,7 +356,7 @@ async function readTwice(
 /** Whether he has settled a matter before. `null` when nobody could read it: then he is asked, as if there were no earlier answer. */
 async function settledBefore(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   answers: readonly EarlierAnswer[],
   matter: NewMatter,
 ): Promise<Reading | null> {
@@ -420,7 +420,7 @@ export type Settled = { matter: string; answerId: string; words: string; holdsFo
 const stateOf = (words: readonly EarlierAnswer[]) => JSON.stringify(words.map(({ id, at, answer, isNo }) => [id, at, answer, isNo]));
 
 /** Looks in what he has said for what is about to be put before him. */
-export async function readForEarlierAnswer(room: RoomPluginApi, db: CommandCenterDb, matter: NewMatter): Promise<Settled | null> {
+export async function readForEarlierAnswer(room: RoomPluginApi, db: ExecutiveCenterDb, matter: NewMatter): Promise<Settled | null> {
   const words = hisWords(db, matter.projectId);
   // Without an answer of his there is nothing that could settle a question of the team.
   if (!words.some(({ question }) => question !== "")) return null;
@@ -456,7 +456,7 @@ const SENT_BACK_KEY = "questions_sent_back";
 type SentBack = Record<string, { count: number; at: number }>;
 
 /** Kept on the board: its manager may bring a question back hours later, or after a restart. */
-function readSentBack(db: CommandCenterDb): SentBack {
+function readSentBack(db: ExecutiveCenterDb): SentBack {
   try {
     const kept = JSON.parse(db.getMeta(SENT_BACK_KEY) ?? "{}") as SentBack;
     return Object.fromEntries(Object.entries(kept).filter(([, { at }]) => Date.now() - at < ANSWERS_COUNT_FOR_MS));
@@ -466,7 +466,7 @@ function readSentBack(db: CommandCenterDb): SentBack {
 }
 
 /** What a manager reads whose question he has settled before, or `null` when it has come back often enough. */
-export function sendBackAnswered(db: CommandCenterDb, { matter, words, holdsFor }: Settled, gate: OwnerGateCategory): string | null {
+export function sendBackAnswered(db: ExecutiveCenterDb, { matter, words, holdsFor }: Settled, gate: OwnerGateCategory): string | null {
   if (!holdsFor(gate)) return null;
   const { [matter]: last, ...others } = readSentBack(db);
   const count = (last?.count ?? 0) + 1;
@@ -483,7 +483,7 @@ const ALWAYS_ASKED: ReadonlySet<OwnerGateCategory> = new Set(["final_launch_sign
  * The answers that can stand for his approval of finished work: a yes about the same kind of decision or asked about
  * this very work, and no later word of his on it.
  */
-function approvals(db: CommandCenterDb, task: TaskItem, words: readonly EarlierAnswer[]): EarlierAnswer[] {
+function approvals(db: ExecutiveCenterDb, task: TaskItem, words: readonly EarlierAnswer[]): EarlierAnswer[] {
   const { category } = classifyOwnerBusinessGate(task);
   if (ALWAYS_ASKED.has(category)) return [];
   const [later] = db.listOwnerDirectives({ taskId: task.id, kinds: HIS_LATER_WORD, limit: 1 });
@@ -498,7 +498,7 @@ function approvals(db: CommandCenterDb, task: TaskItem, words: readonly EarlierA
 }
 
 /** He is just answering this work or has put it off: it stays with him. */
-const isInHisHands = (db: CommandCenterDb, taskId: string): boolean =>
+const isInHisHands = (db: ExecutiveCenterDb, taskId: string): boolean =>
   Boolean(db.putOffUntil(taskId)) || db.listHeldActions().some((act) => act.key === heldKey.review(taskId));
 
 /** This work does not count as another one for which the answer has stood already. */
@@ -517,11 +517,11 @@ const newestOffer = (offers: readonly EarlierAnswer[]) => (offers[0] ? `${offers
 
 /** So long after his last word all that he has said is read once more. Several messages in a row cost one reading. */
 const HE_IS_QUIET_AFTER_MS = 5 * MINUTE;
-export const isStillTalking = (db: CommandCenterDb, projectId: string): boolean =>
+export const isStillTalking = (db: ExecutiveCenterDb, projectId: string): boolean =>
   db.isOwnerPressing(projectId) || Date.now() - dated(hisWords(db, projectId)) < HE_IS_QUIET_AFTER_MS;
 
 /** The answer in which he has agreed to exactly this finished work, as long as the work and all that he has said stay as they were read. */
-export function agreedBefore(db: CommandCenterDb, task: TaskItem): EarlierAnswer | null {
+export function agreedBefore(db: ExecutiveCenterDb, task: TaskItem): EarlierAnswer | null {
   const { agreed } = db.getTaskReviewState(task.id);
   if (!agreed?.by || agreed.submission !== db.getSubmission(task.id).key || isInHisHands(db, task.id) || db.isOwnerPressing(task.projectId)) return null;
   const words = hisWords(db, task.projectId);
@@ -531,22 +531,22 @@ export function agreedBefore(db: CommandCenterDb, task: TaskItem): EarlierAnswer
 }
 
 /** He had agreed to this submission, and has said something since: it has to be read again before a manager decides it. */
-export const hasLostAgreement = (db: CommandCenterDb, task: TaskItem): boolean => {
+export const hasLostAgreement = (db: ExecutiveCenterDb, task: TaskItem): boolean => {
   const { agreed } = db.getTaskReviewState(task.id);
   return Boolean(agreed?.by) && agreed!.submission === db.getSubmission(task.id).key && agreedBefore(db, task) === null;
 };
 
 /** For work whose lost agreement could not be read again, or that he has not agreed to any more: from now on it is like any other. */
-export const forgetAgreement = (db: CommandCenterDb, taskId: string): void => void db.updateTaskReviewState(taskId, { agreed: null });
+export const forgetAgreement = (db: ExecutiveCenterDb, taskId: string): void => void db.updateTaskReviewState(taskId, { agreed: null });
 
 /** A manager has put exactly this submission before him, or he has put it off himself. */
-export const isLeftToHim = (db: CommandCenterDb, task: TaskItem): boolean => {
+export const isLeftToHim = (db: ExecutiveCenterDb, task: TaskItem): boolean => {
   const { agreed } = db.getTaskReviewState(task.id);
   return agreed?.newest === null && agreed.submission === db.getSubmission(task.id).key;
 };
 
 /** Whether finished work has to be compared with his answers. What he is just answering or has put off stays with him. */
-export function isAgreementUnread(db: CommandCenterDb, task: TaskItem): boolean {
+export function isAgreementUnread(db: ExecutiveCenterDb, task: TaskItem): boolean {
   if (task.stage !== "review" || !classifyOwnerBusinessGate(task).requiresOwner || isInHisHands(db, task.id) || isLeftToHim(db, task)) return false;
   if (db.findOpenEscalationByTask(task.id)?.level === "human") return false;
   const words = hisWords(db, task.projectId);
@@ -574,7 +574,7 @@ const reported = (reports: readonly EvidenceItem[]) =>
  * anything since, otherwise when there is another answer.
  * `verdict`: what the reviewer has just said, before it is stored.
  */
-export async function readForAgreement(room: RoomPluginApi, db: CommandCenterDb, taskId: string, verdict?: string): Promise<void> {
+export async function readForAgreement(room: RoomPluginApi, db: ExecutiveCenterDb, taskId: string, verdict?: string): Promise<void> {
   const task = db.getTask(taskId);
   if (!task || !isAgreementUnread(db, task)) return;
   const words = hisWords(db, task.projectId).map((said) => forWork(task, said));
@@ -612,7 +612,7 @@ export async function readForAgreement(room: RoomPluginApi, db: CommandCenterDb,
 }
 
 /** A manager puts the finished work before him, or he wants to see it later: from now on it waits for him, whatever he has said before. */
-export function leaveAgreementToHim(db: CommandCenterDb, task: TaskItem): void {
+export function leaveAgreementToHim(db: ExecutiveCenterDb, task: TaskItem): void {
   db.updateTaskReviewState(task.id, { agreed: { submission: db.getSubmission(task.id).key, newest: null, by: null, at: 0 } });
 }
 

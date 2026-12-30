@@ -173,11 +173,11 @@ describe("the limiter", () => {
   });
 });
 
-describe("the limit in Command Center", () => {
+describe("the limit in Executive Center", () => {
   async function board() {
     let threads = 0;
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       sdk: {
         projects: { list: async () => [{ id: "proj_alpha", name: "Alpha", kind: "standard" }] },
         threads: {
@@ -224,7 +224,7 @@ describe("the limit in Command Center", () => {
     state.look = calm;
     state.now += 120_000;
     await limiter.check();
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect((await task.now()).stage).toBe("doing");
   });
 });
@@ -325,7 +325,7 @@ console.log("server " + server.pid + " host " + host.pid + ".");`,
   });
 });
 
-describe.skipIf(process.platform !== "win32")("the tests of a project that Command Center starts itself", () => {
+describe.skipIf(process.platform !== "win32")("the tests of a project that Executive Center starts itself", () => {
   let folder = "";
   const script = (code: string) => {
     writeFileSync(path.join(folder, "package.json"), JSON.stringify({ scripts: { test: "node check.cjs" } }));

@@ -9,7 +9,7 @@ import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudr
 import plugin from "../server";
 import type { BoardSnapshot, ProjectReferenceImage } from "../src/shared/model";
 import { recordThreadUsageAndCheckBudget } from "../src/server/cost-governor";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   bootstrapGoalPlan,
   enhanceGoalWithAi,
@@ -120,7 +120,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     };
 
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         hosts: {
@@ -252,7 +252,7 @@ describe("Universal references, dynamic goal planning & project management", () 
       meanwhile?.();
       const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + UNDO_MS + 2_000);
       try {
-        await harness.behavior.runSchedule("command-center-watchdog");
+        await harness.behavior.runSchedule("executive-center-watchdog");
       } finally {
         later.mockRestore();
       }
@@ -337,7 +337,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     expect(noteRes.reference.kind).toBe("note");
 
     // A row of an older version, which linked a file where it lies.
-    const linked = new CommandCenterDb(bb.storage.database() as never).addProjectReferenceImage({
+    const linked = new ExecutiveCenterDb(bb.storage.database() as never).addProjectReferenceImage({
       projectId: "proj_atlas",
       kind: "document",
       label: "Local Spec",
@@ -395,7 +395,7 @@ describe("Universal references, dynamic goal planning & project management", () 
   });
 
   it("enhances goals & generates milestone/task/subtask plans with AI and structured fallback", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "proj_alpha", name: "Alpha" }]);
 
     // Mocked AI room
@@ -447,7 +447,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     expect(planRes.createdSubtasks).toBe(2);
 
     // Fallback when AI is unavailable
-    const dbFallback = new CommandCenterDb(new Database(":memory:"));
+    const dbFallback = new ExecutiveCenterDb(new Database(":memory:"));
     dbFallback.syncProjects([{ id: "proj_fb", name: "Nova" }]);
     const noAiRoom = { log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } };
     const enhFb = await enhanceGoalWithAi(noAiRoom as never, dbFallback, {
@@ -468,7 +468,7 @@ describe("Universal references, dynamic goal planning & project management", () 
   });
 
   it("words a goal anew when he asks for it, however clear it is", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "proj_alpha", name: "Alpha" }]);
     const enhancedGoal = "Objective: a shop for honey.";
     const complete = vi.fn(async (_: { prompt: string }) => ({ alreadyClear: true, enhancedGoal, highlights: [] }));
@@ -894,7 +894,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     expect((await plan(nova.projectId)).intakeStatus).toBe("studying");
 
     // Planning takes minutes. Neither the watchdog nor an impatient click makes a second plan.
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     const click = rpc("startGoalAutopilot", { projectId: nova.projectId });
     answerAi();
     await click;
@@ -902,8 +902,8 @@ describe("Universal references, dynamic goal planning & project management", () 
     const planned = await plan(nova.projectId);
     expect(planned.tasks).toBeGreaterThan(0);
 
-    await harness.behavior.runSchedule("command-center-watchdog");
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(intakes).toHaveLength(1);
     expect((await plan(nova.projectId)).tasks).toBe(planned.tasks);
 
@@ -913,7 +913,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     await soon(async () =>
       expect((await board()).decisions.map((d) => d.projectId)).toContain(mystery.projectId),
     );
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(await plan(mystery.projectId)).toEqual({ intakeStatus: "awaiting_answers", tasks: 0 });
     expect(intakes).toHaveLength(1);
     // His «start» for a new project is his yes to its plan, also where he is asked before every task.
@@ -932,7 +932,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     await soon(async () => expect(await asked()).toEqual([projectId]));
     await rpc("updateProjectProfile", { projectId, ultimateGoal: "Make it a quiz" });
     expect(await asked()).toEqual([]);
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     await soon(() => expect(intakes).toHaveLength(1));
     expect(intakes[0]).toContain("Make it a quiz");
     expect((await plan(projectId)).tasks).toBeGreaterThan(0);
@@ -956,9 +956,9 @@ describe("Universal references, dynamic goal planning & project management", () 
       await later("Launch Nova", "supervised"),
       await later("", "full_autonomous"),
     ];
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     await soon(() => expect(intakes).toHaveLength(1));
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(intakes).toHaveLength(1);
     expect(intakes[0]).toContain(selfDriving);
     expect((await plan(selfDriving)).tasks).toBeGreaterThan(0);
@@ -1004,7 +1004,7 @@ describe("Universal references, dynamic goal planning & project management", () 
   it("keeps to the limit of the day when he saves a goal, and plans as soon as work goes on", async () => {
     const { bb, harness, rpc, board, plan, create, intakes, answerAi } = await setupPlanning();
     answerAi();
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     const { projectId } = await create({ ultimateGoal: "Launch Nova", autonomyMode: "autopilot_gated" });
     await soon(() => expect(intakes).toHaveLength(1));
     await rpc("updateProjectBudgetPolicy", { projectId, budgetPolicy: { dailyTokenLimit: 1000, hardPauseOnCap: true } });
@@ -1015,7 +1015,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     await rpc("updateProjectProfile", { projectId, ultimateGoal: "Launch Nova with a shop" });
     const saved = (await rpc("startGoalAutopilot", { projectId })) as SnapshotRpcResult & { status: string };
     expect(saved.status).toBe("waits");
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     // The goal is kept, and neither the pause nor the limit gives way to it.
     expect(await now()).toMatchObject({ pausedByOwner: true, pauseReason: "budget", ultimateGoal: "Launch Nova with a shop" });
     expect((await now()).budgetPolicy?.resumedOn).toBeUndefined();
@@ -1024,11 +1024,11 @@ describe("Universal references, dynamic goal planning & project management", () 
     // He says himself that it goes on today, and the page learns that the limit is lifted.
     await rpc("pauseOrResumeProject", { projectId, paused: false });
     expect((await now()).budgetPolicy?.resumedOn).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     await soon(() => expect(intakes).toHaveLength(2));
     expect(intakes[1]).toContain("Launch Nova with a shop");
     await soon(async () => expect((await plan(projectId)).intakeStatus).not.toBe("idle"));
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(intakes).toHaveLength(2);
   });
 
@@ -1061,10 +1061,10 @@ describe("Universal references, dynamic goal planning & project management", () 
 
     // Resumed, it gets the plan it was promised, but a plan that failed is not tried every minute.
     await rpc("pauseOrResumeProject", { projectId: paused.projectId, paused: false });
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(intakes).toEqual([]);
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60_000);
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     vi.restoreAllMocks();
     await soon(() => expect(intakes).toHaveLength(1));
     expect((await plan(paused.projectId)).tasks).toBeGreaterThan(0);
@@ -1075,7 +1075,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     const intakes: string[] = [];
     const startPlugin = async (complete: () => Promise<unknown>) => {
       const { bb, harness } = createFakePluginHost({
-        pluginId: "command-center",
+        pluginId: "executive-center",
         sdk: {
           projects: { list: async () => [{ id: "proj_nova", name: "Nova", kind: "standard" }] },
           threads: {
@@ -1089,7 +1089,7 @@ describe("Universal references, dynamic goal planning & project management", () 
       });
       Object.assign(bb, { experimental_aiServices: { complete } });
       disposers.push(() => harness.lifecycle.dispose());
-      return { room: bb, db: new CommandCenterDb(file) };
+      return { room: bb, db: new ExecutiveCenterDb(file) };
     };
     const before = await startPlugin(() => new Promise(() => undefined));
     before.db.syncProjects([{ id: "proj_nova", name: "Nova" }]);
@@ -1133,7 +1133,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     Object.assign(bb, { experimental_aiServices: { complete } });
     const { snapshot } = (await after.behavior.callRpc("getBoardSnapshot", null)) as SnapshotRpcResult;
     expect(snapshot.projects.find((p) => p.projectId === projectId)?.ultimateGoal).toBe("");
-    await after.behavior.runSchedule("command-center-watchdog");
+    await after.behavior.runSchedule("executive-center-watchdog");
     await soon(async () => {
       const { snapshot: now } = (await after.behavior.callRpc("getBoardSnapshot", null)) as SnapshotRpcResult;
       expect(now.projects.find((p) => p.projectId === projectId)?.ultimateGoal).toBe(goal);
@@ -1246,7 +1246,7 @@ describe("Universal references, dynamic goal planning & project management", () 
           targetProjectId: "proj_atlas",
           mergeGoals: false,
         });
-        await harness.behavior.runSchedule("command-center-watchdog");
+        await harness.behavior.runSchedule("executive-center-watchdog");
       },
     ],
   ] as Array<[string, (env: CompletedProject) => Promise<unknown>]>)(
@@ -1438,11 +1438,11 @@ describe("Universal references, dynamic goal planning & project management", () 
     expect(hidden.stoppedAgents).toBe(1);
     expect(await atlas()).toMatchObject({ hidden: true, pausedByOwner: true, pauseReason: "hidden" });
 
-    await harness.behavior.runSchedule("command-center-watchdog");
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     // "Resume all" means the projects the owner can see.
     await rpc("pauseOrResumeProject", { projectId: null, paused: false });
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(spawned).toEqual(["thr_w1"]);
     const snap = await board();
     expect(snap.projects.find((p) => p.projectId === "proj_atlas")).toMatchObject({
@@ -1457,7 +1457,7 @@ describe("Universal references, dynamic goal planning & project management", () 
       activeThreadId: null,
       environmentId: "env_thr_w1",
     });
-    const note = new CommandCenterDb(bb.storage.database()).getTask(runningId)!.handoffPackets!.at(-1)!;
+    const note = new ExecutiveCenterDb(bb.storage.database()).getTask(runningId)!.handoffPackets!.at(-1)!;
     expect(note.summary).toMatch(/was stopped before it finished/);
     // It is recorded as a hide with what was really stopped, not as an owner order about the work.
     const log = snap.activity.filter((a) => a.projectId === "proj_atlas");
@@ -1473,11 +1473,11 @@ describe("Universal references, dynamic goal planning & project management", () 
       pausedByOwner: true,
       pauseReason: "hidden",
     });
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(spawned).toEqual(["thr_w1"]);
 
     await rpc("pauseOrResumeProject", { projectId: "proj_atlas", paused: false });
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(spawned.length).toBeGreaterThan(1);
     expect(await atlas()).toMatchObject({ pausedByOwner: false, pauseReason: "owner" });
   });
@@ -1570,13 +1570,13 @@ describe("Universal references, dynamic goal planning & project management", () 
 
   it("pauses the projects that an earlier version hid without pausing", () => {
     const file = new Database(":memory:");
-    const db = new CommandCenterDb(file);
+    const db = new ExecutiveCenterDb(file);
     db.syncProjects([
       { id: "proj_old", name: "Old" },
       { id: "proj_open", name: "Open" },
     ]);
     file.exec("UPDATE project_profiles SET hidden = 1 WHERE project_id = 'proj_old'");
-    const reopened = new CommandCenterDb(file);
+    const reopened = new ExecutiveCenterDb(file);
     expect(reopened.getProject("proj_old")).toMatchObject({
       pausedByOwner: true,
       pauseReason: "hidden",
@@ -1665,9 +1665,9 @@ describe("Universal references, dynamic goal planning & project management", () 
       });
     });
 
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     await rpc("pauseOrResumeProject", { projectId: null, paused: false });
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(spawned).toEqual(["thr_w1"]);
     const snap = await board();
     expect(snap.focusedProjectId).toBeNull();
@@ -1692,7 +1692,7 @@ describe("Universal references, dynamic goal planning & project management", () 
     projectStore.delete("proj_atlas");
     const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
     try {
-      await harness.behavior.runSchedule("command-center-watchdog");
+      await harness.behavior.runSchedule("executive-center-watchdog");
       await soon(async () => {
         expect(await atlas()).toMatchObject({ hidden: true, pauseReason: "removed" });
       });

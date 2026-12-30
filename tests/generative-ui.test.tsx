@@ -13,7 +13,7 @@ import {
   sanitizeInteractionUiSpec,
 } from "../src/shared/model";
 import { isSafeMcpCustomUrl } from "../src/server/capability-registry";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   enrichInteractionUiSpecAsync,
   formatInteractionResponsePayloadForPrompt,
@@ -341,9 +341,9 @@ describe("Declarative Generative UI & UX Upgrades", () => {
     const html = renderToStaticMarkup(
       React.createElement(GenerativeInteractionRenderer, { spec, locale: "en" }),
     );
-    expect(html).toContain("/api/v1/plugins/command-center/http/preview-image?path=");
+    expect(html).toContain("/api/v1/plugins/executive-center/http/preview-image?path=");
     expect(html).toContain(encodeURIComponent("C:\\projects\\demo\\calm.png"));
-    expect(html).not.toContain("command-center/preview-image");
+    expect(html).not.toContain("executive-center/preview-image");
   });
 
   it("formats structured InteractionResponsePayload safely", () => {
@@ -408,7 +408,7 @@ describe("Declarative Generative UI & UX Upgrades", () => {
     }) as never;
 
   const boardWithEscalation = () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "proj_a", name: "Shop", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_a", title: "Sales report" });
     const { id } = db.createEscalation({

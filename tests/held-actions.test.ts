@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import { OwnerError } from "../src/server/board-language";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { createHeldActions, type OwnerAct } from "../src/server/held-actions";
 import { delegateTaskToExecutiveGm, publishSnapshot, startOrQueueTask, stopTaskAgent } from "../src/server/orchestrator";
 import { askFinalApproval, proposeCompletion } from "../src/server/final-approval";
@@ -44,7 +44,7 @@ function newBoard() {
   const stop = vi.fn(async (_: { threadId: string }) => ({ ok: true }));
   const spawned = vi.fn(async (_: unknown) => makeThreadResponse({ id: "thr_new", projectId }));
   const { bb: room } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     sdk: {
       threads: {
         spawn: spawned,
@@ -58,7 +58,7 @@ function newBoard() {
     } as never,
   });
   const sqlite = new Database(":memory:");
-  const db = new CommandCenterDb(sqlite);
+  const db = new ExecutiveCenterDb(sqlite);
   db.setLocale("en");
   db.syncProjects([{ id: projectId, name: "Nova" }]);
   db.updateProjectProfile({ projectId, gmThreadId: "thr_gm" });
@@ -96,9 +96,9 @@ type Case = {
   after: () => void | Promise<void>;
 };
 
-const ask = (db: CommandCenterDb, prompt = "Which colour?") =>
+const ask = (db: ExecutiveCenterDb, prompt = "Which colour?") =>
   db.askDecision({ projectId, taskId: null, prompt, choices: ["Blue", "Red"], blocking: true });
-const agentTask = (db: CommandCenterDb, title: string) => db.createTask({ projectId, title, ownerKind: "agent" });
+const agentTask = (db: ExecutiveCenterDb, title: string) => db.createTask({ projectId, title, ownerKind: "agent" });
 const saidToTeam = ({ sent }: Board) => JSON.stringify(sent.mock.calls);
 
 /** Every press that waits: what it does, and the board before and after. */
@@ -1052,7 +1052,7 @@ const upload = { title: "Upload the pictures to the storage", ownerKind: "human"
 const named = (title: string) => `\u2068${title}\u2069`;
 
 /** A task, or work of his own, with these steps. */
-function work(b: Board, ownerKind: "agent" | "human", steps: readonly Omit<Parameters<CommandCenterDb["createSubtask"]>[0], "taskId">[]) {
+function work(b: Board, ownerKind: "agent" | "human", steps: readonly Omit<Parameters<ExecutiveCenterDb["createSubtask"]>[0], "taskId">[]) {
   const task = b.db.createTask({ projectId, title: "Bring the app into the store", ownerKind });
   const ids = steps.map((step) => b.db.createSubtask({ taskId: task.id, ...step }).id);
   const handOver = async () => {

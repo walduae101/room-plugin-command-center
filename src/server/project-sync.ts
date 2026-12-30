@@ -1,7 +1,7 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { ProjectProfile } from "../shared/model";
 import { sayInBoardLanguage } from "./board-language";
-import type { CloudroomProjectRow, CommandCenterDb } from "./db";
+import type { CloudroomProjectRow, ExecutiveCenterDb } from "./db";
 import { pauseHiddenProject, publishSnapshot, stopProjectAgents } from "./orchestrator";
 import { redactError } from "./redaction";
 
@@ -60,7 +60,7 @@ function listState(projects: ProjectProfile[]): string {
  */
 async function reconcileProjects(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts: ProjectSyncOptions,
 ): Promise<number | null> {
   for (let read = 0; read < MAX_READS; read += 1) {
@@ -168,7 +168,7 @@ async function reconcileProjects(
 /** Keeps the board's project list the same as Cloudroom's: at start, on every change, and on demand. */
 export function createProjectSync(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts: ProjectSyncOptions,
 ) {
   let running: Promise<number | null> | null = null;

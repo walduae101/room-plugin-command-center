@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   createProjectSafetyCheckpoint,
   readProjectChatHistoryForTool,
@@ -64,7 +64,7 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
 
   it("syncs project memory from prior chats, promptHistory, git log, and docs, redacts secrets, caches fingerprint, and preserves pinned rules", async () => {
     const repoDir = makeTempGitRepo();
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("en");
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     db.updateProjectProfile({ projectId: "proj_atlas", sourcePath: repoDir });
@@ -165,7 +165,7 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
     const repoDir = makeTempGitRepo();
     fs.writeFileSync(path.join(repoDir, "README.md"), "# Atlas App\nDirty user edit\n", "utf8");
 
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     db.updateProjectProfile({ projectId: "proj_atlas", sourcePath: repoDir });
     const room = {
@@ -175,9 +175,9 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
 
     const res = await createProjectSafetyCheckpoint(room as never, db, "proj_atlas", "test_guard");
     expect(res.ok).toBe(true);
-    expect(res.checkpointRef).toMatch(/^refs\/command-center\/checkpoints\//);
+    expect(res.checkpointRef).toMatch(/^refs\/executive-center\/checkpoints\//);
     expect(res.dirtyFileCount).toBeGreaterThanOrEqual(1);
-    expect(res.dirtyCheckpointRef).toMatch(/^refs\/command-center\/dirty-checkpoints\//);
+    expect(res.dirtyCheckpointRef).toMatch(/^refs\/executive-center\/dirty-checkpoints\//);
     // Working tree MUST remain completely untouched!
     expect(fs.readFileSync(path.join(repoDir, "README.md"), "utf8")).toContain("Dirty user edit");
     // No branches or tags polluted
@@ -224,7 +224,7 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
         ),
       },
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         openUrl: () => true,
         openFilePreview: () => false,
         openFileExternally: () => false,
@@ -278,7 +278,7 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
       ],
       gitHeadSha: "abcdef1234567890",
       gitBranch: "main",
-      checkpointRef: "refs/command-center/checkpoints/20261227-010000",
+      checkpointRef: "refs/executive-center/checkpoints/20261227-010000",
       checkpointSha: "abcdef1234567890",
       checkpointCreatedAt: Date.now(),
       sourceFingerprint: "fp_1",
@@ -290,7 +290,7 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
       { component: ProjectMemoryPanel },
       { projectId: "proj_atlas", memory, locale: "ar" },
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         rpc: {
           updateProjectMemoryRules: (input: unknown) => {
             const p = input as { pinnedOwnerRules: string };
@@ -368,9 +368,9 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
       doNotBreak: ["لا تنشر للعامة قبل موافقة المالك.", "شغّل `npm run check:project` قبل كل تغيير."],
       architectureNotes: ["يجب قراءة `.gm/state.json` عند البدء."],
     };
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const memory = { ...db.updateProjectMemoryPinnedRules("proj_atlas", ""), ...lists };
-    const page = renderSlot({ component: ProjectMemoryPanel }, { projectId: "proj_atlas", memory, locale }, { pluginId: "command-center" });
+    const page = renderSlot({ component: ProjectMemoryPanel }, { projectId: "proj_atlas", memory, locale }, { pluginId: "executive-center" });
     fireEvent.click(page.getByRole("button", { name: ar ? /^محادثاتك السابقة/ : /^Your earlier chats/ }));
     const linesOf = (name: string, i = 0) => [...page.getAllByRole("group", { name })[i]!.querySelectorAll("li")].map((li) => [...li.children].map((part) => part.textContent).join(" | ").replaceAll("\u2068", "").replaceAll("\u2069", ""));
     // His words stand in their own direction behind the word that leads to them: Arabic with a name in Latin letters stays in order.
@@ -440,7 +440,7 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
     const view = renderSlot(
       { component: Page },
       {},
-      { pluginId: "command-center", rpc: { deleteProjectLesson: answer("delete"), addProjectLesson: answer("add"), toggleProjectLessonPin: answer("pin") } },
+      { pluginId: "executive-center", rpc: { deleteProjectLesson: answer("delete"), addProjectLesson: answer("add"), toggleProjectLessonPin: answer("pin") } },
     );
     const text = () => view.container.textContent!;
     expect(text()).not.toContain("Mistake");
@@ -472,11 +472,11 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
     const view = renderSlot(
       { component: ProjectMemoryPanel },
       { projectId: "proj_atlas", memory: null, locale: "en" },
-      { pluginId: "command-center" },
+      { pluginId: "executive-center" },
     );
     const box = view.getByLabelText("Your rules for this project") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "Do not touch billing" } });
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const memory = db.updateProjectMemoryPinnedRules("proj_atlas", "");
     view.lifecycle.rerender(<ProjectMemoryPanel projectId="proj_atlas" memory={memory} locale="en" />);
     expect(box.value).toBe("Do not touch billing");
@@ -640,13 +640,13 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
             <a href="" target="_blank" rel="noopener noreferrer" onClick={childHandler}>
               🎮 تشغيل أطلس
             </a>
-            <a href="/plugins/command-center/command-center">فتح مجلد اللعبة</a>
+            <a href="/plugins/executive-center/executive-center">فتح مجلد اللعبة</a>
             <a href="">وثائق خارجية</a>
           </div>
         ),
       },
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         openUrl: () => true,
         rpc: {
           resolveAndPreviewChatFile: (input: unknown) => {

@@ -6,12 +6,12 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin, { describeRpcOutputIssues } from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 
 const SECRET = "sk-live-SHOULD-NEVER-BE-LOGGED";
 
 function brokenSnapshot() {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "proj_alpha", name: "Alpha", gitRemoteUrl: null }]);
   for (let i = 0; i < 7; i += 1) db.createTask({ projectId: "proj_alpha", title: `Task ${i}` });
   const snapshot = db.getSnapshot();
@@ -65,7 +65,7 @@ describe("getBoardSnapshot logs output validation failures", () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "cc-rpcdiag-"));
     tempDirs.push(dir);
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: { list: async () => [] },
@@ -76,7 +76,7 @@ describe("getBoardSnapshot logs output validation failures", () => {
     await plugin(bb);
     try {
       const { broken } = brokenSnapshot();
-      vi.spyOn(CommandCenterDb.prototype, "getSnapshot").mockReturnValue(broken as never);
+      vi.spyOn(ExecutiveCenterDb.prototype, "getSnapshot").mockReturnValue(broken as never);
       // The host may reject the invalid output itself; the diagnostic log must exist either way.
       await harness.behavior.callRpc("getBoardSnapshot", null).catch(() => undefined);
       const lines = errorSpy.mock.calls.map((c) => String(c[0]));

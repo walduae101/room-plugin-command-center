@@ -5,7 +5,7 @@ import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { isolated } from "../shared/isolated";
 import { folderNotWritable, noComputerConnected, OwnerError, sayInBoardLanguage, type Say } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { inOrder } from "./in-order";
 import { stopProcessTree } from "./verification-harness";
 
@@ -292,7 +292,7 @@ export function parseSlurpedReposJson(stdout: string): Array<Record<string, unkn
 }
 
 export async function scanGithubAccountRepos(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   runCommand: CommandRunner = importCommands.run,
 ): Promise<{ account: GithubAccountStatus; repos: GithubRepoCandidate[] }> {
   const say = sayInBoardLanguage(db);
@@ -425,7 +425,7 @@ const growing = new Set<string>();
 const removeCopy = (folder: string) => fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 
 /** Removes what a restart left of copies, as soon as none of those that it cut off could still go on. */
-export async function removeBrokenCopies(db: CommandCenterDb): Promise<void> {
+export async function removeBrokenCopies(db: ExecutiveCenterDb): Promise<void> {
   const oldest = Date.now() - (CLONE_TIMEOUT_MINUTES + 5) * 60_000;
   for (const [folder, since] of db.listMeta(COPY_UNDER_WAY)) {
     if (growing.has(folder) || Number(since) > oldest) continue;
@@ -443,7 +443,7 @@ export async function removeBrokenCopies(db: CommandCenterDb): Promise<void> {
  * to it and takes its place only when complete, so an interrupted copy never looks like a project.
  */
 async function cloneRepository(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   spec: { fullName: string; cloneUrl: string },
   targetPath: string,
   signedInToGh: boolean,
@@ -554,7 +554,7 @@ export async function listProjectFolders(room: RoomPluginApi) {
 
 /** The project that is a copy of this repository already; a hidden one only when no other is. */
 export async function findProjectOfRepo(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   folders: Awaited<ReturnType<typeof listProjectFolders>>,
   fullName: string,
   runCommand: CommandRunner = importCommands.run,
@@ -569,7 +569,7 @@ export async function findProjectOfRepo(
 }
 
 /** This name, or with the next number when one of his projects has it. */
-function freeName(db: CommandCenterDb, wanted: string): string {
+function freeName(db: ExecutiveCenterDb, wanted: string): string {
   const his = db.listProjects().filter((p) => p.pauseReason !== "removed");
   const taken = new Set(his.map((p) => p.name.trim().toLowerCase()));
   let name = wanted;
@@ -580,7 +580,7 @@ function freeName(db: CommandCenterDb, wanted: string): string {
 /** Makes a folder a project. `isNameOurs`: he did not choose the name, so it gives way to one that he has. */
 export const addToCloudroom = (
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: { name: string; isNameOurs?: boolean; hostId: string; path: string },
 ) =>
   // One at a time, so that two new projects do not get the same name either.
@@ -595,7 +595,7 @@ export const addToCloudroom = (
 
 export async function importGithubRepos(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     parentDirectory: string;
     hostId?: string | null;

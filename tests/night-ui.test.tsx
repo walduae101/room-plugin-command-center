@@ -5,13 +5,13 @@ import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
-import CommandCenterPlugin from "../app";
+import ExecutiveCenterPlugin from "../app";
 import { Alerts } from "../src/app/Alerts";
 import { getAwarenessState, pressNotice, pushAwarenessEvent, resetAwarenessStoreForTest } from "../src/app/notifications-store";
 import { ProjectSettings } from "../src/app/ProjectSettings";
 import { applySnapshot, resetUiStateForTest } from "../src/app/store";
 import { keptState } from "../src/app/ui";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { buildLiveSnapshot } from "../src/server/live-board";
 import type {
   BoardLocale,
@@ -31,7 +31,7 @@ afterEach(() => {
 });
 
 function nightDb() {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: PROJECT, name: "Atlas" }]);
   db.updateProjectProfile({ projectId: PROJECT, autonomyMode: "full_autonomous", ultimateGoal: "A map of the old town" });
   return db;
@@ -66,7 +66,7 @@ describe("Phone settings", () => {
 });
 
 /** A night that began at 22:45 and ends at 07:00. */
-function aNight(db: CommandCenterDb, patch: Partial<OvernightMissionState> = {}): OvernightMissionState {
+function aNight(db: ExecutiveCenterDb, patch: Partial<OvernightMissionState> = {}): OvernightMissionState {
   const night: OvernightMissionState = {
     active: true,
     startedAt: new Date(2026, 11, 28, 22, 45).getTime(),
@@ -92,7 +92,7 @@ function aNight(db: CommandCenterDb, patch: Partial<OvernightMissionState> = {})
 }
 
 function aReport(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   patch: Partial<MorningHandoverReport> = {},
   project: Partial<MorningHandoverProjectSummary> = {},
 ): void {
@@ -142,14 +142,14 @@ function leave() {
 }
 
 /** The page of the board, as Cloudroom shows it. */
-function showBoard(db: CommandCenterDb, locale: BoardLocale, rpc: Record<string, unknown> = {}) {
+function showBoard(db: ExecutiveCenterDb, locale: BoardLocale, rpc: Record<string, unknown> = {}) {
   let page: ComponentType | undefined;
   const slots = {
     experimental_appOverlay: () => undefined,
     experimental_threadHeaderAction: () => undefined,
     navPanel: (slot: { component: ComponentType }) => (page = slot.component),
   };
-  (CommandCenterPlugin as unknown as { setup(app: unknown): void }).setup({ slots });
+  (ExecutiveCenterPlugin as unknown as { setup(app: unknown): void }).setup({ slots });
   db.setLocale(locale);
   const read = (): BoardSnapshot => ({ ...buildLiveSnapshot(db, { lite: false }), updatedAt: (version += 1) });
   applySnapshot(read(), { source: "rpc" });
@@ -192,7 +192,7 @@ const openNight = async (page: Page) => {
 };
 
 /** Finished `minutes` after the night began. */
-function finish(db: CommandCenterDb, title: string, minutes: number, { projectId = PROJECT, picture }: { projectId?: string; picture?: string } = {}) {
+function finish(db: ExecutiveCenterDb, title: string, minutes: number, { projectId = PROJECT, picture }: { projectId?: string; picture?: string } = {}) {
   const task = db.createTask({ projectId, title });
   if (picture) {
     db.addEvidence({ taskId: task.id, kind: "report", summary: "Done", attachments: [{ path: picture, label: "Page", kind: "image" }] as never });
@@ -416,7 +416,7 @@ describe("The report of the night", () => {
     rolledBackAndReopened: 0, verificationPassed: null, verificationSummary: "", checkpointSha: null, checkpointRef: null, canRollback: false,
     tokensToday: 0, estimatedCreditsToday: 0, quarantinedTasks: [], humanWalls: [], openIssueCount: 0, ...patch,
   });
-  async function openReport(db: CommandCenterDb, locale: BoardLocale, rpc: Record<string, unknown> = {}) {
+  async function openReport(db: ExecutiveCenterDb, locale: BoardLocale, rpc: Record<string, unknown> = {}) {
     const board = showBoard(db, locale, rpc);
     await openNight(board.page);
     await press(board.page, /^(تقرير آخر ليلة|The report of the last night)$/);
@@ -587,7 +587,7 @@ describe("The report of the night", () => {
 
 describe("The sheet of the night", () => {
   useMorningClock();
-  const started = (db: CommandCenterDb, read: () => BoardSnapshot, patch: Partial<OvernightMissionState> = {}) => {
+  const started = (db: ExecutiveCenterDb, read: () => BoardSnapshot, patch: Partial<OvernightMissionState> = {}) => {
     aNight(db, { startedAt: Date.now(), ...patch });
     return { mission: db.getOvernightMission(), snapshot: read() };
   };
@@ -713,7 +713,7 @@ describe("The sheet of the night", () => {
     ["en", "Paused: today's budget is used up", /^Today's budget is used up\. Raise the daily limit/, "Start the night"],
   ] as const)("leaves out a project whose daily limit is used up, and says so in %s", async (locale, line, nothing, begin) => {
     const limit = { dailyTokenLimit: 1_000, softAlertPct: 80, hardPauseOnCap: true };
-    const useUp = (db: CommandCenterDb, projectId: string) => {
+    const useUp = (db: ExecutiveCenterDb, projectId: string) => {
       db.updateProjectProfile({ projectId, budgetPolicy: limit });
       db.upsertThreadTokenUsage({ projectId, threadId: "thr_past", totalTokens: 1200, inputTokens: 1200, updatedAt: Date.now() });
     };

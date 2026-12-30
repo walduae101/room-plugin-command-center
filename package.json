@@ -1,18 +1,18 @@
 {
-  "name": "room-plugin-command-center",
-  "version": "1.1.0",
+  "name": "room-plugin-executive-center",
+  "version": "2.0.0",
   "type": "module",
   "license": "MIT",
   "author": "walduae101",
-  "homepage": "https://github.com/walduae101/room-plugin-command-center#readme",
+  "homepage": "https://github.com/walduae101/room-plugin-executive-center#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/walduae101/room-plugin-command-center.git"
+    "url": "https://github.com/walduae101/room-plugin-executive-center.git"
   },
   "bugs": {
-    "url": "https://github.com/walduae101/room-plugin-command-center/issues"
+    "url": "https://github.com/walduae101/room-plugin-executive-center/issues"
   },
-  "description": "Describe a project in your own words. A team of AI agents plans it, builds it and shows you the result on one page. English and Arabic.",
+  "description": "Describe a project in your own words. AI agents plan it, build it and show you the result on one page. English and Arabic.",
   "keywords": [
     "cloudroom",
     "cloudroom-plugin",
@@ -29,8 +29,8 @@
     "roomPluginSdk": ">=0.6.65"
   },
   "room": {
-    "name": "Command Center",
-    "description": "Describe a project in your own words. A team of AI agents plans it, builds it and shows you the result on one page. It asks you about money, publishing, your devices and keys, the law and the final launch. English and Arabic.",
+    "name": "Executive Center",
+    "description": "Describe a project in your own words. AI agents plan it, build it and show you the result on one page. English and Arabic.",
     "branding": {
       "icon": "./assets/icon.svg"
     },
@@ -39,7 +39,7 @@
     "skills": []
   },
   "roomMarketplace": {
-    "category": "productivity"
+    "category": "tasks-and-workflows"
   },
   "dependencies": {
     "zod": "^4.6.5"

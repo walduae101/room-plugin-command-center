@@ -5,7 +5,7 @@ import type {
   ProjectProfile,
 } from "../shared/ui-model";
 import { formatProjectMemoryCompact } from "../shared/model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { probeThreadLiveness } from "./orchestrator";
 import { redactSensitiveText } from "./redaction";
 import {
@@ -52,7 +52,7 @@ function ownerDirectiveRule(kind: OwnerDirectiveActionKind): string {
     case "set_autonomy":
       return "Rule: from now on the project works this way.";
     case "give_order":
-      return "Rule: the owner gave this order, and Command Center has already created its tasks and starts them. Do not create or start them again and do not ask him to confirm. Lead them to the result, and solve what holds them up.";
+      return "Rule: the owner gave this order, and Executive Center has already created its tasks and starts them. Do not create or start them again and do not ask him to confirm. Lead them to the result, and solve what holds them up.";
     case "prompt_answer":
       return "Rule: the owner answered this request of an agent's program himself. Do not work around a refusal.";
     default:
@@ -96,7 +96,7 @@ export async function sendOwnerWords(
  * Tells the Project GM's open room that the owner changed the pinned rules, without holding up the
  * click. A room that is opened later has them in its start message.
  */
-export function passOnPinnedRules(room: RoomPluginApi, db: CommandCenterDb, projectId: string): void {
+export function passOnPinnedRules(room: RoomPluginApi, db: ExecutiveCenterDb, projectId: string): void {
   const project = db.getProject(projectId);
   if (!project?.gmThreadId) return;
   const rules = db.getProjectMemory(projectId)?.pinnedOwnerRules.trim() ?? "";
@@ -127,7 +127,7 @@ export function passOnPinnedRules(room: RoomPluginApi, db: CommandCenterDb, proj
  */
 export function deliverOwnerDirective(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   directive: OwnerDirective,
   projects: readonly ProjectProfile[],
   opts?: { projectGmIsTold?: boolean; stopsNow?: boolean },
@@ -197,7 +197,7 @@ export function deliverOwnerDirective(
  */
 export async function recordAndSyncOwnerDirective(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     projectId?: string | null;
     taskId?: string | null;
@@ -242,7 +242,7 @@ export async function recordAndSyncOwnerDirective(
  * (always Western digits 0-9, bounded strictly to `maxChars`).
  */
 export function formatOwnerDirectivesForPrompt(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts?: {
     projectId?: string | null;
     limit?: number;
@@ -271,7 +271,7 @@ export function formatOwnerDirectivesForPrompt(
 }
 
 /** The owner's rules and latest clicks for a GM that decides about a project it does not live in. */
-export function formatProjectRulesForPrompt(db: CommandCenterDb, projectId: string): string {
+export function formatProjectRulesForPrompt(db: ExecutiveCenterDb, projectId: string): string {
   return [
     formatProjectMemoryCompact(db.getProjectMemory(projectId), 900),
     formatOwnerDirectivesForPrompt(db, { projectId, maxChars: 700 }),
@@ -284,7 +284,7 @@ export function formatProjectRulesForPrompt(db: CommandCenterDb, projectId: stri
  * He handed this task to the managers: why a question about it does not go back to him. It counts until
  * he says something new about this task; pausing and resuming the project changes nothing about it.
  */
-export function delegationRefusal(db: CommandCenterDb, taskId: string): string | null {
+export function delegationRefusal(db: ExecutiveCenterDb, taskId: string): string | null {
   const latest = db.getLatestActiveOwnerDirectiveForTask(taskId);
   if (latest?.actionKind !== "delegate_to_gm") return null;
   return `OWNER_DELEGATED: The owner left this task to you (directive ${latest.id}, ${new Date(latest.createdAt).toISOString()}): "${latest.summary}". Decide it yourself; nothing was sent to him. Only money, a public release, his accounts, passwords or login codes, a lost or replaced signing key, legal terms and the final launch go back to him: then name it in ownerGate.`;
@@ -300,7 +300,7 @@ const OWNER_CONFLICT_RE =
  * (or escalates a genuinely new post-directive human-only wall).
  */
 export function checkOwnerDirectiveStopGuard(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     taskId: string;
     acknowledgedOwnerDirectiveId?: string | null;

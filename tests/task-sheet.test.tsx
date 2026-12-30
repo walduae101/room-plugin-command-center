@@ -7,14 +7,14 @@ import { resetApprovalPackageCache } from "../src/app/ApprovalEvidenceView";
 import { applySnapshot, resetUiStateForTest } from "../src/app/store";
 import { TaskSheet } from "../src/app/TaskSheet";
 import { keptState } from "../src/app/ui";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { ownerHoldReason } from "../src/server/orchestrator";
 import { isolated } from "../src/shared/isolated";
 import type { ApprovalPackage, EvidenceAttachment, TaskItem } from "../src/shared/ui-model";
 
 type Rpc = Record<string, (input: never) => unknown>;
 
-let db: CommandCenterDb;
+let db: ExecutiveCenterDb;
 let close = () => {};
 const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));
 
@@ -23,7 +23,7 @@ const media = (id: string, kind: "image" | "video" = "image"): EvidenceAttachmen
 });
 
 beforeEach(() => {
-  db = new CommandCenterDb(new Database(":memory:"));
+  db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "proj_atlas", name: "Atlas", kind: "standard" }]);
 });
 afterEach(() => {
@@ -64,7 +64,7 @@ async function open(taskId: string | null, { locale = "en" as "ar" | "en", ...ha
   );
   applySnapshot(db.getSnapshot());
   const view = renderSlot({ component: () => <TaskSheet taskId={taskId} onLeave={() => undefined} /> }, {}, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     rpc: rpc as never,
     sidebarThreads: { threads: chats } as never,
   });
@@ -231,7 +231,7 @@ describe("the result", () => {
     db.setLocale("en");
     applySnapshot(db.getSnapshot());
     const view = renderSlot({ component: () => <TaskSheet taskId={id} onLeave={() => undefined} /> }, {}, {
-      pluginId: "command-center",
+      pluginId: "executive-center",
       rpc: { getTaskEvidenceDetails: () => ({ evidence: [] }), getTaskApprovalPackage: () => new Promise((resolve) => void (arrive = resolve)) } as never,
     });
     close = () => view.lifecycle.unmount();

@@ -1,7 +1,7 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { type BoardSnapshot, isBudgetPause } from "../shared/ui-model";
 import { OwnerError, sayInBoardLanguage } from "./board-language";
-import { type CommandCenterDb, STOP_WANTED_KEY } from "./db";
+import { type ExecutiveCenterDb, STOP_WANTED_KEY } from "./db";
 import { listWorkingThreadIds } from "./missed-turns";
 import {
   interruptTask,
@@ -14,6 +14,7 @@ import {
 import { redactSensitiveText } from "./redaction";
 import { sendScreenNotice } from "./screen-notice";
 import { enqueueSerializedThreadSendDetailed } from "./team-orchestrator";
+import { isTeamChat } from "./workspaces";
 import { readThreadOverview, type ThreadEntry, type ThreadOverview } from "./thread-overview";
 
 /**
@@ -41,11 +42,11 @@ export const WHOLE_TEAM = "*";
 /** When he stopped all projects together, until he goes on with them. */
 const ALL_STOPPED_AT = "all_stopped_at";
 
-export const noteStopOfAll = (db: CommandCenterDb, stopped: boolean): void =>
+export const noteStopOfAll = (db: ExecutiveCenterDb, stopped: boolean): void =>
   db.setMeta(ALL_STOPPED_AT, stopped ? String(Date.now()) : null);
 
 /** He has stopped everything since he asked for something, so that waits with the rest until he goes on. */
-export function hasStoppedAllSince(db: CommandCenterDb, askedAt: number): boolean {
+export function hasStoppedAllSince(db: ExecutiveCenterDb, askedAt: number): boolean {
   const at = db.getMeta(ALL_STOPPED_AT);
   return at !== null && Number(at) >= askedAt;
 }
@@ -62,26 +63,26 @@ function parseStop(json: string): Stop {
   }
 }
 
-function readStop(db: CommandCenterDb, scope: string): Stop | null {
+function readStop(db: ExecutiveCenterDb, scope: string): Stop | null {
   const json = db.getMeta(STOP_WANTED_KEY + scope);
   return json === null ? null : parseStop(json);
 }
 
-const saveStop = (db: CommandCenterDb, scope: string, stop: Stop): void =>
+const saveStop = (db: ExecutiveCenterDb, scope: string, stop: Stop): void =>
   db.setMeta(STOP_WANTED_KEY + scope, JSON.stringify(stop));
 
-const listStops = (db: CommandCenterDb): Map<string, Stop> =>
+const listStops = (db: ExecutiveCenterDb): Map<string, Stop> =>
   new Map([...db.listMeta(STOP_WANTED_KEY)].map(([scope, json]) => [scope, parseStop(json)]));
 
 /** Written before anything is stopped: a restart in the middle of it, or a stop that fails, loses nothing. */
-export function rememberStop(db: CommandCenterDb, scopes: readonly string[]): void {
+export function rememberStop(db: ExecutiveCenterDb, scopes: readonly string[]): void {
   for (const scope of scopes) {
     saveStop(db, scope, { ...NOTHING, cutOff: readStop(db, scope)?.cutOff ?? [] });
   }
 }
 
 /** Who still works after a stop, for the page; `left` is null until somebody has looked. */
-export function describeStops(db: CommandCenterDb): NonNullable<BoardSnapshot["stopping"]> {
+export function describeStops(db: ExecutiveCenterDb): NonNullable<BoardSnapshot["stopping"]> {
   return [...listStops(db)].flatMap(([scope, stop]) => {
     const tries = Object.values(stop.atWork).map((chat) => chat.tries);
     if (stop.looked && tries.length === 0) return [];
@@ -96,7 +97,7 @@ export function describeStops(db: CommandCenterDb): NonNullable<BoardSnapshot["s
 }
 
 /** He writes in this chat himself, so it answers him although the work is stopped. */
-export function leaveToOwner(db: CommandCenterDb, threadId: string): void {
+export function leaveToOwner(db: ExecutiveCenterDb, threadId: string): void {
   for (const [scope, stop] of listStops(db)) {
     if (stop.his.includes(threadId)) continue;
     const { [threadId]: _, ...atWork } = stop.atWork;
@@ -105,20 +106,20 @@ export function leaveToOwner(db: CommandCenterDb, threadId: string): void {
 }
 
 /** His stop of this project ended the chat, or will: he has not asked for anything there since then. */
-export function isToEnd(db: CommandCenterDb, projectId: string, threadId: string): boolean {
+export function isToEnd(db: ExecutiveCenterDb, projectId: string, threadId: string): boolean {
   const stop = readStop(db, projectId);
   return stop !== null && !stop.his.includes(threadId);
 }
 
 /** The project of a manager or permanent agent; `WHOLE_TEAM` for one who serves all, null for any other chat. */
-function scopeOfStanding(db: CommandCenterDb, threadId: string): string | null {
+function scopeOfStanding(db: ExecutiveCenterDb, threadId: string): string | null {
   if (threadId === db.getExecutiveOpsThreadId()) return WHOLE_TEAM;
   const projectId = db.findProjectOfStandingChat(threadId);
   return projectId === undefined ? null : (projectId ?? WHOLE_TEAM);
 }
 
 /** Why nothing may start a turn in this chat: the project of its agent or manager, or all work, is stopped. */
-export function findStopOf(db: CommandCenterDb, threadId: string): { by: "owner" | "budget"; scope: string } | null {
+export function findStopOf(db: ExecutiveCenterDb, threadId: string): { by: "owner" | "budget"; scope: string } | null {
   const scope = scopeOfStanding(db, threadId) ?? db.findTaskByThreadId(threadId)?.projectId;
   if (!scope) return null;
   if (scope === WHOLE_TEAM) return readStop(db, WHOLE_TEAM) && { by: "owner", scope };
@@ -145,10 +146,10 @@ export const isOwnerAsking = (room: RoomPluginApi, ...about: Array<string | null
   about.some((id) => id !== null && (asking.get(room)?.includes(id) ?? false));
 
 /** Nobody is woken in this project: it is stopped, and it is not he who asks for something there. */
-export const restsNow = (room: RoomPluginApi, db: CommandCenterDb, projectId: string): boolean =>
+export const restsNow = (room: RoomPluginApi, db: ExecutiveCenterDb, projectId: string): boolean =>
   db.getProject(projectId)?.pausedByOwner === true && !isOwnerAsking(room, projectId);
 
-export const nobodyStarts = (db: CommandCenterDb, projectId: string): OwnerError => {
+export const nobodyStarts = (db: ExecutiveCenterDb, projectId: string): OwnerError => {
   const project = db.getProject(projectId);
   const say = sayInBoardLanguage(db);
   return new OwnerError(
@@ -165,7 +166,7 @@ export const nobodyStarts = (db: CommandCenterDb, projectId: string): OwnerError
 };
 
 /** The chats the board knows of a project, besides those of finished tasks. */
-function listChatsOf(db: CommandCenterDb, scope: string): string[] {
+function listChatsOf(db: ExecutiveCenterDb, scope: string): string[] {
   const seats = db.listAgentSeatThreads(scope === WHOLE_TEAM ? null : scope).map((seat) => seat.threadId);
   if (scope === WHOLE_TEAM) return [db.getExecutiveOpsThreadId(), ...seats].filter((id) => id !== null);
   const project = db.getProject(scope);
@@ -191,7 +192,7 @@ type Working = { threadId: string; scope: string; standing: string | null };
  */
 async function findWorking(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   scopes: readonly string[],
   chats: ThreadOverview | null,
 ): Promise<Working[]> {
@@ -226,7 +227,7 @@ async function findWorking(
     const line = [...path];
     const known = line.map((c) => {
       const scope = scopeOf.get(c.id);
-      return scope === undefined && c.originPluginId === room.pluginId && scopes.includes(c.projectId) ? c.projectId : scope;
+      return scope === undefined && isTeamChat(room, c) && scopes.includes(c.projectId) ? c.projectId : scope;
     });
     const scope = known.find((s) => s !== undefined);
     if (!scope || known.includes(null)) continue;
@@ -248,7 +249,7 @@ export function endingNow(room: RoomPluginApi): Set<string> {
 /** Ends the agents of a task with `end` and notes which of them rest then. */
 export async function endAgentsOf(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
   end: () => Promise<number>,
 ): Promise<number> {
@@ -267,7 +268,7 @@ export async function endAgentsOf(
 /** Ends whoever is at work in stopped projects, except what is being ended already. Returns how many it ended. */
 export async function endEverybody(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   scopes: readonly string[],
   chats?: ThreadOverview | null,
   leave: readonly string[] = [],
@@ -302,7 +303,7 @@ export async function endEverybody(
   return ended.filter((result) => result.status === "fulfilled" && result.value).length;
 }
 
-async function endOne(room: RoomPluginApi, db: CommandCenterDb, chat: Working): Promise<boolean> {
+async function endOne(room: RoomPluginApi, db: ExecutiveCenterDb, chat: Working): Promise<boolean> {
   const { threadId, scope } = chat;
   const ending = endingNow(room);
   // The list is some seconds old, and ending a chat that rests costs as much as ending an agent.
@@ -323,7 +324,7 @@ async function endOne(room: RoomPluginApi, db: CommandCenterDb, chat: Working): 
 }
 
 /** Looks whether the chat rests now and writes it down. True when it does. */
-async function noteEnd(room: RoomPluginApi, db: CommandCenterDb, chat: Working): Promise<boolean> {
+async function noteEnd(room: RoomPluginApi, db: ExecutiveCenterDb, chat: Working): Promise<boolean> {
   const { threadId, scope, standing } = chat;
   const rests = !(await isChatAtWork(room, threadId));
   const stop = readStop(db, scope);
@@ -349,7 +350,7 @@ async function noteEnd(room: RoomPluginApi, db: CommandCenterDb, chat: Working):
   return rests;
 }
 
-function tellOwner(room: RoomPluginApi, db: CommandCenterDb, scope: string): void {
+function tellOwner(room: RoomPluginApi, db: ExecutiveCenterDb, scope: string): void {
   const say = sayInBoardLanguage(db);
   const project = db.getProject(scope);
   const title = say("بقي وكيل لم يتوقف", "An agent has not stopped yet");
@@ -365,7 +366,7 @@ function tellOwner(room: RoomPluginApi, db: CommandCenterDb, scope: string): voi
     key: null,
     kind: "escalation",
     projectId: project?.projectId ?? null,
-    projectName: project?.name ?? "Command Center",
+    projectName: project?.name ?? "Executive Center",
     taskId: null,
     title,
     reason,
@@ -373,7 +374,7 @@ function tellOwner(room: RoomPluginApi, db: CommandCenterDb, scope: string): voi
   });
 }
 
-function tellToGoOn(room: RoomPluginApi, db: CommandCenterDb, threadIds: readonly string[]): void {
+function tellToGoOn(room: RoomPluginApi, db: ExecutiveCenterDb, threadIds: readonly string[]): void {
   for (const threadId of threadIds) {
     if (scopeOfStanding(db, threadId) === null) continue;
     const text =
@@ -388,14 +389,14 @@ function tellToGoOn(room: RoomPluginApi, db: CommandCenterDb, threadIds: readonl
 }
 
 /** The stop broke off a turn in this chat, and nobody has told it to go on yet. */
-export const wasCutOff = (db: CommandCenterDb, threadId: string | null): boolean =>
+export const wasCutOff = (db: ExecutiveCenterDb, threadId: string | null): boolean =>
   threadId !== null && [...listStops(db).values()].some((stop) => stop.cutOff.includes(threadId));
 
 /**
  * Where the work goes on the wish is over, and the managers and permanent agents it broke off hear of it.
  * `told` learns it another way.
  */
-export function endStops(room: RoomPluginApi, db: CommandCenterDb, told: string | null = null): void {
+export function endStops(room: RoomPluginApi, db: ExecutiveCenterDb, told: string | null = null): void {
   const stops = listStops(db);
   if (stops.size === 0) return;
   const teamGoesOn = db.getSnapshot().projects.some((p) => !p.hidden && !p.pausedByOwner);
@@ -407,7 +408,7 @@ export function endStops(room: RoomPluginApi, db: CommandCenterDb, told: string 
 }
 
 /** The check of each minute: ends whoever still works, or works again, where the owner stopped the work. */
-export async function repeatStops(room: RoomPluginApi, db: CommandCenterDb, chats: ThreadOverview | null): Promise<void> {
+export async function repeatStops(room: RoomPluginApi, db: ExecutiveCenterDb, chats: ThreadOverview | null): Promise<void> {
   endStops(room, db);
   const scopes = [...listStops(db).keys()];
   if (scopes.length > 0) await endEverybody(room, db, scopes, chats);

@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   parseSafeVerifyCommand,
   runProjectVerificationHarness,
@@ -54,7 +54,7 @@ describe("Pre-Release Deep Sweep Hardening (v1.0.4)", () => {
   });
 
   function makeDb() {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     db.updateProjectProfile({
@@ -337,7 +337,7 @@ describe("Pre-Release Deep Sweep Hardening (v1.0.4)", () => {
       { component: DailyBudget },
       { project: snap.projects.find((p) => p.projectId === "proj_atlas")!, locale: "ar" },
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         rpc: {
           updateProjectBudgetPolicy: (input: unknown) => {
             savedBudgets.push(input);

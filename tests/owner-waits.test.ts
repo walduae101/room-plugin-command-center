@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { waitReason } from "../src/server/task-start";
 import { needsOwnersWord, restsForOwner, tasksBehind } from "../src/shared/owner-waits";
 
@@ -8,7 +8,7 @@ const MIN = 60_000;
 
 /** A project like the one that stood still for half a day: one unanswered request, everything behind it. */
 function stoppedProject() {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "p1", name: "Games" }]);
   const create = (title: string) => db.createTask({ projectId: "p1", title, ownerKind: "agent" });
   const [asks, small, fix, ship, android, help] = [

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   clearMergeTrainState,
   processMergeQueueForProject,
@@ -55,7 +55,7 @@ describe("merge train never loses work and reports what really happened", () => 
   let dir = "";
   let before = "";
   let sqlite: InstanceType<typeof Database>;
-  let db: CommandCenterDb;
+  let db: ExecutiveCenterDb;
   let taskId = "";
   let itemId = "";
   const reopened: string[] = [];
@@ -74,7 +74,7 @@ describe("merge train never loses work and reports what really happened", () => 
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-merge-"));
     fs.cpSync(template, dir, { recursive: true });
     sqlite = new Database(":memory:");
-    db = new CommandCenterDb(sqlite);
+    db = new ExecutiveCenterDb(sqlite);
     ({ taskId, itemId } = setUpMergeProject(db, dir));
     reopened.length = 0;
     registerMergeReopenHandler(async (_room, _db, _taskId, feedback) => {

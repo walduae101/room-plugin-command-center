@@ -12,7 +12,7 @@ import {
   resetUiStateForTest,
   subscribeUiState,
 } from "../src/app/store";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { buildLiveSnapshot, readBoardChanges } from "../src/server/live-board";
 import { clearPublishSnapshotThrottle, publishSnapshot } from "../src/server/orchestrator";
 import type { BoardSnapshot } from "../src/shared/ui-model";
@@ -47,14 +47,14 @@ describe("an answer that arrives late", () => {
 async function openWindow() {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const raw = new Database(":memory:");
-  const db = new CommandCenterDb(raw);
+  const db = new ExecutiveCenterDb(raw);
   db.syncProjects([{ id: "p_maj", name: "Meridian", kind: "standard" }]);
   const first = db.createTask({ projectId: "p_maj", title: "First", ownerKind: "agent" });
   const second = db.createTask({ projectId: "p_maj", title: "Second", ownerKind: "agent" });
   let hold: Promise<void> | null = null;
   const app = await loadPluginApp(async () => ({ default: appModule }));
   const view = renderSlot({ component: app.appOverlays[0]!.component }, {}, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     rpc: {
       getSelfUpdateStatus: () => null,
       getBoardSnapshot: () => ({ snapshot: overTheWire(buildLiveSnapshot(db, { lite: false })) }),
@@ -197,7 +197,7 @@ describe("a window follows the server", () => {
 });
 
 it("shows the same finished tasks with the numbers they had on the server", () => {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "p_maj", name: "Meridian", kind: "standard" }]);
   for (let i = 0; i < 30; i += 1) {
     const task = db.createTask({ projectId: "p_maj", title: `Task ${i}`, ownerKind: i % 2 ? "human" : "agent" });
@@ -231,7 +231,7 @@ describe("the details of a task", () => {
     return {
       props,
       view: renderSlot({ component: TaskDetails }, props, {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         rpc: { getTaskEvidenceDetails: () => answer } as never,
       }),
     };
@@ -283,7 +283,7 @@ it.each([
     dailyLimit: null, budgetUsedPct: null, byModel: [],
   };
   applySnapshot(snapshot);
-  const { container } = renderSlot({ component: UsageAndQuality }, { locale }, { pluginId: "command-center", rpc: {} });
+  const { container } = renderSlot({ component: UsageAndQuality }, { locale }, { pluginId: "executive-center", rpc: {} });
   expect(container.textContent).toContain(used);
   expect(container.textContent).toContain(unit);
 });

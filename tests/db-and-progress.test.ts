@@ -1,7 +1,7 @@
 // @vitest-environment node
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   computeProjectProgress,
   computeTaskProgress,
@@ -9,10 +9,10 @@ import {
   rankDesignOptionsByTaste,
 } from "../src/shared/model";
 
-describe("CommandCenterDb & honest progress math", () => {
+describe("ExecutiveCenterDb & honest progress math", () => {
   it("initializes SQLite schema, seeds default seats & pipelines, and migrates legacy KV state", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
 
     const legacyKv = {
       async get<T>(key: string): Promise<T | undefined> {
@@ -79,7 +79,7 @@ describe("CommandCenterDb & honest progress math", () => {
 
   it("syncs projects while preserving custom ultimate goals and autoAdvance flags", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
 
     db.syncProjects([
       { id: "proj_1", name: "Orbit", kind: "standard", gitRemoteUrl: null },
@@ -108,7 +108,7 @@ describe("CommandCenterDb & honest progress math", () => {
 
   it("computes honest dual progress (0% empty, <=95% unapproved, 100% only on owner done)", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_x", name: "X", kind: "standard" }]);
 
     // Empty project reports 0/0 honestly
@@ -206,7 +206,7 @@ describe("CommandCenterDb & honest progress math", () => {
         VALUES ('p_old', 'Legacy Project', 'standard', 'Keep me', 100);
     `);
 
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
 
     // Existing row survives migration with safe defaults
     const migrated = db.getProject("p_old")!;
@@ -239,14 +239,14 @@ describe("CommandCenterDb & honest progress math", () => {
 
     // Published site persistence
     db.setPublishedSite({
-      url: "https://command-center-hq.cloudroom.page",
-      slug: "command-center-hq",
+      url: "https://executive-center-hq.cloudroom.page",
+      slug: "executive-center-hq",
       isPublic: false,
       publishedAt: 12345,
     });
     expect(db.getSnapshot().publishedSite).toEqual({
-      url: "https://command-center-hq.cloudroom.page",
-      slug: "command-center-hq",
+      url: "https://executive-center-hq.cloudroom.page",
+      slug: "executive-center-hq",
       isPublic: false,
       publishedAt: 12345,
     });
@@ -379,7 +379,7 @@ describe("CommandCenterDb & honest progress math", () => {
 
   it("cuts what he said at a word and says so, also what an earlier version cut within one", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "p", name: "Alpha" }]);
     const said = "اجعل كل الألوان هادئة والأزرار كبيرة وواضحة ولا تستعمل الحركة إلا عندما يتغير شيء مهم فعلاً";
     const card = db.askDecision({ projectId: "p", prompt: "كيف يبدو؟", choices: ["هادئ"], category: "design" } as never);
@@ -397,7 +397,7 @@ describe("CommandCenterDb & honest progress math", () => {
     old("b", "the owner wants calm pages with few words and very large buttons that stay in one place always".slice(0, 60), "imported_chat");
     old("c", "whole", "imported_chat");
     sqlite.prepare("DELETE FROM board_meta WHERE key = 'migrated_taste_ends_v1'").run();
-    const again = new CommandCenterDb(sqlite).listTastePreferences();
+    const again = new ExecutiveCenterDb(sqlite).listTastePreferences();
     const trait = (id: string) => again.find((t) => t.id === id)?.trait;
     expect([trait("a"), trait("b"), trait("c")]).toEqual([shown, "the owner wants calm pages with few words and very large…", "whole"]);
     sqlite.close();
@@ -405,7 +405,7 @@ describe("CommandCenterDb & honest progress math", () => {
 
   it("persists per-project seat overrides and enforces exact resolution precedence", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([
       { id: "proj_a", name: "Alpha", kind: "standard", gitRemoteUrl: null },
       { id: "proj_b", name: "Beta", kind: "standard", gitRemoteUrl: null },
@@ -499,7 +499,7 @@ describe("CommandCenterDb & honest progress math", () => {
 
   it("persists project_reference_images and flips hasDesignReference cleanly", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ref", name: "Nova", kind: "standard" }]);
     expect(db.getProject("proj_ref")?.hasDesignReference).toBe(false);
 
@@ -535,7 +535,7 @@ describe("CommandCenterDb & honest progress math", () => {
 
   it("forgets what he passed over a month ago, copies project model configs atomically, and normalizes false-positive critical risk", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([
       { id: "proj_src", name: "Source", kind: "standard" },
       { id: "proj_dst", name: "Dest", kind: "standard" },
@@ -586,7 +586,7 @@ describe("CommandCenterDb & honest progress math", () => {
 
   it("supports project-scoped seats, rename/scope edits, and dynamic GM hire/retire lifecycle safely", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([
       { id: "proj_alpha", name: "Atlas", kind: "standard" },
       { id: "proj_other", name: "Nova", kind: "standard" },
@@ -724,7 +724,7 @@ describe("CommandCenterDb & honest progress math", () => {
   it("many clicks on one setting are one line in the diary; other projects and later days keep theirs", () => {
     vi.useFakeTimers({ toFake: ["Date"], now: 1_800_000_000_000 });
     try {
-      const db = new CommandCenterDb(new Database(":memory:"));
+      const db = new ExecutiveCenterDb(new Database(":memory:"));
       const click = (summary: string, projectId: string | null = null) =>
         db.logActivity({ projectId, taskId: null, actorSeatId: "owner", kind: "smart_harness_policy_updated", summary }, { joined: true });
       const lines = () => db.getSnapshot().activity.filter((a) => a.kind === "smart_harness_policy_updated").map((a) => a.summary);
@@ -745,7 +745,7 @@ describe("CommandCenterDb & honest progress math", () => {
 
   it("auto-closes subtasks when task becomes done, keeps review activePct >= 90, and separates ownerReviewTasks vs gmReviewTasks (v1.0.2)", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_v", name: "Verify", kind: "standard" }]);
 
     const doneTask = db.createTask({ projectId: "proj_v", title: "Already done task" });
@@ -779,7 +779,7 @@ describe("CommandCenterDb & honest progress math", () => {
 
     // Also test constructor cleanup on pre-existing stale subtask
     sqlite.prepare("UPDATE subtasks SET status = 'todo', progress_pct = 0 WHERE id = ?").run(s2.id);
-    const reopenedDb = new CommandCenterDb(sqlite);
+    const reopenedDb = new ExecutiveCenterDb(sqlite);
     expect(reopenedDb.getSubtask(s2.id)?.status).toBe("done");
 
     sqlite.close();

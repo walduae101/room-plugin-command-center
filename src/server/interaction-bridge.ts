@@ -22,7 +22,7 @@ import {
 import { wrapUntrustedData } from "./prompt-guard";
 import { inTurns } from "./in-turns";
 import { mayBeAboutRights, readAsRights, RIGHTS_RULE } from "./proof-of-rights";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { completeWithAiServicesFailover } from "./critic";
 import { ensureProjectGmThread, probeThreadLiveness } from "./orchestrator";
 import { cleanFreeText, redactSensitiveText } from "./redaction";
@@ -388,7 +388,7 @@ function replaceThreadCache(
 
 async function workFoldersOfThread(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId: string,
   projectId: string | null,
 ): Promise<string[]> {
@@ -407,7 +407,7 @@ async function workFoldersOfThread(
 
 async function readApprovalRequests(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId: string,
   projectId: string | null,
   rows: readonly unknown[],
@@ -431,7 +431,7 @@ async function readApprovalRequests(
 
 export async function syncThreadPendingInteractions(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId: string,
 ): Promise<PendingInteractionSummary[]> {
   if (!threadId || typeof room.sdk?.threads?.interactions?.list !== "function") {
@@ -470,7 +470,7 @@ export async function syncThreadPendingInteractions(
 /** `chats` is the list of this check; without it the list is read here. */
 export async function syncAllActivePendingInteractions(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   chats?: ThreadOverview | null,
 ): Promise<PendingInteractionSummary[]> {
   if (typeof room.sdk?.threads?.interactions?.list !== "function") {
@@ -517,7 +517,7 @@ const DECIDED: Record<string, readonly [en: string, ar: string]> = {
 
 export async function respondToPendingInteraction(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     threadId: string;
     interactionId: string;
@@ -681,7 +681,7 @@ export function isDestructiveOrOwnerGateApproval(
 /** Asks the project's GM about a request that is not known to be harmless. */
 async function askGmForPermission(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   project: ProjectProfile,
   item: PendingInteractionSummary,
 ): Promise<boolean> {
@@ -737,7 +737,7 @@ async function askGmForPermission(
 /** Refuses a request and tells the agent how to go on. */
 async function refusePermission(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   item: PendingInteractionSummary,
   reason: string,
   ownerText: { ar: string; en: string },
@@ -765,7 +765,7 @@ async function refusePermission(
 }
 
 /** Nobody but the owner can answer Cloudroom here, not even with a no. So the request runs out, and its agent goes on without. */
-async function sendOnWithoutComputer(room: RoomPluginApi, db: CommandCenterDb, item: PendingInteractionSummary): Promise<void> {
+async function sendOnWithoutComputer(room: RoomPluginApi, db: ExecutiveCenterDb, item: PendingInteractionSummary): Promise<void> {
   if (goesOnWithout.get(item.id)) return;
   goesOnWithout.set(item.id, false);
   const sent = await enqueueSerializedThreadSend(
@@ -796,7 +796,7 @@ export function getPendingInteraction(id: string): PendingInteractionSummary | n
 /** The answer of a GM to a [PERMISSION REQUEST]. What belongs to the owner cannot be allowed here. */
 export async function answerPermissionRequest(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: { interactionId: string; decision: "allow_once" | "deny"; reason: string; callerThreadId?: string | null },
 ): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
   const item = getPendingInteraction(input.interactionId);
@@ -841,7 +841,7 @@ export async function answerPermissionRequest(
 
 async function resolveRoutineQuestionAnswers(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   item: PendingInteractionSummary,
   /** Questions of the same form that have their answer already. */
@@ -986,7 +986,7 @@ const choicesOf = (question: PendingInteractionQuestion) => question.options.map
 /** Answers a form. Where an answer about rights had no room for words, the agent hears them besides. */
 async function answerForm(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   item: PendingInteractionSummary,
   answers: Record<string, QuestionAnswer>,
   aboutRights: Record<string, QuestionAnswer>,
@@ -1018,7 +1018,7 @@ async function answerForm(
 const canAnswerForms = (room: RoomPluginApi) => typeof room.sdk?.threads?.interactions?.resolve === "function";
 
 /** A form from a chat of the Executive GM. */
-const isExecutivesForm = (room: RoomPluginApi, db: CommandCenterDb, item: PendingInteractionSummary): boolean =>
+const isExecutivesForm = (room: RoomPluginApi, db: ExecutiveCenterDb, item: PendingInteractionSummary): boolean =>
   !item.projectId &&
   item.category === "user_question" &&
   (item.threadId === db.getGmThreadId() || item.threadId === db.getExecutiveOpsThreadId()) &&
@@ -1037,7 +1037,7 @@ const readInTurn = inTurns(4);
  */
 async function answerExecutiveAboutRights(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   item: PendingInteractionSummary,
   read: ReadQuestion,
 ): Promise<boolean> {
@@ -1056,7 +1056,7 @@ async function answerExecutiveAboutRights(
 }
 
 /** The project in which the board may answer for its team, or null: then what an agent asks there stays with the owner. */
-function projectAnsweredByBoard(db: CommandCenterDb, item: PendingInteractionSummary): ProjectProfile | null {
+function projectAnsweredByBoard(db: ExecutiveCenterDb, item: PendingInteractionSummary): ProjectProfile | null {
   const project = item.projectId ? db.getProject(item.projectId) : null;
   if (project?.status !== "active" || project.pausedByOwner) return null;
   // A question of an agent is the team's to answer in every mode; a permission only in full autonomy.
@@ -1081,7 +1081,7 @@ const mayFormReachHim = (project: ProjectProfile, item: PendingInteractionSummar
   policyOf(project).autoAnswerRoutineQuestions === false || isGatedForm(project, textOfForm(item.questions));
 
 /** The questions of a form that an AI reads for rights. */
-function questionsToRead(room: RoomPluginApi, db: CommandCenterDb, item: PendingInteractionSummary): PendingInteractionQuestion[] {
+function questionsToRead(room: RoomPluginApi, db: ExecutiveCenterDb, item: PendingInteractionSummary): PendingInteractionQuestion[] {
   if (isExecutivesForm(room, db, item)) return item.questions;
   const project = item.category === "user_question" ? projectAnsweredByBoard(db, item) : null;
   if (!project) return [];
@@ -1097,7 +1097,7 @@ function questionsToRead(room: RoomPluginApi, db: CommandCenterDb, item: Pending
  */
 export async function autoResolveAutonomousInteractions(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId?: string,
 ): Promise<{
   resolvedIds: string[];

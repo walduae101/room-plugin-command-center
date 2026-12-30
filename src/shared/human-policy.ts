@@ -1,7 +1,7 @@
 import { onlySignsApp } from "./owner-gates";
 import { arabic } from "./arabic";
 /**
- * Browser-safe Human-Only Policy evaluator for Cloudroom Command Center.
+ * Browser-safe Human-Only Policy evaluator for Cloudroom Executive Center.
  * Ensures AI agents never offload AI-doable work (CLI, uploads, backups, HTTP checks,
  * local builds/scripts, evidence docs) to the human owner. Only irreducible physical,
  * auth/2FA/CAPTCHA, legal/payment, or verified external console gates are permitted.

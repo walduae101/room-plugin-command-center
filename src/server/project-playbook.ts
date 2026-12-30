@@ -1,5 +1,5 @@
 import type { LessonTriggerKind, ProjectLesson } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { redactSensitiveText } from "./project-memory";
 
 /**
@@ -7,7 +7,7 @@ import { redactSensitiveText } from "./project-memory";
  * so future worker threads never repeat the same failure pattern.
  */
 export function captureLessonFromFailure(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     projectId: string;
     ownedPaths?: string[];

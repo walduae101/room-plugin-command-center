@@ -9,7 +9,7 @@ import {
   makeThreadResponse,
 } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { evaluateTaskWithCritic } from "../src/server/critic";
 import { clearDeviceRequestState } from "../src/server/device-request";
 import { goOnWithoutTestDevice } from "../src/server/test-devices";
@@ -50,7 +50,7 @@ async function startBoard({ unreachable = false, lastAnswer = "", changed = 0 } 
   const sent: string[] = [];
   const prompts: string[] = [];
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       plugins: { list: async () => [] },
@@ -83,7 +83,7 @@ async function startBoard({ unreachable = false, lastAnswer = "", changed = 0 } 
   await plugin(bb);
   closing.push(() => harness.lifecycle.dispose());
   const rpc = harness.behavior.callRpc;
-  const db = new CommandCenterDb(bb.storage.database());
+  const db = new ExecutiveCenterDb(bb.storage.database());
   const { id: taskId } = db.createTask({ projectId: PROJECT, title: "Import the price list" });
   db.updateTask(taskId, { stage: "doing", activeThreadId: "thr_agent" });
   const agent = { boardRole: "worker", projectId: PROJECT, taskId };

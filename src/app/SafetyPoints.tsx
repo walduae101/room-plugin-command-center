@@ -142,7 +142,7 @@ export function SafetyPoints({ projectId, memory, locale, agentWorking }: Safety
               <span className="cc-answer-title">{time}</span>
               <span className="cc-answer-note">
                 {safetyReasonText(point.reason, ar)}
-                {point.store === "private" ? (ar ? arabic`، محفوظة في مجلد Command Center` : ", kept in Command Center's folder") : ""}
+                {point.store === "private" ? (ar ? arabic`، محفوظة في مجلد Executive Center` : ", kept in Executive Center's folder") : ""}
               </span>
             </span>
             {asking === key ? (

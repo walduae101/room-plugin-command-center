@@ -31,7 +31,7 @@ export function boardAction(ar: boolean) {
     { failed = NOT_DONE, done, about }: ActionTexts<T> = {},
   ): Promise<T | null> => {
     const tell = (reason: unknown, sentence?: string) => {
-      console.warn("[command-center]", reason);
+      console.warn("[executive-center]", reason);
       const text = sentence || ownerErrorText(reason, failed, ar);
       toast.error(about ? `${text} (${about})` : text);
       return null;
@@ -103,7 +103,7 @@ export async function holdAct(
     const board = await rpc.call("getBoardSnapshot", null).then((res) => res.snapshot, () => null);
     if (board) applySnapshot(board);
     if (board && isHeld(board, act.kind, act.id)) return "held";
-    console.warn("[command-center]", err);
+    console.warn("[executive-center]", err);
     toast.error(ownerErrorText(err, failed, ar));
     return null;
   }

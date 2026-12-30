@@ -8,7 +8,7 @@ import { answerInWords } from "../shared/owner-meaning";
 import { letSettingsCount } from "./all-projects";
 import { OwnerError, sayInBoardLanguage } from "./board-language";
 import { BoundedMap } from "./bounded-map";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { applyHumanEscalationChoice } from "./escalations";
 import { CLONE_TIMEOUT_MINUTES } from "./github-import";
 import {
@@ -59,7 +59,7 @@ function reasonOf(err: unknown): string {
  */
 export function createHeldActions(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   deps: {
     isDisposed: () => boolean;
     handBack: (sessionId: string, note?: string) => Promise<unknown>;

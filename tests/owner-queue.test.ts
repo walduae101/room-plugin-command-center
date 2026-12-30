@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { classifyPendingInteraction } from "../src/server/interaction-bridge";
 import { buildLiveSnapshot } from "../src/server/live-board";
 import { ownerHoldReason } from "../src/server/orchestrator";
@@ -15,7 +15,7 @@ const MIN = 60_000;
 afterEach(() => vi.useRealTimers());
 
 function newBoard(...names: string[]) {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects(names.map((name) => ({ id: `proj_${name.toLowerCase()}`, name })));
   return db;
 }

@@ -1,7 +1,8 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { agentsFillMemory } from "./machine-limit";
 import type { ThreadEntry, ThreadOverview } from "./thread-overview";
+import { isTeamChat } from "./workspaces";
 
 /**
  * An agent that has answered keeps its programs open: about 20 of them and 1 GB with Codex. Cloudroom ends them after
@@ -38,7 +39,7 @@ const memories = new WeakMap<RoomPluginApi, Memory>();
 /** Called with the chat list of each minute. */
 export async function endRestingSessions(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   chats: ThreadOverview | null,
   now = Date.now(),
 ): Promise<void> {
@@ -57,7 +58,7 @@ export async function endRestingSessions(
     const rested = now - since;
     if (rested > ENDED_ALREADY_MS) memory.ended.delete(chat.id);
     if (rested < REST_MS || rested > ENDED_ALREADY_MS) continue;
-    if (chat.originPluginId !== room.pluginId || keep.has(chat.id)) continue;
+    if (!isTeamChat(room, chat) || keep.has(chat.id)) continue;
     if (memory.ended.get(chat.id) !== since && rests(chat)) resting.push({ chat, since });
   }
   resting.sort((a, b) => a.since - b.since);

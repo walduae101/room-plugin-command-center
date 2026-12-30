@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ProjectProfile } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import type { ModelsChange } from "./rpc-contract";
 
 /** Agents, managers and projects with models of their own. */
@@ -27,7 +27,7 @@ const only = <T extends object, K extends keyof T>(row: T, keys: readonly K[]): 
 const modelsOfProject = (project: ProjectProfile) => only(project, PROJECT) as ModelsChange["projects"][number]["now"];
 
 /** Everything that decides which models are used, each with a name of its own. */
-function modelsNow(db: CommandCenterDb) {
+function modelsNow(db: ExecutiveCenterDb) {
   return {
     seats: new Map(db.listSeats().map((s) => [s.id, only(s, SEAT)])),
     overrides: new Map(db.listProjectSeatOverrides().map((o) => [JSON.stringify([o.projectId, o.seatId]), only(o, HERE)])),
@@ -44,7 +44,7 @@ function changedRows<T>(was: ReadonlyMap<string, T>, now: ReadonlyMap<string, T>
 }
 
 /** Runs all of `run` or nothing of it, and answers with what that has changed about the models. */
-export function changeModels(db: CommandCenterDb, run: () => void): ModelsChange {
+export function changeModels(db: ExecutiveCenterDb, run: () => void): ModelsChange {
   return db.atOnce(() => {
     const was = modelsNow(db);
     run();
@@ -69,7 +69,7 @@ function takenBack<T extends object>({ was, now }: { was: T; now: T }, current: 
 }
 
 /** For `changeModels`: only what the press has changed goes back, and only where that still stands. */
-export function takeBackModels(db: CommandCenterDb, { seats, overrides, projects, managers }: ModelsChange): void {
+export function takeBackModels(db: ExecutiveCenterDb, { seats, overrides, projects, managers }: ModelsChange): void {
   for (const { id, ...change } of seats) {
     const seat = db.getSeat(id);
     const next = seat && takenBack(change, only(seat, SEAT));
@@ -100,7 +100,7 @@ export function takeBackModels(db: CommandCenterDb, { seats, overrides, projects
 }
 
 /** For `changeModels`: the manager and every agent of a project work like the project itself. */
-export function followProject(db: CommandCenterDb, projectId: string): void {
+export function followProject(db: ExecutiveCenterDb, projectId: string): void {
   for (const { id } of db.listSeats().filter((s) => s.scope === "project" && s.projectId === projectId && !s.archived && s.lifecycleStatus !== "retired" && s.modelMode === "custom")) {
     db.upsertSeat({ id, modelMode: "auto" });
   }
@@ -111,7 +111,7 @@ export function followProject(db: CommandCenterDb, projectId: string): void {
 }
 
 /** For `changeModels`: these follow his list. Their own models stay saved. */
-export function followHisList(db: CommandCenterDb, who: WithOwnModels): void {
+export function followHisList(db: ExecutiveCenterDb, who: WithOwnModels): void {
   for (const id of who.seats) if (db.getSeat(id)) db.upsertSeat({ id, modelMode: "auto" });
   for (const { projectId, seatId } of who.overrides) {
     if (db.getProjectSeatOverride(projectId, seatId)) db.upsertProjectSeatOverride({ projectId, seatId, modelMode: "auto" });

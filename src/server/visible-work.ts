@@ -3,7 +3,7 @@ import type { DecisionCard, DesignOption, PipelineStep, TaskItem } from "../shar
 import { isHeldByOwner } from "../shared/governance-policy";
 import { AR, END, NOT_WORD, normalizeForMatching } from "../shared/owner-gates";
 import { CHANGEABLE_FOR_MS, firstRoundOf } from "../shared/owner-queue";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { asHeMeant, decisionAnswerIntent, pressedToo } from "./owner-answers";
 
 /**
@@ -383,11 +383,11 @@ export function isLookOfScreens(prompt: string, task: Pick<TaskItem, "title"> | 
 export const DESIGN_WAITS_MS = 2 * 60 * 60_000;
 
 /** He wants to choose later. */
-export const isOnHold = (db: CommandCenterDb, card: DecisionCard): boolean =>
+export const isOnHold = (db: ExecutiveCenterDb, card: DecisionCard): boolean =>
   card.status === "answered" && decisionAnswerIntent(db, card) === "hold";
 
 /** His newest answer in these rounds says that he chooses later, so nothing of it goes on without him. */
-export function choosesLater(db: CommandCenterDb, rounds: readonly DecisionCard[]): boolean {
+export function choosesLater(db: ExecutiveCenterDb, rounds: readonly DecisionCard[]): boolean {
   const newest = rounds.find((card) => card.status === "answered");
   return newest !== undefined && isOnHold(db, newest);
 }
@@ -399,14 +399,14 @@ const isSameMatter = (a: Round, b: Round): boolean =>
   a.taskId === b.taskId && (firstRoundOf(a) === firstRoundOf(b) || plain(a.prompt) === plain(b.prompt));
 
 /** Without options it was an ordinary question. */
-const designsOf = (db: CommandCenterDb, projectId: string): DecisionCard[] =>
+const designsOf = (db: ExecutiveCenterDb, projectId: string): DecisionCard[] =>
   db.listDesignDecisions(projectId).filter((card) => card.designOptions.length > 0);
 
 /**
  * What he was shown so far about the same screen or part, answered or not. Newest first, by his answer, or by when
  * it came to him as long as he has given none.
  */
-export const roundsOf = (db: CommandCenterDb, about: Round): DecisionCard[] =>
+export const roundsOf = (db: ExecutiveCenterDb, about: Round): DecisionCard[] =>
   about.projectId ? designsOf(db, about.projectId).filter((card) => isSameMatter(card, about)) : [];
 
 const nameOf = (option: DesignOption) => plain(option.title);
@@ -419,7 +419,7 @@ export const hasSameName = (a: DesignOption, b: DesignOption): boolean => nameOf
  * gives a reason for other words asks about something else. Null: about something else, or nobody can tell.
  */
 export function roundBefore(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   about: { projectId: string; taskId: string | null; prompt: string; options: readonly DesignOption[]; hasReason: boolean },
 ): DecisionCard | null {
   const cards = designsOf(db, about.projectId).filter((card) => card.taskId === about.taskId);
@@ -434,7 +434,7 @@ export function roundBefore(
 }
 
 /** Another screen or part of the same task that he has still to choose, now or later. */
-export function stillToChoose(db: CommandCenterDb, card: DecisionCard): DecisionCard | null {
+export function stillToChoose(db: ExecutiveCenterDb, card: DecisionCard): DecisionCard | null {
   if (!card.projectId || !card.taskId) return null;
   const others = designsOf(db, card.projectId).filter((other) => other.taskId === card.taskId && !isSameMatter(other, card));
   const waits = (other: DecisionCard) =>
@@ -443,7 +443,7 @@ export function stillToChoose(db: CommandCenterDb, card: DecisionCard): Decision
 }
 
 /** What an answered card says about the look. */
-export function lookOn(db: CommandCenterDb, card: DecisionCard, manual = card.manualAnswer): ProjectLook {
+export function lookOn(db: ExecutiveCenterDb, card: DecisionCard, manual = card.manualAnswer): ProjectLook {
   const choice = choiceOn(card, manual);
   if (choice.option) return { card, by: "owner", ...choice, earlier: [] };
   const rounds = roundsOf(db, card);
@@ -453,7 +453,7 @@ export function lookOn(db: CommandCenterDb, card: DecisionCard, manual = card.ma
 const MAX_LOOKS = 3;
 
 /** A look that he wants to choose later. It stays open, unless he has started or stopped its work himself without a choice. */
-function lookForLater(db: CommandCenterDb, card: DecisionCard): ProjectLook[] {
+function lookForLater(db: ExecutiveCenterDb, card: DecisionCard): ProjectLook[] {
   const open: ProjectLook = { card, by: "open", option: null, words: card.manualAnswer, earlier: [] };
   const task = card.taskId ? db.getTask(card.taskId) : null;
   // No work rests for it, so it is over once he can no longer choose there.
@@ -464,7 +464,7 @@ function lookForLater(db: CommandCenterDb, card: DecisionCard): ProjectLook[] {
 }
 
 /** The looks of screens that hold in this project now, newest first. A later card about the same screen takes the place of the earlier. */
-export function projectLooks(db: CommandCenterDb, projectId: string): ProjectLook[] {
+export function projectLooks(db: ExecutiveCenterDb, projectId: string): ProjectLook[] {
   const seen: DecisionCard[] = [];
   const looks: ProjectLook[] = [];
   for (const card of designsOf(db, projectId)) {

@@ -3,7 +3,7 @@ import { ownerGateReason, type OwnerGateCategory } from "../shared/governance-po
 import { heldKey } from "../shared/held-action";
 import type { DecisionCard, InteractionUiSpec } from "../shared/model";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { buildDecisionUiSpec } from "./generative-ui";
 import { sendPhonePushAlert, waitsForOwner } from "./phone-push";
 import { sendScreenNotice } from "./screen-notice";
@@ -11,7 +11,7 @@ import { sendScreenNotice } from "./screen-notice";
 /** Tells the owner on the screen and on his phone that a card waits for him, unless he wants to see it later. */
 export function callOwner(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   card: DecisionCard,
   { kind, reason, threadId }: { kind: "approval" | "decision"; reason: string; threadId?: string | null },
 ): void {
@@ -44,8 +44,8 @@ export function callOwner(
  */
 export function askOwnerAboutGate(
   room: RoomPluginApi,
-  db: CommandCenterDb,
-  input: Omit<Parameters<CommandCenterDb["askDecision"]>[0], "category" | "blocking" | "appliedChoice" | "ownerGate"> & {
+  db: ExecutiveCenterDb,
+  input: Omit<Parameters<ExecutiveCenterDb["askDecision"]>[0], "category" | "blocking" | "appliedChoice" | "ownerGate"> & {
     gate: OwnerGateCategory;
     /** The answers that mean nothing until he adds something, when somebody has read them. */
     needsWords?: readonly string[];

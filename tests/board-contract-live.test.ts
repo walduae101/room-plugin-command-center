@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   buildOwnerCardLayout,
   buildQuestionLayout,
@@ -48,7 +48,7 @@ describe("Real RPCs: one field, one bad row and long values", () => {
     const names = opts?.projects ?? ["Alpha"];
     let seq = 0;
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: { list: async () => [] },
@@ -287,8 +287,8 @@ describe("Real RPCs: one field, one bad row and long values", () => {
 
   it("a field that is left undefined by mistake does not close the board, and the log names it", async () => {
     const { board, warnings } = await setup();
-    const { getSnapshot } = CommandCenterDb.prototype;
-    const spy = vi.spyOn(CommandCenterDb.prototype, "getSnapshot").mockImplementation(function (this: CommandCenterDb, ...args) {
+    const { getSnapshot } = ExecutiveCenterDb.prototype;
+    const spy = vi.spyOn(ExecutiveCenterDb.prototype, "getSnapshot").mockImplementation(function (this: ExecutiveCenterDb, ...args) {
       const snapshot = getSnapshot.apply(this, args);
       return { ...snapshot, projects: snapshot.projects.map((p) => ({ ...p, lastActivityAt: undefined })) };
     });

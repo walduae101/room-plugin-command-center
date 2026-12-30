@@ -6,7 +6,7 @@ import { standsForObstacle } from "../shared/owner-waits";
 import { signInTitle } from "../shared/sign-in";
 import { ownerTime, plainTitle, taskName } from "../shared/ui-model";
 import { sayInBoardLanguage, type Say } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { leaveAgreementToHim } from "./earlier-answers";
 import { queueOf } from "./live-board";
 import { tellProjectGm } from "./orchestrator";
@@ -19,7 +19,7 @@ import { sendScreenNotice } from "./screen-notice";
  * The owner wants to see a matter again at this time; null brings it back now. A question that stands for what
  * its task is stuck on takes that obstacle with it: when the question goes, the obstacle is still put off.
  */
-export function putOff(db: CommandCenterDb, key: string, until: number | null): void {
+export function putOff(db: ExecutiveCenterDb, key: string, until: number | null): void {
   const { decisions, tasks } = db.getSnapshot();
   const card = decisions.find((d) => heldKey.answer(d.id) === key);
   const obstacle = card && standsForObstacle(card, tasks) ? db.findOpenEscalationByTask(card.taskId!) : null;
@@ -56,7 +56,7 @@ function asksFor(item: OwnerQueueItem, say: Say): string {
  * Tells the owner of what he has put off once its time has come, on the screen and, together with everything
  * else that waits for it, on his phone. What was settled meanwhile is not mentioned.
  */
-export function bringBackPutOff(room: RoomPluginApi, db: CommandCenterDb, now = Date.now()): void {
+export function bringBackPutOff(room: RoomPluginApi, db: ExecutiveCenterDb, now = Date.now()): void {
   const due = db.readPostponed().flatMap((m) => (m.until <= now && !m.back ? [m.key] : []));
   if (due.length === 0) return;
   db.markPostponed(due, "back");
@@ -94,7 +94,7 @@ export function bringBackPutOff(room: RoomPluginApi, db: CommandCenterDb, now = 
  * What he pressed did not work, and he may have closed the board by then. If the matter still waits for him at the
  * next look of the watchdog, his phone says so.
  */
-export function callBack(db: CommandCenterDb, key: string, why: string | null): void {
+export function callBack(db: ExecutiveCenterDb, key: string, why: string | null): void {
   const item = queueOf(db).waiting.find((other) => other.key === key);
   if (!item) return;
   const say = sayInBoardLanguage(db);
@@ -109,7 +109,7 @@ export function callBack(db: CommandCenterDb, key: string, why: string | null): 
 }
 
 /** Tells the manager of a project once what the owner answers later, so that he goes on and does not ask again. */
-export async function tellManagersOfPutOff(room: RoomPluginApi, db: CommandCenterDb, now = Date.now()): Promise<void> {
+export async function tellManagersOfPutOff(room: RoomPluginApi, db: ExecutiveCenterDb, now = Date.now()): Promise<void> {
   const untold = db.readPostponed().flatMap((m) => (m.until > now && !m.told ? [m.key] : []));
   if (untold.length === 0) return;
   const byProject = new Map<string | null, LaterItem[]>();

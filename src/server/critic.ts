@@ -13,7 +13,7 @@ import { wrapUntrustedData } from "./prompt-guard";
 import { redactSensitiveText } from "./redaction";
 import { readAttachedTexts } from "./review-material";
 import { readTaskChanges, type TaskChanges } from "./task-diff";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { hydrateTaskEnvironmentFromThread, resolveTaskWorktreeRoot } from "./workspaces";
 import { selectCrossProviderCriticHint } from "./adaptive-router";
 import {
@@ -47,7 +47,7 @@ function standInFor({ providerId, model }: { providerId: string; model: string }
 }
 
 /** The models that may answer the plugin's own short questions now, best first. */
-export function buildAiServiceModelCandidates(db: CommandCenterDb): AiServiceCandidate[] {
+export function buildAiServiceModelCandidates(db: ExecutiveCenterDb): AiServiceCandidate[] {
   const now = Date.now();
   const policy = db.getSmartHarnessPolicy();
   const choices = isStrictModelAllowlistActive(policy)
@@ -142,7 +142,7 @@ function takeFirstAnswer<T, A>(models: readonly T[], ask: (model: T, timeoutMs: 
  */
 export async function completeWithAiServicesFailover(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   args: {
     prompt: string;
     outputSchema: Record<string, never>;
@@ -310,7 +310,7 @@ function describeHandoff(packet: HandoffPacket): string[] {
  */
 export async function evaluateTaskWithCritic(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
 ): Promise<CriticDecision> {
   const snap = db.getSnapshot();
@@ -433,7 +433,7 @@ export async function evaluateTaskWithCritic(
   const files = wholeEntries(changeText, BLOCK_ROOM, "\n");
 
   const prompt = [
-    "You are an independent strict QA Critic for Cloudroom Command Center (Stage 2 review).",
+    "You are an independent strict QA Critic for Cloudroom Executive Center (Stage 2 review).",
     altProviderHint ? `Cross-provider diversity note: alternate healthy provider available (${altProviderHint}).` : "",
     "Decide whether this task can pass autonomously, needs concrete revision, or must escalate to the human owner.",
     formatSafetyRule("never pass work that went around one"),

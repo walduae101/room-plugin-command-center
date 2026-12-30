@@ -2,7 +2,7 @@ import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { HIS_DECISIONS } from "../shared/owner-gates";
 import { doOwnedPathsOverlap, type EscalationItem, type TaskItem } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { ensureProjectGmThread, startOrQueueTask } from "./orchestrator";
 import { wrapUntrustedData } from "./prompt-guard";
 import { redactSensitiveText } from "./redaction";
@@ -23,13 +23,13 @@ export const countRepairs = (esc: EscalationItem): number =>
   Math.max(0, ...repairsOf(esc).map((a) => Number(a.action.slice("self_heal:".length)) || 0));
 
 /** The task was given its new attempt and got no further: it is not repaired over and over, but set aside again. */
-export function isQuarantineRetry(db: CommandCenterDb, task: TaskItem): boolean {
+export function isQuarantineRetry(db: ExecutiveCenterDb, task: TaskItem): boolean {
   const state = db.getTaskStartState(task.id).quarantine;
   return state !== null && state.retrying && task.currentStepIndex <= state.stepIndex;
 }
 
 /** Sets a task aside whose automatic repairs did not work, so that the rest of the project goes on. */
-export function setTaskAside(db: CommandCenterDb, task: TaskItem, esc: EscalationItem): void {
+export function setTaskAside(db: ExecutiveCenterDb, task: TaskItem, esc: EscalationItem): void {
   const say = sayInBoardLanguage(db);
   const again = isQuarantineRetry(db, task) ? db.getTaskStartState(task.id).quarantine : null;
   const repairs = countRepairs(esc);
@@ -71,7 +71,7 @@ export function setTaskAside(db: CommandCenterDb, task: TaskItem, esc: Escalatio
 
 /** What makes another attempt worth it since the task was set aside, in words for its next agent. */
 function findNews(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   tasks: readonly TaskItem[],
   state: QuarantineState,
@@ -97,7 +97,7 @@ const optionsOf = (esc: EscalationItem | null) =>
 /** Once: what was tried, what research found, and what the manager can do about it. */
 async function tellManager(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   state: QuarantineState,
   now: number,
@@ -148,7 +148,7 @@ async function tellManager(
  */
 export async function retryQuarantinedTasks(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   now = Date.now(),
 ): Promise<string[]> {

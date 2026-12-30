@@ -8,7 +8,7 @@ import { fireEvent, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { selectAdaptiveModelCandidates } from "../src/server/adaptive-router";
 import {
   maybeCompactThreadContext,
@@ -90,7 +90,7 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", { timeout: GIT_SUITE_TIM
   }
 
   function makeDb() {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("en");
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     db.updateProjectProfile({
@@ -442,7 +442,7 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", { timeout: GIT_SUITE_TIM
       { component: ProjectMemoryPanel },
       { projectId: "proj_atlas", memory: null, lessons: [lesson], locale: "ar" },
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         rpc: {
           deleteProjectLesson: (input: unknown) => {
             deletedLessonIds.push((input as { id: string }).id);
@@ -476,7 +476,7 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", { timeout: GIT_SUITE_TIM
         modelStats: [{ modelKey: "prov_b/model-alt", total: 5, passed: 5, revised: 0, failed: 0 }],
       },
     });
-    const usage = renderSlot({ component: UsageAndQuality }, { locale: "ar" }, { pluginId: "command-center", rpc: {} });
+    const usage = renderSlot({ component: UsageAndQuality }, { locale: "ar" }, { pluginId: "executive-center", rpc: {} });
     expect(usage.container.textContent).toContain("نجح من أول محاولة: 100% من الأعمال. 3 أعمال أُضيفت إلى المشاريع. أوقفنا مرتين وكيلاً كان يكرر نفسه.");
     usage.lifecycle.unmount();
   });
@@ -570,7 +570,7 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", { timeout: GIT_SUITE_TIM
     await plugin(room as never);
 
     try {
-      const db = new CommandCenterDb(sqlite);
+      const db = new ExecutiveCenterDb(sqlite);
       db.updateProjectProfile({
         projectId: "proj_atlas",
         autonomyMode: "full_autonomous",

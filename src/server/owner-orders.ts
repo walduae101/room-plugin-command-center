@@ -12,7 +12,7 @@ import {
 } from "../shared/owner-order";
 import { looksLikePaperwork } from "../shared/paperwork";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { startOrQueueTask } from "./orchestrator";
 import { recordAndSyncOwnerDirective } from "./owner-directives";
 import { ownerHoldRefusal } from "./owner-hold";
@@ -50,13 +50,13 @@ function unclear(text: string): string[] {
   return [...insiderWords(text), ...(code ? [`"${code}" is a word for specialists`] : [])];
 }
 
-const isStopped = (db: CommandCenterDb, projectId: string): boolean => {
+const isStopped = (db: ExecutiveCenterDb, projectId: string): boolean => {
   const project = db.getProject(projectId);
   return !project || project.pausedByOwner || project.hidden || project.status === "paused";
 };
 
 /** Reads one proposal, or says in words for the manager why the owner does not get to see it. */
-function readProposal(db: CommandCenterDb, scope: string, raw: ProposedOrder): OwnerOrder | string {
+function readProposal(db: ExecutiveCenterDb, scope: string, raw: ProposedOrder): OwnerOrder | string {
   const title = oneLine(raw.title);
   const outcome = oneLine(raw.outcome);
   const ownerKeeps = oneLine(raw.ownerKeeps) || null;
@@ -152,7 +152,7 @@ function readProposal(db: CommandCenterDb, scope: string, raw: ProposedOrder): O
 
 /** Puts new proposals in place of the earlier ones in this chat. What he has just pressed stays. */
 export function proposeOrders(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   scope: string,
   proposals: readonly ProposedOrder[],
 ): { refusal: string } | { refusal: null; orders: OwnerOrder[] } {
@@ -175,17 +175,17 @@ const isAlternative = (order: OwnerOrder, other: OwnerOrder) =>
   other.id !== order.id && other.state === "proposed" && orderMatter(other) === orderMatter(order);
 
 /** He puts an order away. With an offer its alternatives go too. Whatever has begun goes on. */
-export function putOrderAway(db: CommandCenterDb, id: string): void {
+export function putOrderAway(db: ExecutiveCenterDb, id: string): void {
   const orders = db.listOwnerOrders();
   const away = orders.find((order) => order.id === id);
   if (!away) return;
   db.saveOwnerOrders(orders.filter((order) => order.id !== id && !(away.state === "proposed" && isAlternative(away, order))));
 }
 
-export const findOwnerOrder = (db: CommandCenterDb, id: string): OwnerOrder | null =>
+export const findOwnerOrder = (db: ExecutiveCenterDb, id: string): OwnerOrder | null =>
   db.listOwnerOrders().find((order) => order.id === id) ?? null;
 
-export function updateOwnerOrder(db: CommandCenterDb, id: string, patch: Partial<OwnerOrder>): void {
+export function updateOwnerOrder(db: ExecutiveCenterDb, id: string, patch: Partial<OwnerOrder>): void {
   db.saveOwnerOrders(db.listOwnerOrders().map((order) => (order.id === id ? { ...order, ...patch } : order)));
 }
 
@@ -195,7 +195,7 @@ export function updateOwnerOrder(db: CommandCenterDb, id: string, patch: Partial
  */
 export async function giveOrder(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   id: string,
   pressedAt: number,
   sendToManager: (scope: string, text: string) => Promise<unknown>,
@@ -275,7 +275,7 @@ export async function giveOrder(
 
 /** He wants the order otherwise: his words go to the manager who proposed it, and the order waits for the new one. */
 export async function askOrderChange(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   id: string,
   words: string,
   sendToManager: (scope: string, text: string) => Promise<unknown>,

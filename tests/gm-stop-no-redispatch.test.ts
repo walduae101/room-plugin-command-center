@@ -33,7 +33,7 @@ describe("Explicit stop is never undone by autopilot", () => {
     } = {};
     let seq = 0;
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: { list: async () => [] },
@@ -102,8 +102,8 @@ describe("Explicit stop is never undone by autopilot", () => {
     const before = spawned.length;
     await rpc("setProjectAutonomy", { projectId: "proj_alpha", autonomyMode: "full_autonomous" });
     await letCount(harness);
-    await harness.behavior.runSchedule("command-center-watchdog");
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(await task()).toMatchObject({ stage: "blocked", blockedKind: "owner_hold" });
     expect((await snapshot()).escalations.filter((e) => e.taskId === taskId)).toHaveLength(0);
     expect(spawned).toHaveLength(before);
@@ -184,8 +184,8 @@ describe("Explicit stop is never undone by autopilot", () => {
     });
     await rpc("setProjectAutonomy", { projectId: "proj_alpha", autonomyMode: "full_autonomous" });
     await letCount(harness);
-    await harness.behavior.runSchedule("command-center-watchdog");
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(spawned).toHaveLength(before);
     expect(await task()).toMatchObject({ stage: "blocked", blockedKind: "none" });
     expect((await snapshot()).escalations.filter((e) => e.taskId === taskId)).toHaveLength(0);
@@ -234,8 +234,8 @@ describe("Explicit stop is never undone by autopilot", () => {
     await rpc("setProjectAutonomy", { projectId: "proj_alpha", autonomyMode: "full_autonomous" });
     // The next check of the restarted plugin lets it count.
     bb.storage.database().exec("UPDATE coming_settings SET due_at = 0");
-    await harness.behavior.runSchedule("command-center-watchdog");
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(spawned).toHaveLength(before);
     expect(await task()).toMatchObject({ stage: "blocked", blockedKind: "none", currentStepIndex: 0 });
     const escalations = ((await rpc("getBoardSnapshot", null)) as {

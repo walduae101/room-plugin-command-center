@@ -1,7 +1,7 @@
 // @vitest-environment node
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { bootstrapGoalPlan } from "../src/server/goal-planner";
 import { evaluateTaskWithCritic } from "../src/server/critic";
 import { synthesizeTop3Fallback } from "../src/server/escalations";
@@ -9,7 +9,7 @@ import { syncProjectMemory } from "../src/server/project-memory";
 
 const GOAL = [
   "الرؤية العامة:",
-  "بناء وتطوير إضافة Command Center لتصبح مركز قيادة تنفيذياً",
+  "بناء وتطوير إضافة Executive Center لتصبح مركز قيادة تنفيذياً",
   "المحاور الأساسية:",
   "إدارة عدة مشاريع بالتوازي",
 ].join("\n");
@@ -25,7 +25,7 @@ const PLAN = {
 };
 
 function setup() {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "proj_x", name: "X" }]);
   return db;
 }

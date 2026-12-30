@@ -9,7 +9,7 @@ import {
   type FakePluginHost,
 } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   escalateToHuman,
   raiseWorkerObstacle,
@@ -93,7 +93,7 @@ async function setupNight() {
   let spawnSeq = 0;
 
   const host = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       hosts: { list: async () => [] },
@@ -210,7 +210,7 @@ async function setupNight() {
   const night = {
     dir,
     host,
-    db: new CommandCenterDb(host.bb.storage.database() as never),
+    db: new ExecutiveCenterDb(host.bb.storage.database() as never),
     threads,
     putThread,
     addRow,
@@ -607,7 +607,7 @@ describe("The end of a turn that the plugin did not hear or could not handle", (
     autonomousProject(night);
     const task = runningTask(night, "thr_plan");
     night.endTurn("thr_plan", { output: "The plan: three small steps." });
-    const find = vi.spyOn(CommandCenterDb.prototype, "findTaskByThreadId").mockImplementationOnce(() => {
+    const find = vi.spyOn(ExecutiveCenterDb.prototype, "findTaskByThreadId").mockImplementationOnce(() => {
       throw new Error("database is locked");
     });
     await night.announceEnd("thr_plan");
@@ -1684,7 +1684,7 @@ describe("A night", () => {
       await start(night, input);
       vi.setSystemTime(new Date(2026, 11, 29, 8));
       night.host = await night.host.harness.lifecycle.reload(plugin);
-      night.db = new CommandCenterDb(night.host.bb.storage.database() as never);
+      night.db = new ExecutiveCenterDb(night.host.bb.storage.database() as never);
       expect(mission(night).active).toBe(true);
       await sweep(night, 0);
       expect(mission(night).active).toBe(false);

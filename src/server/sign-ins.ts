@@ -3,7 +3,7 @@ import { lacksSignIn, signInTitle, whatWaitsForSignIn } from "../shared/sign-in"
 import { getEnabledAutoModelPlan, type CapabilityInventory, type SignInNeeded } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
 import { discoverHostCapabilities, getCachedCapabilities } from "./capability-registry";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { questionAbout } from "./escalations";
 import { queueOf } from "./live-board";
 import { scheduleDebouncedPublish } from "./orchestrator";
@@ -28,7 +28,7 @@ const serviceKey = (service: Service) => `service:${service.id}`;
 const servicesNow = (): Service[] => getCachedCapabilities()?.connectors ?? [];
 
 /** The open requests of work that is under way, and not in his own hands. */
-function openRequests(db: CommandCenterDb): Request[] {
+function openRequests(db: ExecutiveCenterDb): Request[] {
   const isUnderWay = ({ taskId, projectId }: { taskId: string; projectId: string }) => {
     const project = db.getProject(projectId);
     const task = db.getTask(taskId);
@@ -78,7 +78,7 @@ function requestsAbout({ ref, name }: Pick<SignInNeeded, "ref" | "name">, reques
  * Notes where only the owner can sign in, and tells him once of each: the providers on his own list, and the
  * services that work of his started projects waits for. While nobody knows better, a sign-in stays as it was.
  */
-export function noteSignIns(room: RoomPluginApi, db: CommandCenterDb, now = Date.now()): void {
+export function noteSignIns(room: RoomPluginApi, db: ExecutiveCenterDb, now = Date.now()): void {
   const before = new Map(db.listSignIns().map((signIn) => [signIn.id, signIn]));
   const health = new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
   const signedOut = readSignedOut(room);
@@ -116,7 +116,7 @@ export function noteSignIns(room: RoomPluginApi, db: CommandCenterDb, now = Date
   tellOwner(room, db, done, now);
 }
 
-function tellOwner(room: RoomPluginApi, db: CommandCenterDb, done: ReadonlySet<string>, now: number): void {
+function tellOwner(room: RoomPluginApi, db: ExecutiveCenterDb, done: ReadonlySet<string>, now: number): void {
   const heard = (JSON.parse(db.getMeta(TOLD_KEY) ?? "[]") as string[]).filter((id) => !done.has(id));
   const news = queueOf(db, now).waiting.flatMap((item) => (item.kind === "sign_in" && !heard.includes(item.id) ? [item] : []));
   const told = JSON.stringify([...heard, ...news.map((item) => item.id)]);
@@ -147,7 +147,7 @@ function tellOwner(room: RoomPluginApi, db: CommandCenterDb, done: ReadonlySet<s
 /** `handBack` and `answerObstacle` do what his own buttons on the card of such a request do. */
 export function createSignIns(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   deps: {
     handBack: (takeoverId: string, note: string) => Promise<unknown>;
     answerObstacle: (escalationId: string, words: string) => Promise<unknown>;

@@ -18,7 +18,7 @@ import {
   type TaskStartWait,
 } from "../shared/ui-model";
 import { BoundedMap } from "./bounded-map";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { hasCommits } from "./git";
 import { restsForOwner, restsUntilAnswer } from "../shared/owner-waits";
 import { newAgentsMustWait } from "./machine-limit";
@@ -138,7 +138,7 @@ export function clearNonGitProjectCache(projectId?: string): void {
  * True when the project has no Git worktrees, so all its agents work in the same folder. A repository
  * without a commit has nothing yet that a worktree could start from.
  */
-export function projectSharesOneFolder(db: CommandCenterDb, projectId: string): boolean {
+export function projectSharesOneFolder(db: ExecutiveCenterDb, projectId: string): boolean {
   const folder = db.getProject(projectId)?.sourcePath;
   try {
     if (folder && fs.existsSync(folder)) {
@@ -178,7 +178,7 @@ export type StartBoard = {
 const HELD_MERGE_KEEPS_FILES_MS = 10 * 60_000;
 
 export function loadStartBoard(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   now = Date.now(),
 ): StartBoard {
@@ -261,7 +261,7 @@ function pathHold(board: StartBoard, task: TaskItem): "running" | "unmerged" | n
 }
 
 /** Work inside a sentence: the owner knows it by its everyday name, his teams read English and know its title. */
-const nameIn = (db: CommandCenterDb, language: "ar" | "en") => (task: TaskItem) =>
+const nameIn = (db: ExecutiveCenterDb, language: "ar" | "en") => (task: TaskItem) =>
   isolated((db.getLocale() === language ? taskName(task) : task.title.trim()).slice(0, 60));
 
 export function waitReason(
@@ -318,7 +318,7 @@ export function findTaskHold(task: TaskItem, query: TaskStartQuery): TaskStartWa
  * It rests for a look that he wants to choose later. No manager starts it: he does, or his choice. `card`: where he said
  * so. `asked`: the new pictures that are in front of him since, which he has not answered yet.
  */
-export function findLookForLater(db: CommandCenterDb, task: TaskItem): { wait: TaskStartWait; card: DecisionCard; asked: DecisionCard | null } | null {
+export function findLookForLater(db: ExecutiveCenterDb, task: TaskItem): { wait: TaskStartWait; card: DecisionCard; asked: DecisionCard | null } | null {
   const { retry } = db.getTaskStartState(task.id);
   if (task.stage !== "backlog" || !retry || !restsUntilAnswer(retry)) return null;
   const waitsFor = db.getDecision(retry.questionId!);
@@ -329,7 +329,7 @@ export function findLookForLater(db: CommandCenterDb, task: TaskItem): { wait: T
 }
 
 /** Where he is asked before every task, one that never had an agent starts only by his own yes, whatever step a manager names. */
-export function waitForOwnerStart(db: CommandCenterDb, task: TaskItem, project: ProjectProfile | null): TaskStartWait | null {
+export function waitForOwnerStart(db: ExecutiveCenterDb, task: TaskItem, project: ProjectProfile | null): TaskStartWait | null {
   if (project?.autonomyMode !== "supervised" || (task.stage !== "backlog" && task.stage !== "blocked")) return null;
   const { ownerStarted, started } = db.getTaskStartState(task.id);
   if (ownerStarted || started) return null;
@@ -345,7 +345,7 @@ export function waitForOwnerStart(db: CommandCenterDb, task: TaskItem, project: 
  * read. Every path that starts an agent asks here.
  */
 export function findTaskStartWait(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   query: TaskStartQuery = {},
   board: StartBoard = loadStartBoard(db, task.projectId, query.now),
@@ -474,7 +474,7 @@ export function isPutOff(task: TaskItem, now = Date.now()): boolean {
 
 /** Shows on a queued task why it has no agent yet; that somebody asked for the start is kept. */
 export function recordStartWait(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   wait: TaskStartWait | null,
   asked = false,
@@ -492,7 +492,7 @@ const MAX_PENDING_FEEDBACK = 50;
  * end, because the last word counts. Null when it stands there already.
  */
 export function keepFeedback(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
   text: string,
   stepIndex: number | null,
@@ -512,7 +512,7 @@ export function keepFeedback(
   return id;
 }
 
-export function dropFeedback(db: CommandCenterDb, taskId: string, ids: readonly string[]): void {
+export function dropFeedback(db: ExecutiveCenterDb, taskId: string, ids: readonly string[]): void {
   const { feedback } = db.getTaskStartState(taskId);
   db.updateTaskStartState(taskId, { feedback: feedback.filter((f) => !ids.includes(f.id)) });
 }
@@ -522,7 +522,7 @@ export function dropFeedback(db: CommandCenterDb, taskId: string, ids: readonly 
  * back to an earlier step is not for this agent.
  */
 export function unheardFeedback(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: Pick<TaskItem, "id" | "currentStepIndex">,
   threadId: string,
 ): PendingFeedback[] {
@@ -536,7 +536,7 @@ export function unheardFeedback(
 
 /** The agent `threadId` has these instructions now. */
 export function markFeedbackHeard(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: Pick<TaskItem, "id" | "currentStepIndex">,
   threadId: string,
   ids: readonly string[],
@@ -589,7 +589,7 @@ export const START_RETRY_MINUTES = [1, 2, 5, 15] as const;
  * error's `retryAt`; when nobody knows that moment (null), it looks again after the longest pause.
  */
 export function noteFailedStart(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
   error: unknown,
   cause: { ar: string; en: string },

@@ -5,14 +5,14 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { evaluateTaskWithCritic } from "../src/server/critic";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { recordChangeRequest } from "../src/server/review-rounds";
 
 let root = "";
-let db: CommandCenterDb;
+let db: ExecutiveCenterDb;
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "cc-review-"));
-  db = new CommandCenterDb(new Database(":memory:"));
+  db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "proj_alpha", name: "Alpha" }]);
 });
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));

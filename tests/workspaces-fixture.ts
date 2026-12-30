@@ -8,7 +8,7 @@ import {
   makeThreadResponse,
 } from "@cloudroom-dev/plugin-sdk/testing";
 import { vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { actsOn } from "./by-hand";
 import { git } from "./merge-train-fixture";
 
@@ -353,7 +353,7 @@ export function makeCloudroom(root: string, projects: readonly HostProject[]) {
           archivedAt: null,
           pinnedAt: null,
           parentThreadId: null,
-          originPluginId: "command-center",
+          originPluginId: "executive-center",
           metadata,
           visibility: String(args.visibility ?? "visible"),
           providerId: String(args.providerId ?? ""),
@@ -555,7 +555,7 @@ export async function startBoard(
   const cloudroom = makeCloudroom(root, [{ id: "proj_w", name: "Workshop", path: folder }]);
   const dataDir = path.join(root, "data");
   fs.mkdirSync(dataDir);
-  const host = createFakePluginHost({ pluginId: "command-center", dataDir, sdk: cloudroom.sdk as never });
+  const host = createFakePluginHost({ pluginId: "executive-center", dataDir, sdk: cloudroom.sdk as never });
   await plugin(host.bb);
   let harness = host.harness;
   cloudroom.hooks.onEvent = (event, payload) => harness.behavior.emitThreadEvent(event as never, payload as never);
@@ -565,10 +565,10 @@ export async function startBoard(
     folder,
     dataDir,
     room: host.bb,
-    db: new CommandCenterDb(host.bb.storage.database()),
+    db: new ExecutiveCenterDb(host.bb.storage.database()),
     rpc: (method: string, input?: unknown) => harness.behavior.callRpc(method, input) as Promise<never>,
     /** What the owner has pressed, carried out at once. */
-    hand: actsOn(host.bb, new CommandCenterDb(host.bb.storage.database())),
+    hand: actsOn(host.bb, new ExecutiveCenterDb(host.bb.storage.database())),
     schedule: (name: string) => harness.behavior.runSchedule(name),
     fetch: (route: string) => harness.behavior.fetchHttp("GET", route),
     logged: () => harness.inspection.logEntries.map((entry) => entry.message).join("\n"),
@@ -603,7 +603,7 @@ export async function startBoard(
       const fresh = await harness.lifecycle.reload((await import("../server")).default);
       harness = fresh.harness;
       board.room = fresh.bb;
-      board.db = new CommandCenterDb(fresh.bb.storage.database());
+      board.db = new ExecutiveCenterDb(fresh.bb.storage.database());
       // With the fresh modules, as they know nothing of what the old ones had under way.
       board.hand = (await import("./by-hand")).actsOn(board.room, board.db);
     },

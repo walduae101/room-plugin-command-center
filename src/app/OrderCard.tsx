@@ -195,7 +195,7 @@ export function OrderCard({
     setSelectedProjectId(order.projectId);
     setActiveTab("plan");
     setGmChatScope(scope);
-    navigate.toPluginPanel("command-center");
+    navigate.toPluginPanel("executive-center");
     onLeave?.();
   };
 

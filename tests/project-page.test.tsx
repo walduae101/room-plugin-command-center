@@ -70,7 +70,7 @@ async function openShop(base: Partial<BoardSnapshot> = {}, rpc: Handlers = {}, s
   setSelectedProjectId("p_shop");
   setActiveTab("plan");
   const view = renderSlot(app.navPanels[0]!, { subPath: "" } as never, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     sdk: { threads: { events: { list: async () => [] } } } as never,
     sidebarThreads: { threads: sideBar } as never,
     experimental_openFixedTab: (tab: unknown) => (opened.push(tab), true),

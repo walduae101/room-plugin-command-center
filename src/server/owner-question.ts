@@ -9,7 +9,7 @@ import { completeWithAiServicesFailover, READERS_ANSWER_WITHIN_MS } from "./crit
 import { readForEarlierAnswer, sendBackAnswered } from "./earlier-answers";
 import { sendOwnerWords } from "./owner-directives";
 import { BoundedMap } from "./bounded-map";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import {
   ensureExecutiveGmOpsThread,
   goalQuestionKey,
@@ -132,7 +132,7 @@ function numbered(numbers: unknown, choices: readonly string[]): string[] | unde
 type AskedOfHim = OwnerQuestion & { projectId: string | null; behindIt?: string };
 
 /** One AI reads the question the way the owner will. Null when no AI could: then the question is not held up. */
-export async function readAsOwner(room: RoomPluginApi, db: CommandCenterDb, question: AskedOfHim): Promise<OwnerReading | null> {
+export async function readAsOwner(room: RoomPluginApi, db: ExecutiveCenterDb, question: AskedOfHim): Promise<OwnerReading | null> {
   if (typeof room.experimental_aiServices?.complete !== "function") return null;
   const { behindIt = "" } = question;
   if (behindIt.length > MOST_CHARS) return null;
@@ -274,7 +274,7 @@ const wordsOf = ({ prompt, choices }: OwnerQuestion) => JSON.stringify([prompt, 
  */
 async function readForRights(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   request: Request | null,
   question: AskedOfHim,
   { needsHisReader, isReadInHisPlace = true }: { needsHisReader: boolean; isReadInHisPlace?: boolean },
@@ -300,7 +300,7 @@ async function readForRights(
  */
 export async function judgeQuestion(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   question: OwnerQuestion & {
     projectId: string | null;
     /** The work that waits for it. */
@@ -410,7 +410,7 @@ export async function judgeQuestion(
 }
 
 /** The board asks this one itself or it shows pictures to choose from: no manager can write it again. */
-export function isBoardsOwnQuestion(db: CommandCenterDb, card: DecisionCard): boolean {
+export function isBoardsOwnQuestion(db: ExecutiveCenterDb, card: DecisionCard): boolean {
   return (
     card.designOptions.length > 0 ||
     pageQuestionId(db) === card.id ||
@@ -421,7 +421,7 @@ export function isBoardsOwnQuestion(db: CommandCenterDb, card: DecisionCard): bo
 
 /** The open question an agent wants to replace, or why it cannot. */
 export function questionToReplace(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   id: string,
   projectId: string | null,
 ): { card: DecisionCard; error: null } | { card: null; error: string } {
@@ -436,7 +436,7 @@ export function questionToReplace(
 }
 
 /** The tasks that rested for one question rest for the next one now, or may start. */
-function moveRestingTasks(db: CommandCenterDb, projectId: string, questionId: string, nextId: string | null): string[] {
+function moveRestingTasks(db: ExecutiveCenterDb, projectId: string, questionId: string, nextId: string | null): string[] {
   return tasksPutOffFor(db, projectId, questionId).map((task) => {
     const { retry } = db.getTaskStartState(task.id);
     db.updateTaskStartState(task.id, { retry: nextId && retry ? { ...retry, questionId: nextId } : null });
@@ -448,11 +448,11 @@ function moveRestingTasks(db: CommandCenterDb, projectId: string, questionId: st
 }
 
 /** Nobody waits for the answer to this question any more. */
-export const letTasksGoOn = (db: CommandCenterDb, projectId: string, questionId: string): string[] =>
+export const letTasksGoOn = (db: ExecutiveCenterDb, projectId: string, questionId: string): string[] =>
   moveRestingTasks(db, projectId, questionId, null);
 
 /** Takes a question away. The tasks that rested for it rest for `next` now, or may start. */
-export function replaceQuestion(db: CommandCenterDb, old: DecisionCard, next: DecisionCard | null): void {
+export function replaceQuestion(db: ExecutiveCenterDb, old: DecisionCard, next: DecisionCard | null): void {
   if (old.projectId) moveRestingTasks(db, old.projectId, old.id, next?.blocking ? next.id : null);
   db.deleteDecision(old.id);
 }
@@ -463,7 +463,7 @@ export function replaceQuestion(db: CommandCenterDb, old: DecisionCard, next: De
  */
 export async function settleQuestion(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   card: DecisionCard,
   settled: string,
 ): Promise<string | null> {
@@ -493,7 +493,7 @@ const LONG_AGO = 1;
 /** Tells the manager to write open questions again, or to settle them. One message per project. */
 export async function sendQuestionsBack(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   cards: readonly DecisionCard[],
   by: "owner" | "rules",
@@ -526,7 +526,7 @@ export async function sendQuestionsBack(
 }
 
 /** The same for an obstacle. Only the executive manager can hand one to the owner, so he writes it again. */
-export async function sendObstacleBack(room: RoomPluginApi, db: CommandCenterDb, esc: EscalationItem): Promise<boolean> {
+export async function sendObstacleBack(room: RoomPluginApi, db: ExecutiveCenterDb, esc: EscalationItem): Promise<boolean> {
   db.updateEscalation(esc.id, { sentBackAt: Date.now() });
   try {
     const { threadId } = await ensureExecutiveGmOpsThread(room, db);
@@ -556,7 +556,7 @@ export async function sendObstacleBack(room: RoomPluginApi, db: CommandCenterDb,
  * The executive manager settles an obstacle himself that the owner sent back to him.
  * Only when a reader in the owner's place agrees, as for a question.
  */
-export async function takeObstacleBack(room: RoomPluginApi, db: CommandCenterDb, esc: EscalationItem): Promise<string | null> {
+export async function takeObstacleBack(room: RoomPluginApi, db: ExecutiveCenterDb, esc: EscalationItem): Promise<string | null> {
   const { request, question } = obstacleForReaders(db, esc);
   const { isRights, reading } = await readForRights(room, db, request, question, { needsHisReader: NEVER_ABOUT_RIGHTS.has(esc.ownerGate ?? "none") });
   if (!isRights && reading?.gate !== "none") {
@@ -574,7 +574,7 @@ const unread = new BoundedMap<string, number>(200);
 let judging = false;
 
 /** A question he is asked now that was put to him before a reader judged every one of them. */
-function hasNoJudgement(db: CommandCenterDb, card: DecisionCard, now: number): boolean {
+function hasNoJudgement(db: ExecutiveCenterDb, card: DecisionCard, now: number): boolean {
   if (!decisionWaitsForOwner(card) || (card.ownerGate && card.needsWords) || isBoardsOwnQuestion(db, card)) return false;
   if (now - (unread.get(card.id) ?? 0) < CARD_READ_AGAIN_AFTER_MS) return false;
   if (!card.projectId) return true;
@@ -583,7 +583,7 @@ function hasNoJudgement(db: CommandCenterDb, card: DecisionCard, now: number): b
 }
 
 /** Whose decision it is and what its answers need and stop. A gate that is already stored stays. */
-function storeJudgement(db: CommandCenterDb, card: DecisionCard, reading: OwnerReading): OwnerGateCategory {
+function storeJudgement(db: ExecutiveCenterDb, card: DecisionCard, reading: OwnerReading): OwnerGateCategory {
   const gate = card.ownerGate ?? reading.gate;
   const marks = db.getChoiceIntents("decisions", card.id);
   const marked = marks.length > 0 ? card.choices.map((choice) => marks.find((m) => m.text === choice)?.intent) : undefined;
@@ -600,7 +600,7 @@ function storeJudgement(db: CommandCenterDb, card: DecisionCard, reading: OwnerR
  * the reader finds is stored with the card; its text stays. What the team can settle goes on with its
  * own recommendation, or back to its manager; the owner can still change it.
  */
-export async function judgeOpenQuestions(room: RoomPluginApi, db: CommandCenterDb, now = Date.now()): Promise<void> {
+export async function judgeOpenQuestions(room: RoomPluginApi, db: ExecutiveCenterDb, now = Date.now()): Promise<void> {
   if (judging) return;
   judging = true;
   let left = READINGS_PER_RUN;
@@ -633,7 +633,7 @@ export async function judgeOpenQuestions(room: RoomPluginApi, db: CommandCenterD
 }
 
 /** A question that waits for him, unless he has answered it: his words count before they are sent, and also when that failed. */
-function rightsCard(db: CommandCenterDb, id: string): DecisionCard | null {
+function rightsCard(db: ExecutiveCenterDb, id: string): DecisionCard | null {
   const card = db.getDecision(id);
   if (!card || !decisionWaitsForOwner(card) || isBoardsOwnQuestion(db, card)) return null;
   // The Executive GM also asks without a project.
@@ -643,7 +643,7 @@ function rightsCard(db: CommandCenterDb, id: string): DecisionCard | null {
 }
 
 /** Tells whoever asked. A question without a project comes from the chat in which the owner talks with the Executive GM. */
-async function tellAsker(room: RoomPluginApi, db: CommandCenterDb, projectId: string | null, text: string): Promise<void> {
+async function tellAsker(room: RoomPluginApi, db: ExecutiveCenterDb, projectId: string | null, text: string): Promise<void> {
   if (projectId) {
     await tellProjectGm(room, db, projectId, text);
     return;
@@ -656,7 +656,7 @@ async function tellAsker(room: RoomPluginApi, db: CommandCenterDb, projectId: st
 /** For a card that he has already. The check of each minute does not ask about it again and again, nor right after it was judged. */
 export async function mayBeTakenAway(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   request: Request | null,
   question: AskedOfHim,
   named: OwnerGateCategory,
@@ -671,7 +671,7 @@ export async function mayBeTakenAway(
  * Questions, obstacles and requests for help about rights that reached him before the board noticed such. No answer is chosen for
  * him: the card goes, its manager hears the rule with all that the card said, and the work goes on.
  */
-async function takeRightsAway(room: RoomPluginApi, db: CommandCenterDb): Promise<void> {
+async function takeRightsAway(room: RoomPluginApi, db: ExecutiveCenterDb): Promise<void> {
   for (const { id } of db.listOpenDecisions()) {
     const card = rightsCard(db, id);
     if (!card || !(await mayBeTakenAway(room, db, rightsRequest(card), card, card.ownerGate ?? "none"))) continue;
@@ -703,7 +703,7 @@ async function takeRightsAway(room: RoomPluginApi, db: CommandCenterDb): Promise
   await goOnWithoutProof(room, db);
 }
 
-async function giveQuestionToTeam(room: RoomPluginApi, db: CommandCenterDb, card: DecisionCard): Promise<void> {
+async function giveQuestionToTeam(room: RoomPluginApi, db: ExecutiveCenterDb, card: DecisionCard): Promise<void> {
   const projectId = card.projectId!;
   const choice = card.recommendedChoices.find((c) => card.choices.includes(c));
   const ar = db.getLocale() === "ar";
@@ -756,7 +756,7 @@ async function giveQuestionToTeam(room: RoomPluginApi, db: CommandCenterDb, card
 }
 
 /** Questions from before these rules: their manager is asked once to write them again. */
-export async function sendBackConfusingQuestions(room: RoomPluginApi, db: CommandCenterDb): Promise<number> {
+export async function sendBackConfusingQuestions(room: RoomPluginApi, db: ExecutiveCenterDb): Promise<number> {
   const byProject = new Map<string, DecisionCard[]>();
   for (const card of db.listOpenDecisions()) {
     const project = card.projectId ? db.getProject(card.projectId) : null;

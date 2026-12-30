@@ -39,7 +39,7 @@ describe("project-identity (Homepage parity)", () => {
 
   it("encodes project icon URLs safely", () => {
     expect(buildProjectIconUrl("proj_a b")).toBe(
-      "/api/v1/plugins/command-center/http/project-icon?projectId=proj_a%20b",
+      "/api/v1/plugins/executive-center/http/project-icon?projectId=proj_a%20b",
     );
   });
 });

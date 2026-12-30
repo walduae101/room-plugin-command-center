@@ -17,7 +17,7 @@ import {
   type ChoiceForAll,
   type ProjectProfile,
 } from "../shared/ui-model";
-import { LATER_PROJECTS, policyFrom, savedPolicyForMode, type ComingSetting, type CommandCenterDb, type SavedCapabilityPolicy } from "./db";
+import { LATER_PROJECTS, policyFrom, savedPolicyForMode, type ComingSetting, type ExecutiveCenterDb, type SavedCapabilityPolicy } from "./db";
 import {
   lowerMode,
   nightProjectOf,
@@ -74,7 +74,7 @@ function split(wanted: Wanted): { policy: Record<string, PressedValue>; others: 
 const withoutNull = <T extends object>(values: T): T => Object.fromEntries(Object.entries(values).filter(([, value]) => value !== null)) as T;
 
 /** One project, or `LATER_PROJECTS`: what is saved there, and what is still coming. */
-function readSettings(db: CommandCenterDb, projectId: string) {
+function readSettings(db: ExecutiveCenterDb, projectId: string) {
   const coming = new Map(db.listComingSettings().flatMap((c) => (c.projectId === projectId ? [[c.setting, c] as const] : [])));
   const project = projectId === LATER_PROJECTS ? null : db.getProject(projectId);
   const choice: ChoiceForAll = project
@@ -102,7 +102,7 @@ function readSettings(db: CommandCenterDb, projectId: string) {
 }
 
 /** Saves what counts from now on. Null takes a choice of his away. */
-function writeSettings(db: CommandCenterDb, projectId: string, wanted: Wanted): void {
+function writeSettings(db: ExecutiveCenterDb, projectId: string, wanted: Wanted): void {
   const { policy, others } = split(wanted);
   if (projectId === LATER_PROJECTS) {
     const { policy: hadPolicy, ...had } = db.getChoiceForNewProjects();
@@ -126,7 +126,7 @@ const newPress = (): Press => ({ press: makeId("press"), dueAt: Date.now() + HOL
 
 /** One press on some settings of a project. `setApart`: whether a choice for all has to leave them alone now; null where that stays. */
 function pressOn(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   wanted: Wanted,
   { press, dueAt }: Press,
@@ -205,7 +205,7 @@ function pressOn(
 
 /** The board as his pages show it: also with what is still coming. */
 export function asHeChose(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   board: Pick<BoardSnapshot, "projects" | "chosenForAll" | "overnightMission">,
 ): Pick<BoardSnapshot, "projects" | "chosenForAll" | "overnightMission"> {
   const byProject = new Map<string, Wanted>();
@@ -245,7 +245,7 @@ export function asHeChose(
 }
 
 /** What he sees before he presses: the projects that a choice for all is about, and what they have in common. */
-function readView(db: CommandCenterDb) {
+function readView(db: ExecutiveCenterDb) {
   const { projects, chosenForAll, overnightMission } = asHeChose(db, {
     projects: db.listProjects(),
     chosenForAll: db.getChoiceForNewProjects(),
@@ -275,7 +275,7 @@ function readView(db: CommandCenterDb) {
 const MARKED_ONCE = "own_settings_marked";
 
 /** Earlier versions did not keep what he has set apart. So what differs now counts as that, once. */
-function markWhatDiffers(db: CommandCenterDb): void {
+function markWhatDiffers(db: ExecutiveCenterDb): void {
   if (db.getMeta(MARKED_ONCE)) return;
   const { projects, seen, inUse, usual, commonOf } = readView(db);
   if (seen.length === 0) return;
@@ -292,7 +292,7 @@ function markWhatDiffers(db: CommandCenterDb): void {
 }
 
 /** What he chooses for one project. Where that is not what the others have, the project is set apart. */
-export function chooseHere(db: CommandCenterDb, projectId: string, wanted: Wanted): SettingsBefore {
+export function chooseHere(db: ExecutiveCenterDb, projectId: string, wanted: Wanted): SettingsBefore {
   markWhatDiffers(db);
   const { seen, usual } = readView(db);
   const press = newPress();
@@ -307,7 +307,7 @@ export function chooseHere(db: CommandCenterDb, projectId: string, wanted: Wante
  * One choice for the projects he sees and for those that come later. What he has set apart stays as it is, unless
  * he makes it like the others: that is about the exceptions only.
  */
-export function chooseEverywhere(db: CommandCenterDb, { policy, ...choice }: ChoiceForAll, exceptionsToo = false): SettingsBefore {
+export function chooseEverywhere(db: ExecutiveCenterDb, { policy, ...choice }: ChoiceForAll, exceptionsToo = false): SettingsBefore {
   markWhatDiffers(db);
   const { seen, inUse } = readView(db);
   const press = newPress();
@@ -336,15 +336,15 @@ type TakenBack = Change & { projectId: string; press?: string; mode?: ModeBefore
 const TAKEN_BACK = "presses_taken_back_under_newer_ones";
 /** Nobody can take back an older press than this any more. */
 const TAKEN_BACK_FOR_MS = 10 * 60_000;
-const readTakenBack = (db: CommandCenterDb): TakenBack[] =>
+const readTakenBack = (db: ExecutiveCenterDb): TakenBack[] =>
   (JSON.parse(db.getMeta(TAKEN_BACK) ?? "[]") as TakenBack[]).filter(({ at }) => Date.now() - at < TAKEN_BACK_FOR_MS);
-const keepTakenBack = (db: CommandCenterDb, all: readonly TakenBack[]) => db.setMeta(TAKEN_BACK, JSON.stringify(all));
+const keepTakenBack = (db: ExecutiveCenterDb, all: readonly TakenBack[]) => db.setMeta(TAKEN_BACK, JSON.stringify(all));
 
 /**
  * Back to how it was before one press. Where something else stands now, that is not of this press and stays.
  * The answer: whether something that waits for the end of this time had counted already.
  */
-export function takeBack(db: CommandCenterDb, { press, projects }: SettingsBefore): boolean {
+export function takeBack(db: ExecutiveCenterDb, { press, projects }: SettingsBefore): boolean {
   let takenBack = readTakenBack(db);
   let hadCounted = false;
   for (const { projectId, changes, mode: itsMode } of projects) {
@@ -389,7 +389,7 @@ export function takeBack(db: CommandCenterDb, { press, projects }: SettingsBefor
   return hadCounted;
 }
 
-function putModeBack(db: CommandCenterDb, projectId: string, own: AutonomyMode, { worked, switches, tonight }: ModeBefore): void {
+function putModeBack(db: ExecutiveCenterDb, projectId: string, own: AutonomyMode, { worked, switches, tonight }: ModeBefore): void {
   if (!tonight) return saveMode(db, projectId, own, switches);
   const isStillNight = db.getOvernightMission()?.active === true;
   const back = putNightProjectBack(db, tonight);
@@ -397,7 +397,7 @@ function putModeBack(db: CommandCenterDb, projectId: string, own: AutonomyMode, 
 }
 
 /** Lets everything count whose time to take it back is over. False when nothing was due. */
-export function applyDueSettings(db: CommandCenterDb, now: number): boolean {
+export function applyDueSettings(db: ExecutiveCenterDb, now: number): boolean {
   const byProject = new Map<string, Wanted>();
   for (const { projectId, setting, value } of db.takeDueSettings(now)) {
     byProject.set(projectId, { ...byProject.get(projectId), [setting]: value });

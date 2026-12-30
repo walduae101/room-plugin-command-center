@@ -627,7 +627,7 @@ function closeWindow(dialog: HTMLElement, opener: HTMLElement) {
 }
 
 const show = (component: () => ReactNode, rpc: Record<string, unknown> = {}) =>
-  renderSlot({ component }, {}, { pluginId: "command-center", rpc: rpc as never });
+  renderSlot({ component }, {}, { pluginId: "executive-center", rpc: rpc as never });
 
 /** Shows a component and returns what changes its props while it is open, as an update of the board does. */
 function showLive<P extends object>(component: (props: P) => ReactNode, first: P) {
@@ -1164,7 +1164,7 @@ describe.each(["ar", "en"] as const)("the windows of the plugin (%s)", (locale) 
         ),
       },
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         openFilePreview: () => false,
         rpc: {
           resolveAndPreviewChatFile: (input: { inspectOnly?: boolean }) =>

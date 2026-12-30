@@ -21,7 +21,7 @@ import { nameOf } from "../src/app/OwnerCards";
 import { LaterMatters } from "../src/app/QuietFolds";
 import { applySnapshot, resetUiStateForTest, SETTLE_MS, useBoardUi } from "../src/app/store";
 import { keptState } from "../src/app/ui";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import type { OwnerAct } from "../src/server/held-actions";
 import { classifyPendingInteraction } from "../src/server/interaction-bridge";
 import { requestAgentTakeoverHandoff, takeOverTaskLive } from "../src/server/takeover";
@@ -37,7 +37,7 @@ type Handlers = Record<string, (input: never) => unknown>;
 type Desk = ReturnType<typeof newDesk>;
 
 /** The board as the server keeps it, and the open requests of the agents beside it. */
-function newDesk(locale: BoardLocale = "en", db = new CommandCenterDb(new Database(":memory:"))) {
+function newDesk(locale: BoardLocale = "en", db = new ExecutiveCenterDb(new Database(":memory:"))) {
   db.syncProjects([
     { id: NOVA, name: "Nova" },
     { id: "proj_atlas", name: "Atlas" },
@@ -87,7 +87,7 @@ function newDesk(locale: BoardLocale = "en", db = new CommandCenterDb(new Databa
 const forTheTeam = { ownerKind: "agent", humanOnlyReason: null, humanOnlyJustification: "" } as const;
 
 /** The steps that only he can do stay with him, whoever has the task. */
-function handOver(db: CommandCenterDb, taskId: string): void {
+function handOver(db: ExecutiveCenterDb, taskId: string): void {
   for (const step of db.getSnapshot().subtasks) {
     if (step.taskId !== taskId || step.ownerKind !== "human" || step.status === "done") continue;
     if (!evaluateHumanOnlyClaim({ ...step, requireJustification: false }).allowed) db.updateSubtask(step.id, forTheTeam);
@@ -96,7 +96,7 @@ function handOver(db: CommandCenterDb, taskId: string): void {
 }
 
 /** What comes of a press, as far as the board shows it. */
-function carryOut(db: CommandCenterDb, act: OwnerAct): void {
+function carryOut(db: ExecutiveCenterDb, act: OwnerAct): void {
   if (act.kind === "approve" || act.kind === "done") db.updateTask(act.id, { stage: "done", progressPct: 100 }, "owner");
   if (act.kind === "changes") db.updateTask(act.id, { stage: "doing" }, "owner");
   if (act.kind === "step_done") db.updateSubtask(act.id, { status: "done" });
@@ -173,7 +173,7 @@ function openHome(desk: Desk, { rpc = {}, askedCard = null }: { rpc?: Handlers; 
   }
   applySnapshot(desk.board(), { source: "rpc" });
   const view = renderSlot({ component: Host }, {}, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     rpc: { ...serverOf(desk), ...rpc } as never,
     sdk: { threads: { events: { list: async () => [] } } } as never,
   });
@@ -762,7 +762,7 @@ describe("an agent asks something in the middle of its work", () => {
 
 const TAKEOVERS = TAKEOVER_KINDS;
 /** The host as far as a hand-off needs it: nothing is running, so there is nothing to stop or to open. */
-const quietRoom = { pluginId: "command-center", log: { info: () => {}, warn: () => {}, error: () => {} }, realtime: { publish: () => {} }, sdk: {} } as never;
+const quietRoom = { pluginId: "executive-center", log: { info: () => {}, warn: () => {}, error: () => {} }, realtime: { publish: () => {} }, sdk: {} } as never;
 
 describe("a step that needs the owner's own hands", () => {
   /** An agent asks for his hands, through the code of the real server. */
@@ -1853,7 +1853,7 @@ describe("work that stands still", () => {
     const work = stopped(desk, { title: "Draw the start page", blockedKind: "owner_hold", blockedReason: "Stopped by the owner. It goes on only when the owner starts it again." });
     const [onOpenTask, snapshot] = [vi.fn(), desk.board()];
     const Part = () => <LaterMatters items={ownerQueue(snapshot).later} snapshot={snapshot} locale="en" onShowCard={vi.fn()} onOpenTask={onOpenTask} />;
-    const view = renderSlot({ component: Part }, {}, { pluginId: "command-center", rpc: serverOf(desk) as never });
+    const view = renderSlot({ component: Part }, {}, { pluginId: "executive-center", rpc: serverOf(desk) as never });
     fireEvent.click(view.getByRole("button", { name: "Put off (1)" }));
     fireEvent.click(view.getByRole("button", { name: /^Draw the start page/ }));
     expect(onOpenTask.mock.calls).toEqual([[work.id]]);
@@ -2519,7 +2519,7 @@ describe("with the real server behind the cards", () => {
     let started = 0;
     const thread = (id: string) => makeThreadResponse({ id, projectId: NOVA });
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: { list: async () => [] },
@@ -2552,7 +2552,7 @@ describe("with the real server behind the cards", () => {
     cleanUp.push(() => harness.lifecycle.dispose());
     const rpc = harness.behavior.callRpc;
     await rpc("getBoardSnapshot", null);
-    const desk = newDesk(locale, new CommandCenterDb(bb.storage.database()));
+    const desk = newDesk(locale, new ExecutiveCenterDb(bb.storage.database()));
     const real = Object.fromEntries(Object.keys(serverOf(desk)).map((method) => [method, (input: never) => rpc(method, input)])) as Handlers;
     const task = (title: string) => desk.db.getSnapshot().tasks.find((t) => t.title === title)!;
     const step = (title: string) => desk.db.getSnapshot().subtasks.find((s) => s.title === title)!;

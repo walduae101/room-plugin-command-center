@@ -8,7 +8,7 @@ import { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
 import { chooseForProject } from "../src/server/all-projects";
 import { clearCostGovernorState } from "../src/server/cost-governor";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { createHeldActions } from "../src/server/held-actions";
 import { queueOf } from "../src/server/live-board";
 import { dispatchTaskStep } from "../src/server/orchestrator";
@@ -32,7 +32,7 @@ async function startBoard(mode: ProjectProfile["autonomyMode"] = "autopilot_gate
   const told: string[] = [];
   const spawned: string[] = [];
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: root,
     sdk: {
       projects: {
@@ -63,7 +63,7 @@ async function startBoard(mode: ProjectProfile["autonomyMode"] = "autopilot_gate
     await harness.lifecycle.dispose();
     await rm(root, { recursive: true, force: true });
   });
-  const db = new CommandCenterDb(bb.storage.database() as never);
+  const db = new ExecutiveCenterDb(bb.storage.database() as never);
   db.setLocale("en");
   const rpc = async (name: string, input: unknown = null) => (await harness.behavior.callRpc(name, input as never)) as Answer;
   await rpc("syncCloudroomProjects");
@@ -237,8 +237,8 @@ describe("a restart while a choice is still coming", () => {
 
   it("loses nothing, carries it out late and only once", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: new Date("2026-12-28T20:00:00Z") });
-    const { bb: room } = createFakePluginHost({ pluginId: "command-center", sdk: { threads: { list: async () => [] } } as never });
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const { bb: room } = createFakePluginHost({ pluginId: "executive-center", sdk: { threads: { list: async () => [] } } as never });
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "p_bakery", name: "Bakery" }]);
     const start = () => {
       let disposed = false;

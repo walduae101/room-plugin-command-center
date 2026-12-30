@@ -8,7 +8,7 @@ import { heldKey } from "../shared/held-action";
 import { computeProjectProgress, type BoardSnapshot } from "../shared/model";
 import { saidNo } from "../shared/owner-meaning";
 import type { PublishedSiteInfo } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { buildDecisionUiSpec } from "./generative-ui";
 import { publishSnapshot } from "./orchestrator";
 import { redactSensitiveText } from "./redaction";
@@ -101,7 +101,7 @@ export async function enableSitesPlugin(room: RoomPluginApi): Promise<{
 }
 
 /**
- * Generates a self-contained zero-CDN static HTML snapshot of Command Center
+ * Generates a self-contained zero-CDN static HTML snapshot of Executive Center
  * suitable for hosting on *.cloudroom.page via Cloudroom Sites & files.
  */
 export function renderStaticBoardHtml(snapshot: BoardSnapshot): string {
@@ -136,7 +136,7 @@ export function renderStaticBoardHtml(snapshot: BoardSnapshot): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Command Center</title>
+<title>Executive Center</title>
 <style>
 body{margin:0;padding:24px;background:#181818;color:#f4f4f5;font:14px/1.6 system-ui,-apple-system,"Segoe UI","Noto Sans Arabic",sans-serif;font-variant-numeric:lining-nums tabular-nums}
 h1,h2{margin:0 0 16px}section{margin-bottom:24px}
@@ -147,7 +147,7 @@ table{width:100%;border-collapse:collapse}th,td{padding:12px;border-bottom:1px s
 </style>
 </head>
 <body>
-<h1>${ar ? "مركز القيادة — Command Center" : "Command Center Snapshot"}</h1>
+<h1>${ar ? "المركز التنفيذي — Executive Center" : "Executive Center Snapshot"}</h1>
 <p>${ar ? "آخر تحديث:" : "Updated:"} ${new Date(snapshot.updatedAt).toISOString().replace("T", " ").slice(0, 16)} UTC</p>
 <section><h2>${ar ? `المشاريع (${visibleProjects.length})` : `Projects (${visibleProjects.length})`}</h2>
 <table><thead><tr><th>${ar ? "المشروع" : "Project"}</th><th>${ar ? "الهدف النهائي" : "Ultimate Goal"}</th><th>${ar ? "اكتمل / يعمل الآن" : "Finished / At work"}</th><th>${ar ? "المهام" : "Tasks"}</th><th>${ar ? "مراجعة" : "Review"}</th></tr></thead><tbody>${rows}</tbody></table></section>
@@ -213,7 +213,7 @@ async function readPages(room: RoomPluginApi): Promise<{ pages: HostedPage[] | n
   }
 }
 
-const DEFAULT_NAME = "command-center-hq";
+const DEFAULT_NAME = "executive-center-hq";
 const pageName = (raw: string | undefined) =>
   (raw ?? "")
     .toLowerCase()
@@ -221,7 +221,7 @@ const pageName = (raw: string | undefined) =>
     .slice(0, 48)
     .replace(/^-+|-+$/g, "") || DEFAULT_NAME;
 
-function readMeta<T>(db: CommandCenterDb, key: string): T | null {
+function readMeta<T>(db: ExecutiveCenterDb, key: string): T | null {
   try {
     return JSON.parse(db.getMeta(key) ?? "null") as T | null;
   } catch {
@@ -233,7 +233,7 @@ function readMeta<T>(db: CommandCenterDb, key: string): T | null {
 type ChosenPage = { slug: string; isPublic: boolean; at: number };
 const CHOSEN = "site_chosen_json";
 
-function getChosen(db: CommandCenterDb): ChosenPage | null {
+function getChosen(db: ExecutiveCenterDb): ChosenPage | null {
   const chosen = readMeta<ChosenPage>(db, CHOSEN);
   if (chosen) return chosen;
   // Older versions stored what was wanted as if it were the state of the page.
@@ -241,18 +241,18 @@ function getChosen(db: CommandCenterDb): ChosenPage | null {
   return site && { slug: site.slug, isPublic: site.isPublic, at: site.publishedAt };
 }
 
-const setChosen = (db: CommandCenterDb, chosen: ChosenPage | null) =>
+const setChosen = (db: ExecutiveCenterDb, chosen: ChosenPage | null) =>
   db.setMeta(CHOSEN, chosen && JSON.stringify(chosen));
 
 /** The board's page: under the name we know, or under the chosen one when the answer to a move or upload never came. */
-function findOwnPage(db: CommandCenterDb, pages: HostedPage[]): HostedPage | null {
+function findOwnPage(db: ExecutiveCenterDb, pages: HostedPage[]): HostedPage | null {
   const names = [db.getPublishedSite()?.slug, getChosen(db)?.slug];
   return names.map((name) => pages.find((p) => p.slug === name)).find(Boolean) ?? null;
 }
 
 /** Stores what Cloudroom reports about the page; `null` when it did not say. */
 function keepReport(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   chosen: ChosenPage,
   page: HostedPage | null,
   publishedAt = db.getPublishedSite()?.publishedAt ?? chosen.at,
@@ -273,13 +273,13 @@ function keepReport(
   return site;
 }
 
-function forgetPage(db: CommandCenterDb) {
+function forgetPage(db: ExecutiveCenterDb) {
   db.setPublishedSite(null);
   setChosen(db, null);
 }
 
 /** Runs a command on the page and reads back what became of it. */
-async function changePage(room: RoomPluginApi, db: CommandCenterDb, command: "public" | "private" | "delete", slug: string) {
+async function changePage(room: RoomPluginApi, db: ExecutiveCenterDb, command: "public" | "private" | "delete", slug: string) {
   const run = async (name: string) => {
     const answer = await pageCommand(room, [command, name]);
     const { pages, reason } = await readPages(room);
@@ -290,7 +290,7 @@ async function changePage(room: RoomPluginApi, db: CommandCenterDb, command: "pu
   return seen.page && seen.page.slug !== slug ? run(seen.page.slug) : seen;
 }
 
-async function upload(room: RoomPluginApi, db: CommandCenterDb, slug: string, isPublic: boolean) {
+async function upload(room: RoomPluginApi, db: ExecutiveCenterDb, slug: string, isPublic: boolean) {
   const html = renderStaticBoardHtml(db.getSnapshot());
   let folder = "";
   try {
@@ -332,7 +332,7 @@ const siteText = {
       : "Cloudroom did not answer in time, so it is not certain that the page was published. Come back here in a moment to see its state.",
 };
 
-const isArabic = (db: CommandCenterDb) => db.getLocale() === "ar";
+const isArabic = (db: ExecutiveCenterDb) => db.getLocale() === "ar";
 
 export type PublishPageResult = {
   ok: boolean;
@@ -352,7 +352,7 @@ type PageWish = { slug?: string; isPublic?: boolean };
  */
 async function publishPage(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   wish: PageWish,
   alreadyRead?: HostedPage[],
 ): Promise<PublishPageResult> {
@@ -428,7 +428,7 @@ async function publishPage(
 type PageRequest = { decisionId: string; slug: string; isPublic: boolean; yes: string };
 const REQUEST = "site_request_json";
 
-function readRequest(db: CommandCenterDb): (PageRequest & { state: "open" | "yes" | "no" }) | null {
+function readRequest(db: ExecutiveCenterDb): (PageRequest & { state: "open" | "yes" | "no" }) | null {
   const request = readMeta<PageRequest>(db, REQUEST);
   if (!request) return null;
   const card = db.getDecision(request.decisionId);
@@ -437,13 +437,13 @@ function readRequest(db: CommandCenterDb): (PageRequest & { state: "open" | "yes
 }
 
 /** The question whether the page may be published, as long as it waits for his answer. */
-export function pageQuestionId(db: CommandCenterDb): string | null {
+export function pageQuestionId(db: ExecutiveCenterDb): string | null {
   const request = readRequest(db);
   return request?.state === "open" ? request.decisionId : null;
 }
 
 /** The owner has just decided about the page himself, so an open question about it is settled. */
-function withdrawRequest(db: CommandCenterDb) {
+function withdrawRequest(db: ExecutiveCenterDb) {
   const request = readRequest(db);
   if (request?.state !== "open") return;
   db.deleteDecision(request.decisionId);
@@ -451,7 +451,7 @@ function withdrawRequest(db: CommandCenterDb) {
 }
 
 /** The owner's own click on "publish". */
-export function publishBoardSite(room: RoomPluginApi, db: CommandCenterDb, wish: PageWish = {}): Promise<PublishPageResult> {
+export function publishBoardSite(room: RoomPluginApi, db: ExecutiveCenterDb, wish: PageWish = {}): Promise<PublishPageResult> {
   return inTurn(async () => {
     const result = await publishPage(room, db, wish);
     if (result.ok) withdrawRequest(db);
@@ -462,7 +462,7 @@ export function publishBoardSite(room: RoomPluginApi, db: CommandCenterDb, wish:
 export type PageActionResult = { ok: boolean; message: string };
 
 /** Asks Cloudroom how the page is now: it may have been changed there, or an upload was answered too late. */
-export function checkBoardSite(room: RoomPluginApi, db: CommandCenterDb): Promise<PageActionResult> {
+export function checkBoardSite(room: RoomPluginApi, db: ExecutiveCenterDb): Promise<PageActionResult> {
   return inTurn(async () => {
     const ar = isArabic(db);
     const chosen = getChosen(db);
@@ -481,11 +481,11 @@ export function checkBoardSite(room: RoomPluginApi, db: CommandCenterDb): Promis
   });
 }
 
-function logPageChange(db: CommandCenterDb, kind: string, summary: string) {
+function logPageChange(db: ExecutiveCenterDb, kind: string, summary: string) {
   db.logActivity({ projectId: null, taskId: null, actorSeatId: null, kind, summary });
 }
 
-export function makeBoardSitePrivate(room: RoomPluginApi, db: CommandCenterDb): Promise<PageActionResult> {
+export function makeBoardSitePrivate(room: RoomPluginApi, db: ExecutiveCenterDb): Promise<PageActionResult> {
   return inTurn(async () => {
     const ar = isArabic(db);
     const site = db.getPublishedSite();
@@ -510,7 +510,7 @@ export function makeBoardSitePrivate(room: RoomPluginApi, db: CommandCenterDb): 
   });
 }
 
-export function deleteBoardSite(room: RoomPluginApi, db: CommandCenterDb): Promise<PageActionResult> {
+export function deleteBoardSite(room: RoomPluginApi, db: ExecutiveCenterDb): Promise<PageActionResult> {
   return inTurn(async () => {
     const ar = isArabic(db);
     const site = db.getPublishedSite();
@@ -536,7 +536,7 @@ export function deleteBoardSite(room: RoomPluginApi, db: CommandCenterDb): Promi
 
 function askAboutPage(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   wish: { slug: string; isPublic: boolean },
   page: PublishedSiteInfo | null,
 ) {
@@ -616,14 +616,14 @@ export type RefreshPageResult = PublishPageResult & {
  * under its name and as public or private as it is. Anything else becomes a question to him, and the plugin itself
  * carries out his yes.
  */
-export function refreshBoardSite(room: RoomPluginApi, db: CommandCenterDb, wish: PageWish = {}): Promise<RefreshPageResult> {
+export function refreshBoardSite(room: RoomPluginApi, db: ExecutiveCenterDb, wish: PageWish = {}): Promise<RefreshPageResult> {
   return inTurn(async () => {
     const ar = isArabic(db);
     const failed = (result: PublishPageResult): RefreshPageResult => ({ ...result, status: "failed" });
     const waiting: RefreshPageResult = {
       ok: false,
       status: "waiting",
-      note: "A question about the board page is waiting for the owner. Nothing was published. Command Center carries out his answer itself.",
+      note: "A question about the board page is waiting for the owner. Nothing was published. Executive Center carries out his answer itself.",
     };
     const request = readRequest(db);
     if (request?.state === "yes") return waiting;
@@ -654,7 +654,7 @@ export function refreshBoardSite(room: RoomPluginApi, db: CommandCenterDb, wish:
       return {
         ok: false,
         status: "declined",
-        note: "The owner has declined this. Nothing was published. He can publish the page himself in the settings of Command Center, under Advanced.",
+        note: "The owner has declined this. Nothing was published. He can publish the page himself in the settings of Executive Center, under Advanced.",
       };
     }
     askAboutPage(room, db, wanted, site);
@@ -662,13 +662,13 @@ export function refreshBoardSite(room: RoomPluginApi, db: CommandCenterDb, wish:
     return {
       ok: false,
       status: "asked",
-      note: "Nothing was published: the owner has been asked. Command Center carries out his answer itself, so do not publish the page in any other way.",
+      note: "Nothing was published: the owner has been asked. Executive Center carries out his answer itself, so do not publish the page in any other way.",
     };
   });
 }
 
 /** Publishes what the owner has just said yes to, and tells him how it went. Never rejects. */
-export async function carryOutPageAnswer(room: RoomPluginApi, db: CommandCenterDb): Promise<void> {
+export async function carryOutPageAnswer(room: RoomPluginApi, db: ExecutiveCenterDb): Promise<void> {
   try {
     if (readRequest(db)?.state !== "yes") return;
     await inTurn(async () => {

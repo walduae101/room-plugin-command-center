@@ -1,11 +1,11 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { redactError } from "./redaction";
 
 export type Say = (ar: string, en: string) => string;
 
 /** Picks each text in the language the owner uses on the board. */
-export function sayInBoardLanguage(db: CommandCenterDb): Say {
+export function sayInBoardLanguage(db: ExecutiveCenterDb): Say {
   const arabic = db.getLocale() === "ar";
   return (ar, en) => (arabic ? ar : en);
 }

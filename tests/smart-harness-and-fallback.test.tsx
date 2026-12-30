@@ -4,7 +4,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   BLOCKED_PROVIDER_RECHECK_MS,
   clearAccountTelemetryStateForTest,
@@ -58,9 +58,9 @@ import { applySnapshot, resetUiStateForTest } from "../src/app/store";
 import { keptState } from "../src/app/ui";
 import { Settings } from "./settings-fixture";
 
-function createTestDb(): CommandCenterDb {
+function createTestDb(): ExecutiveCenterDb {
   const sqlite = new Database(":memory:");
-  const db = new CommandCenterDb(sqlite);
+  const db = new ExecutiveCenterDb(sqlite);
   db.setSmartHarnessPolicy({ allowCloudCreditsForUncensored: true, syncCloudroomDefaultProvider: true });
   return db;
 }
@@ -793,7 +793,7 @@ describe("Smart AI Harness & Model Fallback Audit Fixes (F1-F12)", () => {
 });
 
 /** The settings, on the board that the server has. */
-function renderSettings(db: CommandCenterDb, locale: "ar" | "en", rpc: Record<string, (input: unknown) => Promise<unknown>>) {
+function renderSettings(db: ExecutiveCenterDb, locale: "ar" | "en", rpc: Record<string, (input: unknown) => Promise<unknown>>) {
   applySnapshot(db.getSnapshot());
   const view = renderSlot(
     { component: () => <Settings locale={locale} /> },

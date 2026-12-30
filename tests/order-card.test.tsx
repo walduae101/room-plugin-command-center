@@ -77,7 +77,7 @@ function show(base: Partial<BoardSnapshot>, { scope = "executive", rpc = {} as R
       async (input: never) => (calls.push([name, input]), rpc[name]?.(input) ?? { outcome: "held", undone: true, snapshot: board() }),
     ]),
   );
-  const view = renderSlot({ component: Page } as never, {}, { pluginId: "command-center", rpc: answers as never });
+  const view = renderSlot({ component: Page } as never, {}, { pluginId: "executive-center", rpc: answers as never });
   const card = () => view.container.querySelector<HTMLElement>(".cc-order");
   const flush = () => act(async () => void (await vi.advanceTimersByTimeAsync(SETTLE_MS + 10)));
   return {
@@ -140,7 +140,7 @@ describe("an order that is proposed to him", () => {
         </>
       );
     };
-    const view = renderSlot({ component: Page } as never, {}, { pluginId: "command-center" });
+    const view = renderSlot({ component: Page } as never, {}, { pluginId: "executive-center" });
     const click = (name: RegExp) => fireEvent.click(view.getByRole("button", { name }));
     const open = () => view.container.querySelector(".cc-order")!.getAttribute("aria-label");
     click(/^Orders your managers propose/);

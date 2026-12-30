@@ -30,7 +30,7 @@ describe("Live takeover: the session stays in the owner's hands until the hand-b
     const faults: { send?: Error; spawn?: Error; spawnGate?: Promise<void> } = {};
     let seq = 0;
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: {
@@ -133,7 +133,7 @@ describe("Live takeover: the session stays in the owner's hands until the hand-b
     await rpc("takeOverTaskLive", { taskId });
     const before = spawned.length;
     await fail(worker, error);
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(spawned).toHaveLength(before);
     expect(await readTask()).toMatchObject({ stage: "doing", activeThreadId: worker });
     expect((await board()).escalations.filter((e) => e.taskId === taskId)).toHaveLength(0);
@@ -169,10 +169,10 @@ describe("Live takeover: the session stays in the owner's hands until the hand-b
     });
 
     faults.spawn = undefined;
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(spawned).toHaveLength(before);
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3_660_000 });
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(spawned).toHaveLength(before + 1);
     expect(spawned.at(-1)!.prompt).toContain("Signed in as the test user.");
   });

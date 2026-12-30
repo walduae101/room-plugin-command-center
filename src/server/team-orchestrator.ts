@@ -22,7 +22,7 @@ import { isolated } from "../shared/isolated";
 import { HIS_DECISIONS } from "../shared/owner-gates";
 import { needsOwnersWord, putOffTasks, tasksInQuestion } from "../shared/owner-waits";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { BoundedMap } from "./bounded-map";
 import {
   ensureAgentSeatThread,
@@ -561,7 +561,7 @@ function inferRoleKeyFromText(text: string): SeatRoleIconKey {
  */
 export async function ensureTeamStaffingForProject(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
 ): Promise<{ hiredSeatIds: string[]; reassignedTaskIds: string[] }> {
   const project = db.getProject(projectId);
@@ -663,7 +663,7 @@ export async function ensureTeamStaffingForProject(
  */
 export async function keepTeamActiveAndCollaborating(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   opts?: { now?: number; force?: boolean },
 ): Promise<{
@@ -886,7 +886,7 @@ export async function keepTeamActiveAndCollaborating(
 /** Who the message was for has all of it in his chat. These lists come with every look at the team. */
 const inShort = (message: AgentMessageItem): AgentMessageItem => ({ ...message, body: cutAtWord(message.body, SHOWN.message) });
 /** The messages of one chat. Those that reached nobody can be read only here, so they are whole and stand first. */
-const messagesWith = (db: CommandCenterDb, projectId: string, seatId: string) => {
+const messagesWith = (db: ExecutiveCenterDb, projectId: string, seatId: string) => {
   const messages = db.listAgentMessages({ projectId, seatId, limit: 8 });
   return { neverArrived: messages.filter((m) => !m.toThreadId), messages: messages.map(inShort) };
 };
@@ -896,7 +896,7 @@ const messagesWith = (db: CommandCenterDb, projectId: string, seatId: string) =>
  * ready backlog tasks, and latest peer messages for `projectId`.
  */
 export function buildProjectTeamStatus(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   requesterSeatId?: string | null,
 ) {
@@ -977,7 +977,7 @@ export function buildProjectTeamStatus(
  */
 export async function readPeerAgentChat(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     projectId: string;
     targetSeatId?: string | null;
@@ -1078,7 +1078,7 @@ export async function readPeerAgentChat(
  */
 async function findLiveSeatThread(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   seat: AgentSeat,
   projectId: string,
 ): Promise<string | null> {
@@ -1111,7 +1111,7 @@ async function findLiveSeatThread(
 }
 
 /** Managers kept agents without work busy with questions. Each of those is a session that brings no task forward. */
-function whyNeedless(db: CommandCenterDb, projectId: string, toSeatId: string, taskId: string | null): string | null {
+function whyNeedless(db: ExecutiveCenterDb, projectId: string, toSeatId: string, taskId: string | null): string | null {
   const task = taskId ? db.getTask(taskId) : null;
   if (!task || task.projectId !== projectId || task.stage === "done") {
     return "NO_OPEN_TASK: a message opens a whole agent session. Give the taskId of the open task that this agent's answer brings forward, or create that task. A seat without a task rests.";
@@ -1143,7 +1143,7 @@ function whyNeedless(db: CommandCenterDb, projectId: string, toSeatId: string, t
  */
 export async function sendInterAgentMessage(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     projectId: string;
     fromSeatId?: string | null;
@@ -1240,7 +1240,7 @@ export async function sendInterAgentMessage(
   const senderLabel =
     input.fromName?.trim() ||
     (input.fromSeatId ? db.getSeat(input.fromSeatId)?.name : null) ||
-    "Command Center";
+    "Executive Center";
 
   const recipientThreadIds: string[] = [];
   if (typeof room.sdk?.threads?.send === "function") {

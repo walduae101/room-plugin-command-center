@@ -13,7 +13,7 @@ import {
   setSelectedProjectId,
 } from "../src/app/store";
 import { keptState } from "../src/app/ui";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import type { OwnerAct } from "../src/server/held-actions";
 import { heldKey } from "../src/shared/held-action";
 import type { BoardSnapshot, TaskItem, TaskStartWait } from "../src/shared/ui-model";
@@ -22,7 +22,7 @@ import { RTL } from "./toast-fixture";
 const PROJECT = "proj_help";
 const FOREIGN_DIGIT = /(?![0-9])\p{Nd}/u;
 let sqlite: Database.Database;
-let db: CommandCenterDb;
+let db: ExecutiveCenterDb;
 
 const behindHelpPage: TaskStartWait = {
   code: "waiting_tasks",
@@ -56,7 +56,7 @@ const panel = (task: TaskItem, locale: "ar" | "en", rpc: Record<string, unknown>
   const view = renderSlot(
     { component: TaskDetails },
     { task, seat: null, subtasks: [], evidence: [], pipeline: null, locale },
-    { pluginId: "command-center", rpc: rpc as never },
+    { pluginId: "executive-center", rpc: rpc as never },
   );
   fireEvent.click(view.getByRole("button", { name: locale === "ar" ? "التفاصيل التقنية" : "Technical details" }));
   return view;
@@ -79,7 +79,7 @@ async function plan(snapshot: BoardSnapshot, rpc: Record<string, unknown> = {}) 
 
 beforeEach(() => {
   sqlite = new Database(":memory:");
-  db = new CommandCenterDb(sqlite);
+  db = new ExecutiveCenterDb(sqlite);
   db.syncProjects([{ id: PROJECT, name: "Atlas", kind: "standard" }]);
 });
 afterEach(() => {

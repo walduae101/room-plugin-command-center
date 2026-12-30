@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { vi } from "vitest";
-import type { CommandCenterDb } from "../src/server/db";
+import type { ExecutiveCenterDb } from "../src/server/db";
 
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
@@ -34,7 +34,7 @@ export function makeMergeRepoTemplate(): string {
 }
 
 /** A project that merges by itself, with one finished task whose branch `feat/x` is queued. */
-export function setUpMergeProject(db: CommandCenterDb, sourcePath: string): { taskId: string; itemId: string } {
+export function setUpMergeProject(db: ExecutiveCenterDb, sourcePath: string): { taskId: string; itemId: string } {
   db.syncProjects([{ id: "proj_m", name: "Merge", kind: "standard" }]);
   db.updateProjectProfile({
     projectId: "proj_m",

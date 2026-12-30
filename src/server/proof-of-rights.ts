@@ -3,7 +3,7 @@ import type { OwnerGateCategory } from "../shared/governance-policy";
 import { AR, END, normalizeForMatching, NOT_WORD } from "../shared/owner-gates";
 import { BoundedMap } from "./bounded-map";
 import { completeWithAiServicesFailover, LAST_READER_ANSWERS_WITHIN_MS, READERS_ANSWER_WITHIN_MS } from "./critic";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { wrapUntrustedData } from "./prompt-guard";
 import { redactSensitiveText } from "./redaction";
 
@@ -82,7 +82,7 @@ export function saidInLayout(layout: unknown, known: readonly string[]): string[
 }
 
 /** `before` is the first reading, where another model is to say what it thinks of the same. */
-async function readByAi(room: RoomPluginApi, db: CommandCenterDb, asked: Request, before?: { of?: string }): Promise<{ only: boolean | null; of?: string }> {
+async function readByAi(room: RoomPluginApi, db: ExecutiveCenterDb, asked: Request, before?: { of?: string }): Promise<{ only: boolean | null; of?: string }> {
   let of: string | undefined;
   try {
     const raw = (await completeWithAiServicesFailover(room, db, {
@@ -108,7 +108,7 @@ async function readByAi(room: RoomPluginApi, db: CommandCenterDb, asked: Request
  */
 export async function readAsRights(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   request: Request,
   { isSecond = false, isCard = false } = {},
 ): Promise<boolean | null> {
@@ -140,5 +140,5 @@ export async function readAsRights(
  * missed what is asked in everyday words. Where none reads it the request goes on to him, and the regular check
  * takes it away as soon as one can.
  */
-export const asksOnlyAboutRights = async (room: RoomPluginApi, db: CommandCenterDb, request: Request): Promise<boolean> =>
+export const asksOnlyAboutRights = async (room: RoomPluginApi, db: ExecutiveCenterDb, request: Request): Promise<boolean> =>
   (await readAsRights(room, db, request)) === true;

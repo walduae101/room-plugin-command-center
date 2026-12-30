@@ -7,7 +7,7 @@ import { fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   buildEvidenceMediaResponse,
   findRecoveredChatLinkMatch,
@@ -16,7 +16,7 @@ import {
   isSensitiveLocalFile,
   resolveAndPreviewChatFile,
 } from "../src/server/evidence-media";
-import { registerCommandCenterHttpRoutes } from "../src/server/http-routes";
+import { registerExecutiveCenterHttpRoutes } from "../src/server/http-routes";
 import { ProjectIconCache, findProjectIcon, type ProjectIconAsset } from "../src/server/project-icons";
 import {
   maybeCompactThreadContext,
@@ -44,8 +44,8 @@ describe("Final Pre-Release Deep Sweep Regressions", () => {
     return dir;
   }
 
-  function createDb(): CommandCenterDb {
-    return new CommandCenterDb(new Database(":memory:"));
+  function createDb(): ExecutiveCenterDb {
+    return new ExecutiveCenterDb(new Database(":memory:"));
   }
 
   it("distinguishes matched thread links from bare-path fallback in findRecoveredChatLinkMatch", () => {
@@ -142,7 +142,7 @@ describe("Final Pre-Release Deep Sweep Regressions", () => {
       log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     } as unknown as RoomPluginApi;
 
-    registerCommandCenterHttpRoutes(fakeRoom, db, cache, () => ({
+    registerExecutiveCenterHttpRoutes(fakeRoom, db, cache, () => ({
       allowedRoots: [projRoot],
       allowedExactFiles: [],
     }));
@@ -330,7 +330,7 @@ describe("Final Pre-Release Deep Sweep Regressions", () => {
             <div data-markdown-preview="true">
               <a href={"java\tscript:alert(1)"} data-testid="bad-js">JS</a>
               <a href="data:text/html,<script>1</script>" data-testid="bad-data">Data</a>
-              <a href="/plugins/command-center" data-testid="readme-link">README</a>
+              <a href="/plugins/executive-center" data-testid="readme-link">README</a>
             </div>
           </InteractiveLinkBoundary>
         ),

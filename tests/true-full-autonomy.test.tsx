@@ -9,7 +9,7 @@ import {
 import { fireEvent, within } from "@testing-library/react";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   classifyOwnerBusinessGate,
   detectAutonomousProjectDeadlock,
@@ -61,7 +61,7 @@ function makeRoom(opts?: {
   let seq = 0;
 
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     realtime: {
       publish: (channel: string, payload: unknown) => {
@@ -161,7 +161,7 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
     expect(gated.allowStagingDeploys).toBe(false);
 
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_a", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_a",
@@ -265,7 +265,7 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
     /** What the board answers, with an AI that takes `RIGHTS` and `MADE_BY` for questions about rights. */
     async function answersTo(questions: object[], capabilityPolicy: object = {}, { isOffline = false, thread = "thr_w1" } = {}) {
       clearRightsRequestState();
-      const db = new CommandCenterDb(new Database(":memory:"));
+      const db = new ExecutiveCenterDb(new Database(":memory:"));
       db.syncProjects([{ id: "proj_maj", name: "Meridian", kind: "standard" }]);
       db.updateProjectProfile({ projectId: "proj_maj", autonomyMode: "full_autonomous", status: "active", capabilityPolicy });
       const task = db.createTask({ projectId: "proj_maj", title: "Build the lobby" });
@@ -362,7 +362,7 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
       ["when no AI can read one of the first four, the others are not tried in the same round", 11, true],
     ])("%s", async (_what, count, isOffline) => {
       clearRightsRequestState();
-      const db = new CommandCenterDb(new Database(":memory:"));
+      const db = new ExecutiveCenterDb(new Database(":memory:"));
       db.syncProjects([{ id: "proj_maj", name: "Meridian", kind: "standard" }]);
       db.updateProjectProfile({ projectId: "proj_maj", autonomyMode: "full_autonomous", status: "active" });
       db.setGmThreadId("thr_exec");
@@ -459,7 +459,7 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
 
   it("auto-resolves safe approvals, thread-scoped Computer Use, and routine questions while blocking destructive/sensitive prompts", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_maj", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_maj",
@@ -602,7 +602,7 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
 
   it("answers whether the app may be signed by itself, and nothing else about its key", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_maj", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_maj", autonomyMode: "full_autonomous", status: "active" });
     const task = db.createTask({ projectId: "proj_maj", title: "Build the Android app" });
@@ -644,7 +644,7 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
     expect(isGenuineHumanWallText("Deploy to staging preview failed with exit 1")).toBe(false);
 
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_maj", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_maj",
@@ -687,7 +687,7 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
 
   it("injects Full Autonomous Mandate and sends [AUTONOMOUS CONTINUE (n/3)] on premature idle without stopping hidden worker", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([
       { id: "proj_maj", name: "Meridian", kind: "standard" },
       { id: "proj_personal", name: "Personal", kind: "personal" },
@@ -729,7 +729,7 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
 
   it("heals Meridian (paused), Atlas (A2.3 pass held + A3.1 owner lane), and Sable (S2.1a code regex) on reload (Decision 2. أ)", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([
       { id: "proj_maj", name: "Meridian", kind: "standard" },
       { id: "proj_ary", name: "Atlas", kind: "standard" },
@@ -819,9 +819,9 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
   });
 
   it("blocks status='paused' in hq_set_project_goal and auto-proceeds routine hq_ask_owner_decision in full_autonomous", async () => {
-    const { bb, harness } = createFakePluginHost({ pluginId: "command-center" });
+    const { bb, harness } = createFakePluginHost({ pluginId: "executive-center" });
     await plugin(bb);
-    new CommandCenterDb(bb.storage.database()).syncProjects([{ id: "proj_alpha", name: "Alpha", kind: "standard" }]);
+    new ExecutiveCenterDb(bb.storage.database()).syncProjects([{ id: "proj_alpha", name: "Alpha", kind: "standard" }]);
     await harness.behavior.callRpc("setProjectAutonomy", {
       projectId: "proj_alpha",
       autonomyMode: "full_autonomous",
@@ -937,7 +937,7 @@ describe("True Full Autonomy (Overnight Zero-Babysitting)", () => {
 
   it("enforces maxConcurrentSwarms strictly across concurrent kickAutoSwarmQueue calls", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_cap", name: "MeridianCap", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_cap",

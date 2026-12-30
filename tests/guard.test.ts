@@ -24,7 +24,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { openOrRevealLocalAsset } from "../src/server/evidence-media";
 import { syncThreadPendingInteractions } from "../src/server/interaction-bridge";
 import { OWNER_RPCS, READ_RPCS, rpcContract } from "../src/server/rpc-contract";
@@ -65,7 +65,7 @@ const chatProjects: Record<string, string> = {
 async function setup(opts?: { sourcePath?: string; plugins?: object }) {
   const dir = await tempDir();
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: dir,
     sdk: {
       plugins: { list: async () => [], ...opts?.plugins },
@@ -178,8 +178,8 @@ describe("opening a folder shows the folder and never runs a script with the sam
 });
 
 describe("updating the plugin: the answer says what really happened", () => {
-  const installed = { version: "1.1.0", display: "room-plugin-command-center@1.1.0" };
-  const candidate = { version: "1.2.0", display: "room-plugin-command-center@1.2.0" };
+  const installed = { version: "1.1.0", display: "room-plugin-executive-center@1.1.0" };
+  const candidate = { version: "1.2.0", display: "room-plugin-executive-center@1.2.0" };
   /** What Cloudroom answers at once when an update needs a click in its window. */
   const clickRefusal = (message: string, requestId?: string) => {
     const code = "human_click_required";
@@ -199,11 +199,11 @@ describe("updating the plugin: the answer says what really happened", () => {
   async function updateWith(apply: (dispose: () => Promise<unknown>) => Promise<unknown>) {
     let dispose = async (): Promise<unknown> => undefined;
     const checkUpdates = vi.fn(async () => [
-      { id: "command-center", installed, candidate, outcome: "update-available" },
+      { id: "executive-center", installed, candidate, outcome: "update-available" },
     ]);
     const { harness, rpc } = await setup({ plugins: { checkUpdates, applyUpdate: () => apply(dispose) } });
     dispose = () => harness.lifecycle.dispose();
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(await rpc("getSelfUpdateStatus", null)).toMatchObject({ hasUpdate: true, toVersion: "1.2.0" });
     return rpc("applySelfUpdate", null);
   }
@@ -237,9 +237,9 @@ describe("updating the plugin: the answer says what really happened", () => {
 
   it("the new version can tell that it is the one the owner was waiting for", async () => {
     const { harness, rpc } = await setup({
-      plugins: { checkUpdates: async () => [{ id: "command-center", installed: candidate, outcome: "current" }] },
+      plugins: { checkUpdates: async () => [{ id: "executive-center", installed: candidate, outcome: "current" }] },
     });
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
     expect(await rpc("getSelfUpdateStatus", null)).toMatchObject({ hasUpdate: false, fromVersion: "1.2.0" });
   });
 
@@ -285,12 +285,12 @@ describe("updating the plugin: the answer says what really happened", () => {
     try {
       const published: SelfUpdateStatus[] = [];
       const updater = createSelfUpdater({
-        pluginId: "command-center",
+        pluginId: "executive-center",
         log: { warn: () => undefined },
         realtime: { publish: (_channel: string, status: SelfUpdateStatus) => void published.push(status) },
         sdk: {
           plugins: {
-            checkUpdates: async () => [{ id: "command-center", installed, candidate, outcome: "update-available" }],
+            checkUpdates: async () => [{ id: "executive-center", installed, candidate, outcome: "update-available" }],
             applyUpdate: () => Promise.reject(needsClick()),
           },
         },
@@ -313,7 +313,7 @@ describe("updating the plugin: the answer says what really happened", () => {
 describe("the command line knows who is calling", () => {
   async function board() {
     const { bb, harness } = await setup();
-    const db = new CommandCenterDb(bb.storage.database());
+    const db = new ExecutiveCenterDb(bb.storage.database());
     db.setGmThreadId("thr_gm");
     db.setExecutiveOpsThreadId("thr_ops");
     db.updateProjectProfile({ projectId: "proj_a", ultimateGoal: "Alpha goal", gmThreadId: "thr_gm_a" });
@@ -487,7 +487,7 @@ describe("another plugin may ask, but not act in the owner's name", () => {
 
   it("everything that is reserved for the owner is refused before it starts", async () => {
     const { bb, handlers } = await setup();
-    const db = new CommandCenterDb(bb.storage.database());
+    const db = new ExecutiveCenterDb(bb.storage.database());
     const before = db.getTotalChanges();
     for (const name of OWNER_RPCS) {
       await expect(handlers[name]!({}, otherPlugin), name).rejects.toThrow(
@@ -499,13 +499,13 @@ describe("another plugin may ask, but not act in the owner's name", () => {
 
   it("an approval by another plugin changes nothing, the same call from the board works", async () => {
     const { bb, harness, rpc } = await setup();
-    const db = new CommandCenterDb(bb.storage.database());
+    const db = new ExecutiveCenterDb(bb.storage.database());
     const task = db.createTask({ projectId: "proj_a", title: "Release 2.0", ownerKind: "human", humanOnlyReason: "payment_legal_or_owner_signoff" });
     db.updateTask(task.id, { stage: "review" }, "owner");
     const approve = { kind: "approve", id: task.id, note: "Go" };
     const later = async () => {
       vi.spyOn(Date, "now").mockReturnValue(Date.now() + UNDO_MS + 2_000);
-      await harness.behavior.runSchedule("command-center-watchdog");
+      await harness.behavior.runSchedule("executive-center-watchdog");
     };
     await expect(rpc("holdOwnerAction", approve, otherPlugin)).rejects.toThrow("reserved for the owner");
     await later();
@@ -517,7 +517,7 @@ describe("another plugin may ask, but not act in the owner's name", () => {
 
   it("no plugin and no tool of an agent can say what he meant by his words", async () => {
     const { bb, harness, rpc } = await setup();
-    const db = new CommandCenterDb(bb.storage.database());
+    const db = new ExecutiveCenterDb(bb.storage.database());
     const { id } = db.askDecision({ projectId: "proj_a", prompt: "Shall we pay 25 USD?", choices: ["Yes", "No"], category: "approval" });
     const meantYes = { kind: "answer", id, selectedChoices: [], manualAnswer: "too expensive", pressed: { meant: "yes", matter: "financial_spend" } };
     await expect(rpc("holdOwnerAction", meantYes, otherPlugin)).rejects.toThrow("reserved for the owner");
@@ -540,7 +540,7 @@ describe("what goes public or cannot be taken back is recorded as a local call, 
   async function desk(locale: "en" | "ar") {
     stubHosting();
     const { bb, harness, rpc } = await setup({ plugins: { list: async () => [{ id: "sites", enabled: true, status: "running" }] } });
-    const db = new CommandCenterDb(bb.storage.database());
+    const db = new ExecutiveCenterDb(bb.storage.database());
     db.setLocale(locale);
     const gate = db.createTask({ projectId: "proj_a", title: "Release 2.0", ownerKind: "human", humanOnlyReason: "payment_legal_or_owner_signoff" });
     db.updateTask(gate.id, { stage: "review" }, "owner");

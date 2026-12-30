@@ -7,7 +7,7 @@ import { z } from "zod";
 import type { CapabilityInventory, TaskItem, TaskRuntimeResources } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
 import { discoverHostCapabilities } from "./capability-registry";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { redactSensitiveText } from "./redaction";
 
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
@@ -62,7 +62,7 @@ function sanitizeBrowserUrl(rawUrl: unknown): string {
   return url ? redactSensitiveText(url.origin + url.pathname).slice(0, 1000) : "about:blank";
 }
 
-export function resolveBrowserEvidenceRoot(db: CommandCenterDb): string {
+export function resolveBrowserEvidenceRoot(db: ExecutiveCenterDb): string {
   const dbPath = db.getDbFilePath();
   if (dbPath && dbPath !== ":memory:") {
     return path.join(path.dirname(path.resolve(dbPath)), "browser-evidence");
@@ -77,12 +77,12 @@ const pictureNameOf = (projectId: string) => `browser_${fileNameOf(projectId)}_`
  * Where the files that a project's reports show stay when the agent's folder goes away. The size limit for
  * pictures does not reach in here.
  */
-export function resolveKeptFilesRoot(db: CommandCenterDb, projectId: string): string {
+export function resolveKeptFilesRoot(db: ExecutiveCenterDb, projectId: string): string {
   return path.join(resolveBrowserEvidenceRoot(db), "kept", fileNameOf(projectId));
 }
 
 /** The pictures and kept files of a project that are still stored, also those of tasks that no longer exist. */
-export function listBrowserPictures(db: CommandCenterDb, projectId: string): string[] {
+export function listBrowserPictures(db: ExecutiveCenterDb, projectId: string): string[] {
   const list = (root: string, start = "") => {
     try {
       return fs.readdirSync(root).flatMap((name) => (name.startsWith(start) ? path.join(root, name) : []));
@@ -172,7 +172,7 @@ const pageKey = (tab: OpenTab) =>
  */
 export async function notePagesLeftOpen(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   takeover: { id: string; projectId: string },
   threadId: string | null,
 ): Promise<void> {
@@ -208,7 +208,7 @@ function isPageNamedIn(text: string, page: URL): boolean {
  * After a takeover the owner's own pages may be open. Then only the app counts, and only a page that
  * the agent opened after the hand-back.
  */
-function pickPageOfTheWork(db: CommandCenterDb, task: TaskItem, tabs: OpenTab[]): OpenTab | null {
+function pickPageOfTheWork(db: ExecutiveCenterDb, task: TaskItem, tabs: OpenTab[]): OpenTab | null {
   if (db.findOpenTakeoverByTask(task.id)) return null;
   const takeovers = db.listPagesLeftOpen(task.id);
   // Another chat has a browser of its own.
@@ -235,7 +235,7 @@ function pickPageOfTheWork(db: CommandCenterDb, task: TaskItem, tabs: OpenTab[])
  */
 export async function inspectTaskRuntimeResources(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
 ): Promise<TaskRuntimeResources> {
   const task = db.getTask(taskId);
@@ -374,7 +374,7 @@ export async function inspectTaskRuntimeResources(
  */
 export async function revealOrReleaseTaskBrowser(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   /** `releaseAll` releases every tab of the thread, while `tabId` only picks the one to show. */
   input: { taskId: string; tabId?: string | null; releaseLease?: boolean; releaseAll?: boolean },
 ): Promise<{ ok: boolean; threadId: string | null }> {
@@ -451,7 +451,7 @@ export async function revealOrReleaseTaskBrowser(
  */
 export async function captureTaskBrowserEvidence(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: { taskId: string },
 ): Promise<{ ok: boolean; filePath: string | null }> {
   const task = db.getTask(input.taskId);

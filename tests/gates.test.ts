@@ -16,7 +16,7 @@ import { clearOwnerQuestionState } from "../src/server/owner-question";
 import { asksOnlyAboutRights, clearRightsRequestState, saidInLayout } from "../src/server/proof-of-rights";
 import { ownerQueue } from "../src/shared/owner-queue";
 import { judgeCommand } from "../src/server/command-safety";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { clearDeviceRequestState } from "../src/server/device-request";
 import { escalateToHuman, isGenuineHumanWallText, takeRightsObstaclesAway } from "../src/server/escalations";
 import { goOnWithoutProof, goOnWithoutTestDevice } from "../src/server/test-devices";
@@ -74,7 +74,7 @@ async function startBoard(autonomyMode: AutonomyMode = "full_autonomous") {
   const requests = new Map<string, Array<Record<string, unknown> & { id: string }>>();
   const answered: Array<{ interactionId: string; resolution: Record<string, unknown> }> = [];
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir,
     sdk: {
       plugins: { list: async () => [] },
@@ -151,7 +151,7 @@ async function startBoard(autonomyMode: AutonomyMode = "full_autonomous") {
   const rpc = async <T = { snapshot: BoardSnapshot }>(name: string, input: unknown = null) =>
     (await harness.behavior.callRpc(name, input as never)) as T;
   const board = async () => (await rpc("getBoardSnapshot")).snapshot;
-  const watch = () => harness.behavior.runSchedule("command-center-watchdog");
+  const watch = () => harness.behavior.runSchedule("executive-center-watchdog");
   await rpc("syncCloudroomProjects");
   await rpc("setProjectAutonomy", { projectId: "proj_alpha", autonomyMode });
   await letCount(harness);
@@ -710,7 +710,7 @@ describe("a question about one of the 5 decisions always waits for the owner", (
 
 /** The owner has set that he wants to be asked about everything. */
 const asksHimEverything = ({ bb }: { bb: { storage: { database(): unknown } } }) =>
-  new CommandCenterDb(bb.storage.database() as never).updateProjectProfile({
+  new ExecutiveCenterDb(bb.storage.database() as never).updateProjectProfile({
     projectId: "proj_alpha",
     capabilityPolicy: { autoAnswerRoutineQuestions: false, neverEscalateCodeBugsToHuman: false },
   });
@@ -790,7 +790,7 @@ describe("a question reaches the owner only when it is his and he can understand
     expect(told()[0]!.text).toContain(old!.id);
     // A second click and the next round of the board do not tell him again.
     await explain();
-    await b.harness.behavior.runSchedule("command-center-watchdog");
+    await b.harness.behavior.runSchedule("executive-center-watchdog");
     expect(told()).toHaveLength(1);
 
     const again = await b.tool(
@@ -898,7 +898,7 @@ describe("a question reaches the owner only when it is his and he can understand
     const b = await startBoard();
     await b.tool("hq_ask_owner_decision", PLAIN);
     const [card] = await openCards(b);
-    new CommandCenterDb(b.bb.storage.database()).setFinalRound("proj_alpha", { decisionId: card!.id, doneCount: 1 } as never);
+    new ExecutiveCenterDb(b.bb.storage.database()).setFinalRound("proj_alpha", { decisionId: card!.id, doneCount: 1 } as never);
     const { ok, snapshot } = await b.rpc<{ ok: boolean; snapshot: BoardSnapshot }>("explainDecision", { id: card!.id });
     expect(ok).toBe(false);
     expect(snapshot.decisions.filter(isAskedNow)).toHaveLength(1);
@@ -922,7 +922,7 @@ describe("a question reaches the owner only when it is his and he can understand
 
   it("an unclear question from before is sent back once; he gets it back when nobody writes it again", async () => {
     const b = await startBoard();
-    const sweep = () => b.harness.behavior.runSchedule("command-center-watchdog");
+    const sweep = () => b.harness.behavior.runSchedule("executive-center-watchdog");
     await b.hand.askDecision({ projectId: "proj_alpha", prompt: "Accept T11.0B with 36 blocks and answer 429?", choices: ["Yes", "No"] });
     await sweep();
     await sweep();
@@ -937,7 +937,7 @@ describe("a question reaches the owner only when it is his and he can understand
   it("a message that failed is not repeated every round, and the card stays with the owner", async () => {
     const b = await startBoard();
     await b.hand.askDecision({ projectId: "proj_alpha", prompt: "Accept T11.0B with 36 blocks and answer 429?", choices: ["Yes", "No"] });
-    const sweep = () => b.harness.behavior.runSchedule("command-center-watchdog");
+    const sweep = () => b.harness.behavior.runSchedule("executive-center-watchdog");
     b.unreachable.on = true;
     await sweep();
     expect((await openCards(b)).filter(isAskedNow)).toHaveLength(1);
@@ -2700,7 +2700,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("a caller that does not check gets the question back to the project manager", async () => {
     const { bb, escalationId, question, sent, alerts } = await obstacle(ORDINARY[0]!);
     sent.length = 0;
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     await escalateToHuman(bb, db, {
       escalationId, plainSummary: ORDINARY[0]!, whyHumanNeeded: "We are not sure.", choices: ["utils.ts", "helpers.ts"],
     });
@@ -2733,7 +2733,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it.each(["full_autonomous", "supervised"] as const)("a phone for a test never climbs to him: its agent hears how to go on (%s)", async (mode) => {
     const { bb, id, escalationId, question, wait, sent, spawned, alerts } = await obstacle("The build stops", mode);
     const complete = deviceReader(bb, true);
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateEscalation(escalationId, { obstacleSummary: PHONE, rawDetails: "" });
     for (let i = 0; i < 6; i += 1) await wait(6);
     expect(await question()).toMatchObject({ level: "resolved", resolutionSummary: expect.stringContaining("another device") });
@@ -2745,7 +2745,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
 
   it.each([["the task", true], ["the project", false]] as const)("%s stopped while the request is read stays stopped", async (_what, task) => {
     const { bb, id, escalationId, question, sent, spawned } = await obstacle("The build stops");
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     const complete = deviceReader(bb, true);
     complete.mockImplementation(async () => {
       if (task) await stopTaskAgent(bb, db, id, { by: "gm" });
@@ -2762,7 +2762,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("a real step of his named after such an obstacle still reaches him", async () => {
     const { bb, tool, escalationId, question } = await obstacle("The build stops");
     deviceReader(bb, true);
-    new CommandCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { obstacleSummary: PHONE, rawDetails: "" });
+    new ExecutiveCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { obstacleSummary: PHONE, rawDetails: "" });
     await tool("hq_escalate_to_human", { escalationId, plainSummary: "We need the password of the signing keystore.", whyHumanNeeded: "Nobody else has it." });
     expect((await question()).level).toBe("human");
   });
@@ -2782,7 +2782,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it.each(["full_autonomous", "supervised"] as const)("an obstacle about rights never climbs to him, and is no error to repair: its agent hears the rule (%s)", async (mode) => {
     const { bb, id, escalationId, question, wait, sent, spawned, alerts } = await obstacle("The build stops", mode);
     rightsReader(bb, (request) => request.includes(RIGHTS));
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateEscalation(escalationId, { obstacleSummary: RIGHTS, rawDetails: "" });
     for (let i = 0; i < 6; i += 1) await wait(6);
     expect(await question()).toMatchObject({ level: "resolved", resolutionSummary: expect.stringContaining("Rights are the team's matter") });
@@ -2795,7 +2795,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("a contract that only its details name keeps an obstacle about rights with him", async () => {
     const { bb, tool, escalationId, question } = await obstacle("The build stops");
     const read = rightsReader(bb, (request) => !request.includes("sign the contract"), "legal_or_policy");
-    new CommandCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { obstacleSummary: RIGHTS, rawDetails: "The painter agrees once you sign the contract." });
+    new ExecutiveCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { obstacleSummary: RIGHTS, rawDetails: "The painter agrees once you sign the contract." });
     await tool("hq_escalate_to_human", { escalationId, plainSummary: RIGHTS, whyHumanNeeded: "Only he can.", ownerGate: "legal_or_policy" });
     expect(read.length).toBeGreaterThan(0);
     expect(read.every((r) => r.includes("sign the contract"))).toBe(true);
@@ -2808,7 +2808,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   ] as const)("%s that a manager has named reaches him, whatever an AI says of rights", async (ownerGate, plainSummary) => {
     const { bb, escalationId, question } = await obstacle("The build stops");
     rightsReader(bb, () => true);
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateEscalation(escalationId, { obstacleSummary: plainSummary, rawDetails: "" });
     await escalateToHuman(bb, db, { escalationId, plainSummary, whyHumanNeeded: "It is his decision.", gate: ownerGate });
     expect((await question()).level).toBe("human");
@@ -2817,7 +2817,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("an advice to buy, or a store that he is sent to, keeps it with him as well", async () => {
     const { bb, tool, id, worker, escalationId, question } = await obstacle("The build stops");
     rightsReader(bb, (request) => !/for 40 USD|play\.google\.com/.test(request));
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateEscalation(escalationId, { obstacleSummary: RIGHTS, rawDetails: "" });
     const help = { taskId: id, prompt: "Confirm the rights to all pictures", choices: ["Done"], targetUrl: "https://play.google.com/console" };
     const said = await tool("hq_worker_request_help", help, "worker", { projectId: "proj_alpha", taskId: id }, worker);
@@ -2831,7 +2831,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
     let readings = 0;
     rightsReader(bb, () => (readings += 1) > 1, "legal_or_policy");
     const plainSummary = "The composer gives us the rights to the song if you accept the terms. Do you?";
-    new CommandCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { obstacleSummary: RIGHTS, rawDetails: "" });
+    new ExecutiveCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { obstacleSummary: RIGHTS, rawDetails: "" });
     await tool("hq_escalate_to_human", { escalationId, plainSummary, whyHumanNeeded: "Only he can.", ownerGate: "legal_or_policy" });
     expect((await question()).level).toBe("human");
   });
@@ -2839,7 +2839,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("while he is asked whether to buy the same thing, its task goes on waiting for that", async () => {
     const { bb, id, escalationId, question } = await obstacle("The build stops");
     rightsReader(bb, () => true);
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateEscalation(escalationId, { obstacleSummary: RIGHTS, rawDetails: "" });
     db.updateTask(id, { stage: "blocked", activeThreadId: null }, "owner");
     db.askDecision({ projectId: "proj_alpha", taskId: id, prompt: "Shall we buy the picture for 40 USD?", choices: ["Buy it", "No"], category: "approval", blocking: true, ownerGate: "financial_spend" });
@@ -2851,7 +2851,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("an agent that stops for rights again and again is repaired and set aside, and he is not asked", async () => {
     const { bb, id, wait, taskById, statusOf } = await obstacle("The build stops");
     rightsReader(bb, () => true);
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     const asked = "Do we have the rights to use the picture in the lobby?";
     expect(findOwnerGate(asked, "report")).toBe("legal_or_policy");
     const actions: string[][] = [];
@@ -2877,7 +2877,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("an obstacle about rights that waits for him already is taken away, unless he has just answered it", async () => {
     const { bb, escalationId, question, wait } = await obstacle("The build stops");
     rightsReader(bb, (request) => request.includes(RIGHTS));
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     const stored = { level: "human", obstacleSummary: RIGHTS, rawDetails: "", plainSummary: RIGHTS, whyHumanNeeded: ownerGateReason("legal_or_policy"), choices: ["Yes", "Use another"] } as const;
     db.updateEscalation(escalationId, { ...stored, choices: [...stored.choices], ownerGate: "legal_or_policy" });
     const held = vi.spyOn(db, "listHeldActions").mockReturnValue([{ key: `escalation_${escalationId}`, state: "held" }] as never);
@@ -2897,7 +2897,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
       clearOwnerQuestionState();
       const { bb, escalationId, question } = await obstacle("The build stops");
       rightsReader(bb, () => true, decision);
-      const db = new CommandCenterDb(bb.storage.database() as never);
+      const db = new ExecutiveCenterDb(bb.storage.database() as never);
       db.updateEscalation(escalationId, { level: "human", obstacleSummary: RIGHTS, rawDetails: "", plainSummary: RIGHTS, whyHumanNeeded: ownerGateReason(ownerGate), ownerGate });
       await takeRightsObstaclesAway(bb, db);
       expect((await question()).level).toBe(decision === "none" ? "resolved" : "human");
@@ -2907,7 +2907,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("an obstacle that no AI could read for rights is tried again an hour later, and at once when it is written again", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
     const { bb, escalationId, question } = await obstacle("The build stops");
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateEscalation(escalationId, { level: "human", obstacleSummary: RIGHTS, rawDetails: "", plainSummary: RIGHTS, whyHumanNeeded: ownerGateReason("legal_or_policy"), ownerGate: "legal_or_policy" });
     const read = rightsReader(bb, () => new Error("offline"));
     const triesAfter = async (minutes: number) => {
@@ -2949,7 +2949,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
 
   it("a request for help that names his phone is read once, by both readers at the same time, also when the managers have used up their attempts", async () => {
     const { bb, id, worker, escalationId, tool, question } = await obstacle("The build stops");
-    new CommandCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { level: "executive_gm", l2Attempts: 2 });
+    new ExecutiveCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { level: "executive_gm", l2Attempts: 2 });
     const asked = answersTogether(bb, 2);
     await tool("hq_worker_request_help", { taskId: id, prompt: CODE_ON_PHONE, choices: ["Done"] }, "worker", { projectId: "proj_alpha", taskId: id }, worker);
     expect(asked.sort()).toEqual(["device", "rights"]);
@@ -2958,7 +2958,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
 
   it("the same when the Executive GM cannot be reached and it goes on to him at once", async () => {
     const { bb, id, worker, escalationId, tool, question, unreachable } = await obstacle("The build stops");
-    new CommandCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { level: "project_gm", l1Attempts: 2 });
+    new ExecutiveCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { level: "project_gm", l1Attempts: 2 });
     unreachable.on = true;
     const asked = answersTogether(bb, 2);
     const request = { taskId: id, prompt: CODE_ON_PHONE, choices: ["Done"], instructionsForHuman: "Enter the password on your phone." };
@@ -2969,7 +2969,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
 
   it("a phone that only a choice names is noticed too", async () => {
     const { bb, id, worker, escalationId, tool, question } = await obstacle("The build stops");
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateTask(id, { title: "Only the owner has the password of the signing keystore" }, "owner");
     db.updateEscalation(escalationId, { level: "executive_gm", l2Attempts: 2 });
     const complete = deviceReader(bb, true);
@@ -2990,7 +2990,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("finished work that waits for his signature is never settled as a matter of rights", async () => {
     const { bb, id, escalationId, question } = await obstacle("The build stops");
     rightsReader(bb, () => true);
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateTask(id, { title: "Sign the contract with the composer", stage: "review" }, "owner");
     expect(classifyOwnerBusinessGate(db.getTask(id)!).requiresOwner).toBe(true);
     db.updateEscalation(escalationId, { level: "executive_gm", obstacleSummary: RIGHTS, rawDetails: "" });
@@ -3009,7 +3009,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
   it("finished work whose review only misses a proof goes to the managers", async () => {
     const { bb, id, escalationId } = await obstacle("The build stops");
     rightsReader(bb, () => true);
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateTask(id, { stage: "review", reviewLane: "owner" }, "owner");
     db.updateEscalation(escalationId, { level: "executive_gm", obstacleSummary: RIGHTS, rawDetails: "" });
     await escalateToHuman(bb, db, { escalationId, plainSummary: RIGHTS, whyHumanNeeded: "", gate: "legal_or_policy" });
@@ -3023,7 +3023,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
     ["supervised", "owner"],
   ] as const)("finished work goes back to its review, not to a new agent, when its question about rights is taken from him (%s: %s)", async (mode, reviewLane) => {
     const { bb, id, escalationId, spawned, board } = await obstacle("The build stops", mode);
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateTask(id, { stage: "review", reviewLane: "owner" }, "owner");
     db.updateEscalation(escalationId, { level: "executive_gm", obstacleSummary: RIGHTS, rawDetails: "" });
     // No AI answers: he is asked, and the task waits for him.
@@ -3045,7 +3045,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
 
   it.each(HIS_WITH_RIGHTS_IN_IT)("without an AI he hears of '%s'", async (plainSummary) => {
     const { bb, tool, escalationId, question } = await obstacle("The build stops");
-    new CommandCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { obstacleSummary: plainSummary, rawDetails: "" });
+    new ExecutiveCenterDb(bb.storage.database() as never).updateEscalation(escalationId, { obstacleSummary: plainSummary, rawDetails: "" });
     const said = await tool("hq_escalate_to_human", { escalationId, plainSummary, whyHumanNeeded: "Only he can decide it.", ownerGate: "legal_or_policy" });
     expect(JSON.stringify(said)).not.toContain("RIGHTS_ARE_YOURS");
     expect((await question()).level).toBe("human");
@@ -3062,7 +3062,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
 
   it("where he approves finished work himself he gets the work, without a question about rights", async () => {
     const { bb, tool, id, escalationId } = await obstacle("The build stops", "supervised");
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateEscalation(escalationId, { level: "resolved" });
     db.updateTask(id, { stage: "review" }, "owner");
     rightsReader(bb, (request) => request.includes(RIGHTS));
@@ -3080,7 +3080,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
 
   it("finished work with a step of his is handed over without a question about rights in full autonomy too", async () => {
     const { bb, tool, id, escalationId, alerts } = await obstacle("The build stops");
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.updateEscalation(escalationId, { level: "resolved" });
     db.updateTask(id, { title: "Publish the app on Google Play", stage: "review" }, "owner");
     db.updateTaskReviewState(id, { judged: db.getSubmission(id).key });
@@ -3109,7 +3109,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
       uiSpec: { archetype: "general_clarification", blocks: [{ type: "summary_header", title: "The song", subtitle: "Keeping it means that we buy its licence for 40 USD today." }] },
     });
     expect(read.some((request) => request.includes("40 USD"))).toBe(true);
-    expect(new CommandCenterDb(bb.storage.database() as never).getEscalation(escalationId)!.level).toBe("human");
+    expect(new ExecutiveCenterDb(bb.storage.database() as never).getEscalation(escalationId)!.level).toBe("human");
   });
 
   describe("a request for help that nobody has read", () => {
@@ -3117,7 +3117,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
     /** Opens one while no AI answers. `ask` is the same agent again. */
     const helpCard = async (request: object) => {
       const it = await obstacle("The build stops");
-      const db = new CommandCenterDb(it.bb.storage.database() as never);
+      const db = new ExecutiveCenterDb(it.bb.storage.database() as never);
       const ask = (more: object = {}) =>
         it.tool(
           "hq_worker_request_help",
@@ -3266,7 +3266,7 @@ describe("a card reaches the owner only for one of his 5 decisions, and only he 
 
   it("a release that only the name of the work speaks of does not let a question about rights through", async () => {
     const { bb, tool, id, escalationId, question } = await obstacle("The build stops");
-    new CommandCenterDb(bb.storage.database() as never).updateTask(id, { title: "Publish the app on Google Play" }, "owner");
+    new ExecutiveCenterDb(bb.storage.database() as never).updateTask(id, { title: "Publish the app on Google Play" }, "owner");
     rightsReader(bb, (request) => request.includes(RIGHTS));
     for (let i = 0; i < 4; i += 1) {
       expect((await tool("hq_escalate_to_human", { escalationId, plainSummary: RIGHTS, whyHumanNeeded: "Only he knows." })).error).toContain("RIGHTS_ARE_YOURS");
@@ -3658,7 +3658,7 @@ describe("what an agent may do without asking", () => {
 
 describe("whether a request is about rights alone", () => {
   const ask = async (answer: boolean | Error, about: string[], choices: string[] = []) => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const room = { log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } };
     const read = rightsReader(room, () => answer);
     const times = async () => [await asksOnlyAboutRights(room as never, db, { about, choices }), await asksOnlyAboutRights(room as never, db, { about, choices })];
@@ -3700,7 +3700,7 @@ describe("whether a request is about rights alone", () => {
   it("where no AI answers, the next requests do not wait for one either", async () => {
     const room = { log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } };
     const read = rightsReader(room, () => new Error("no AI"));
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     await asksOnlyAboutRights(room as never, db, { about: ["Who made the logo?"] });
     const tries = read.length;
     for (const thing of ["song", "voice", "font"]) await asksOnlyAboutRights(room as never, db, { about: [`Who made the ${thing}?`] });
@@ -3711,7 +3711,7 @@ describe("whether a request is about rights alone", () => {
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
     const room = { log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } };
     rightsReader(room, (request) => (request.includes("logo") ? new Error("refused") : true));
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const round = async () => {
       const said: boolean[] = [];
       for (const about of ["Who made the logo?", "Who made the song?"]) said.push(await asksOnlyAboutRights(room as never, db, { about: [about] }));
@@ -3725,7 +3725,7 @@ describe("whether a request is about rights alone", () => {
   it("two that ask the same at once share one reading", async () => {
     const room = { log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } };
     const read = rightsReader(room, () => true);
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const both = ["Who made the logo?", "Who made the logo?"].map((about) => asksOnlyAboutRights(room as never, db, { about: [about] }));
     expect(await Promise.all(both)).toEqual([true, true]);
     expect(read).toHaveLength(1);
@@ -3746,7 +3746,7 @@ describe("whether a request is about rights alone", () => {
     let days = 0;
     const room = { log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } };
     const read = rightsReader(room, () => days > 0);
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const isRights = () => asksOnlyAboutRights(room as never, db, { about: ["Who made the logo?"] });
     expect(await isRights()).toBe(false);
     vi.setSystemTime(Date.now() + 23 * 60 * 60_000);

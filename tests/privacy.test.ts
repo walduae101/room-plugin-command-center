@@ -10,7 +10,7 @@ import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudr
 import plugin from "../server";
 import { captureTaskBrowserEvidence, inspectTaskRuntimeResources, listBrowserPictures } from "../src/server/browser-and-terminal";
 import { discoverHostCapabilities, resetCapabilityCacheForTest } from "../src/server/capability-registry";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { enhanceGoalWithAi } from "../src/server/goal-planner";
 import { buildEvidenceTextResponse, isSensitiveLocalFile } from "../src/server/evidence-media";
 import { observeThreadEventForLoopGuard } from "../src/server/loop-guard";
@@ -320,7 +320,7 @@ describe("a secret in a text field never reaches the board", () => {
   it.each(CUTS)("no table keeps it, wherever the text is cut (%i)", (cut) => {
     const text = writer(cut);
     const sql = new Database(":memory:");
-    const db = new CommandCenterDb(sql);
+    const db = new ExecutiveCenterDb(sql);
     db.syncProjects([
       { id: "p1", name: text(), kind: "standard", gitRemoteUrl: `https://owner:${TOKEN}@github.com/o/r.git`, createdAt: 1, updatedAt: 1 },
     ] as never);
@@ -472,7 +472,7 @@ describe("a secret in a text field never leaves the plugin", () => {
     const waiting = new Map<string, unknown[]>();
     const said = new Map<string, string>();
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: { list: async () => [] },
@@ -758,7 +758,7 @@ describe("a secret in a text field never leaves the plugin", () => {
     const { threadId: oldRoom } = (await rpc("ensureGmThread", {})) as unknown as { threadId: string };
     said.set(oldRoom, writerFromEnd(1600));
     await rpc("ensureGmThread", { forceRecreate: true });
-    await enhanceGoalWithAi(bb, new CommandCenterDb(bb.storage.database()), { projectId, rawGoal: text(8000) });
+    await enhanceGoalWithAi(bb, new ExecutiveCenterDb(bb.storage.database()), { projectId, rawGoal: text(8000) });
 
     // An agent that stops with an error, again and again.
     const failing = await startTask();
@@ -843,7 +843,7 @@ describe("a project merge leaves secrets and what Git ignores in the source", ()
     options: { fileMode?: "root" | "subfolder"; excludeHeavyDirs?: boolean } = {},
   ) {
     const target = await makeFolder({ ".gitignore": "*.tmp\n" });
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale(locale);
     db.syncProjects([
       { id: "nova", name: "Nova", kind: "standard", gitRemoteUrl: null, sources: [{ path: source, isDefault: true }] },
@@ -951,7 +951,7 @@ describe("the automatic picture of the browser", () => {
   /** A task at work in "chat_1", and Cloudroom's browser with the pages that are open in it. */
   async function startWork(description = "") {
     const dir = await makeFolder();
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     Object.assign(db, { getDbFilePath: () => path.join(dir, "data.db") });
     db.syncProjects([{ id: "nova", name: "Nova", kind: "standard", gitRemoteUrl: null, sources: [] }] as never);
     // The owner reviews this project himself, so nothing else follows the picture.
@@ -1150,7 +1150,7 @@ describe("a project that is deleted for good", () => {
   /** The real server with these projects and their folders. */
   async function startBoard(folders: Record<string, string>) {
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: await makeFolder(),
       sdk: {
         plugins: { list: async () => [] },
@@ -1175,7 +1175,7 @@ describe("a project that is deleted for good", () => {
       } as never,
     });
     await plugin(bb);
-    const db = new CommandCenterDb(bb.storage.database());
+    const db = new ExecutiveCenterDb(bb.storage.database());
     const rpc = async (name: string, input: unknown) => (await harness.behavior.callRpc(name, input)) as { ok?: boolean; snapshot: BoardSnapshot };
     /** A task whose agent has a browser, and whose report shows these files. */
     const addTask = async (projectId: string, files: string[]) => {
@@ -1251,7 +1251,7 @@ describe("a project that is deleted for good", () => {
     ["hide", ["nova.git"]],
   ] as const)("takes its private safety copies with it after a merge (%s)", async (afterMergeSourceAction, left) => {
     const data = await makeFolder({ "safety/nova.git/HEAD": "ref: refs/heads/main" });
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     Object.assign(db, { getDbFilePath: () => path.join(data, "data.db") });
     db.syncProjects([{ id: "nova", name: "Nova" }, { id: "atlas", name: "Atlas" }]);
     const room = {

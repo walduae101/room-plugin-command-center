@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { readTreeId } from "../src/server/git";
 import {
   buildTaskExecutionReceipt,
@@ -208,7 +208,7 @@ describe("a check result belongs to the files it was run on", () => {
   let dir = "";
   let log = "";
   let sqlite: InstanceType<typeof Database>;
-  let db: CommandCenterDb;
+  let db: ExecutiveCenterDb;
   let taskId = "";
   const room = {
     log: { warn: vi.fn() },
@@ -233,7 +233,7 @@ describe("a check result belongs to the files it was run on", () => {
        wait();`,
     );
     sqlite = new Database(":memory:");
-    db = new CommandCenterDb(sqlite);
+    db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_c", name: "Checks", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_c", sourcePath: dir, verifyCommands: ["npm test"] });
     taskId = db.createTask({ projectId: "proj_c", title: "Tabs" }).id;

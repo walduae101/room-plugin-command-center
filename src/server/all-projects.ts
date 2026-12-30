@@ -1,6 +1,6 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { ChoiceForAll, ProjectProfile } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import {
   handOverReviews,
   kickAutoSwarmQueue,
@@ -13,7 +13,7 @@ import { applyDueSettings, chooseEverywhere, chooseHere, takeBack, type Settings
 import { redactError } from "./redaction";
 
 /** Runs one change of his settings. The managers hear of each project that works in another mode from now on. */
-function tellOfModes<T>(room: RoomPluginApi, db: CommandCenterDb, change: () => T): { result: T; modeChanged: ProjectProfile[] } {
+function tellOfModes<T>(room: RoomPluginApi, db: ExecutiveCenterDb, change: () => T): { result: T; modeChanged: ProjectProfile[] } {
   const { result, modeChanged, directive } = db.atOnce(() => {
     const before = new Map(db.listProjects().map((p) => [p.projectId, p.autonomyMode]));
     const result = change();
@@ -44,7 +44,7 @@ function tellOfModes<T>(room: RoomPluginApi, db: CommandCenterDb, change: () => 
 }
 
 /** What he chooses for one project. What allows the team more counts later. */
-export function chooseForProject(room: RoomPluginApi, db: CommandCenterDb, projectId: string, wanted: Wanted): SettingsBefore {
+export function chooseForProject(room: RoomPluginApi, db: ExecutiveCenterDb, projectId: string, wanted: Wanted): SettingsBefore {
   if (Object.values(wanted).every((value) => value === undefined)) return { projects: [] };
   return tellOfModes(room, db, () => chooseHere(db, projectId, wanted)).result;
 }
@@ -52,7 +52,7 @@ export function chooseForProject(room: RoomPluginApi, db: CommandCenterDb, proje
 /** One choice for all projects, or back to what one press had changed. */
 export function chooseForAllProjects(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   { back, exceptionsToo, ...choice }: ChoiceForAll & { exceptionsToo?: boolean; back?: SettingsBefore },
 ): { before: SettingsBefore; hadCounted?: true; modeChanged: ProjectProfile[] } {
   const { result, modeChanged } = tellOfModes(room, db, () => {
@@ -63,7 +63,7 @@ export function chooseForAllProjects(
 }
 
 /** Lets the choices count whose time to take them back is over, each once. The answer comes when the work goes on. */
-export function letSettingsCount(room: RoomPluginApi, db: CommandCenterDb, isDisposed: () => boolean): Promise<void> {
+export function letSettingsCount(room: RoomPluginApi, db: ExecutiveCenterDb, isDisposed: () => boolean): Promise<void> {
   if (db.nextComingSettingAt() === null) return Promise.resolve();
   const { result, modeChanged } = tellOfModes(room, db, () => applyDueSettings(db, Date.now()));
   if (result) publishSnapshot(room, db);
@@ -73,7 +73,7 @@ export function letSettingsCount(room: RoomPluginApi, db: CommandCenterDb, isDis
 /** What waits for him in these projects, and what may start by itself now. Takes longer than his press may wait. */
 export async function followModes(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projects: readonly ProjectProfile[],
   isDisposed: () => boolean,
 ): Promise<void> {

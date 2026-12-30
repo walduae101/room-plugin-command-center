@@ -28,7 +28,7 @@ async function openedDetails(page: ReturnType<typeof renderSlot>, rpc: Record<st
   const target = page.inspection.experimental_fixedTabOpenCalls.at(-1)?.target;
   const details = renderSlot(tab as never, {} as never, {
     rpc: { getTaskEvidenceDetails: () => ({ evidence: [] }), ...rpc } as never,
-    experimental_fixedTabTarget: { panelId: "command-center", tabId: "agent-inspector", target } as never,
+    experimental_fixedTabTarget: { panelId: "executive-center", tabId: "agent-inspector", target } as never,
   });
   onTestFinished(() => details.lifecycle.unmount());
   return { target, details: within(details.container) };
@@ -41,12 +41,12 @@ const withHeld = (board: BoardSnapshot, { kind }: OwnerAct, key: string): BoardS
   heldActions: [...(board.heldActions ?? []), { key, kind, state: "held", projectId: null, label: "", error: null, createdAt: 0 }],
 });
 
-describe("Command Center v2 frontend & compliance", () => {
+describe("Executive Center v2 frontend & compliance", () => {
   it("registers navPanel with 2 fixedTabs (GM Chat & Agent Inspector) and thread header badge", async () => {
     const app = await loadPluginApp(() => import("../app"));
     expect(app.navPanels.length).toBe(1);
-    expect(app.navPanels[0]?.path).toBe("command-center");
-    expect(app.navPanels[0]?.title).toBe("Command Center");
+    expect(app.navPanels[0]?.path).toBe("executive-center");
+    expect(app.navPanels[0]?.title).toBe("Executive Center");
     expect(app.navPanels[0]?.fixedTabs?.map((t) => t.id)).toEqual([
       "gm-chat",
       "agent-inspector",
@@ -155,7 +155,7 @@ describe("Command Center v2 frontend & compliance", () => {
           updatedAt: 100,
         },
       },
-      { pluginId: "command-center" },
+      { pluginId: "executive-center" },
     );
 
     // First comes what the work is for, in his language. What only a specialist reads stands under one line.
@@ -206,7 +206,7 @@ describe("Command Center v2 frontend & compliance", () => {
       { component: () => <TaskSheet taskId="t_1" onLeave={() => undefined} /> },
       {},
       {
-        pluginId: "command-center",
+        pluginId: "executive-center",
         rpc: {
           getTaskEvidenceDetails: () => ({ evidence: snap.evidence }),
           holdOwnerAction: () => ({ outcome: "held", snapshot: { ...snap, updatedAt: 101, heldActions: [held] } }),
@@ -246,7 +246,7 @@ describe("Command Center v2 frontend & compliance", () => {
       const { container, unmount } = renderSlot(
         { component: TaskDetails },
         { locale, seat: null, pipeline: snap.pipelines[0]!, subtasks: [], evidence: [], task },
-        { pluginId: "command-center" },
+        { pluginId: "executive-center" },
       );
       const line = container.querySelector(".cc-work-when")!;
       const when = ownerTime(task.updatedAt, Date.now(), locale);
@@ -821,7 +821,7 @@ describe("Command Center v2 frontend & compliance", () => {
     const card = () => within(view.getByRole("region", { name: "يحتاجك" }));
     const title = () => card().getByRole("heading", { level: 2 }).textContent;
     expect(status()).toContain("3 أمور تنتظرك.");
-    expect(document.title).toBe("(3) Command Center");
+    expect(document.title).toBe("(3) Executive Center");
     expect(title()).toBe("مهمة متوقفة يتيمة");
     expect(card().getByRole("button", { name: "جرّب مرة أخرى" })).toBeTruthy();
     fireEvent.click(card().getByRole("button", { name: "التالي" }));
@@ -848,7 +848,7 @@ describe("Command Center v2 frontend & compliance", () => {
       expect(approved.at(-1)).toEqual({ kind: "approve", id: taskId });
     }
     expect(approved).toHaveLength(2);
-    expect(document.title).toBe("(1) Command Center");
+    expect(document.title).toBe("(1) Executive Center");
     expect(title()).toBe("مهمة متوقفة يتيمة");
   });
 
@@ -1049,7 +1049,7 @@ describe("Command Center v2 frontend & compliance", () => {
     const projects = snap.projects.map((p) => ({ ...p, designAutopilot: false }));
     act(() => applySnapshot({ ...snap, projects, decisions: [drawn], updatedAt: 101 }));
     expect(status()).toContain(words.waits);
-    expect(document.title).toBe("(1) Command Center");
+    expect(document.title).toBe("(1) Executive Center");
     expect(view.queryByRole("button", { name: words.fold })).toBeNull();
     expect(view.getAllByText(prompt)).toHaveLength(1);
     expectChoices(view.getByRole("region", { name: words.needsYou }));
@@ -1273,7 +1273,7 @@ describe("Command Center v2 frontend & compliance", () => {
     const card = () => within(view.getByRole("region", { name: words.needsYou }));
     // 1 human task + 1 human subtask = 2
     expect(status()).toContain(words.waits[0]);
-    expect(document.title).toBe("(2) Command Center");
+    expect(document.title).toBe("(2) Executive Center");
 
     // Settings stay strictly free of human-only steps, also while they wait
     fireEvent.click(view.getByRole("button", { name: words.settings }));
@@ -1288,7 +1288,7 @@ describe("Command Center v2 frontend & compliance", () => {
     fireEvent.click(card().getByRole("button", { name: words.handOver }));
     await waitFor(() => expect(status()).toContain(words.waits[1]));
     expect(pressed).toEqual([{ kind: "hand_over", id: "t_human_ai" }]);
-    expect(document.title).toBe("(1) Command Center");
+    expect(document.title).toBe("(1) Executive Center");
 
     // Only he can do this step, so the card does not put the team first
     expect(card().getByText("تثبيت حزمة Android على هاتفين وجهاز Android TV")).toBeTruthy();
@@ -1955,10 +1955,10 @@ describe("Command Center v2 frontend & compliance", () => {
     const standalone = renderSlot(
       { component: SelfUpdateBar },
       {},
-      { pluginId: "command-center", rpc: { getSelfUpdateStatus: () => preview } as never },
+      { pluginId: "executive-center", rpc: { getSelfUpdateStatus: () => preview } as never },
     );
     await waitFor(() => expect(standalone.container.textContent).toContain("Update ready"));
-    expect(standalone.container.textContent).toContain("Command Center v1.0.2");
+    expect(standalone.container.textContent).toContain("Executive Center v1.0.2");
     expect(standalone.container.textContent).toContain("Update now");
     standalone.lifecycle.unmount();
 
@@ -1966,7 +1966,7 @@ describe("Command Center v2 frontend & compliance", () => {
     const yielded = renderSlot(
       { component: SelfUpdateBar },
       {},
-      { pluginId: "command-center", rpc: { getSelfUpdateStatus: () => preview } as never },
+      { pluginId: "executive-center", rpc: { getSelfUpdateStatus: () => preview } as never },
     );
     await waitFor(() => expect(yielded.rpcCalls.map((c) => c.method)).toEqual(["getSelfUpdateStatus"]));
     expect(yielded.container.textContent).toBe("");
@@ -1980,7 +1980,7 @@ describe("Command Center v2 frontend & compliance", () => {
       hasUpdate: true,
       fromVersion: "1.1.0",
       toVersion: "1.2.0",
-      display: "room-plugin-command-center@1.2.0",
+      display: "room-plugin-executive-center@1.2.0",
       applying: false,
       waitingApproval: false,
       dismissedVersion: null as string | null,
@@ -2002,7 +2002,7 @@ describe("Command Center v2 frontend & compliance", () => {
         renderSlot(
           { component: SelfUpdateBar },
           {},
-          { pluginId: "command-center", rpc: { getSelfUpdateStatus: () => now, applySelfUpdate: answer } as never },
+          { pluginId: "executive-center", rpc: { getSelfUpdateStatus: () => now, applySelfUpdate: answer } as never },
         );
       const slot = mount(status);
       await waitFor(() => expect(slot.container.querySelector(".cc-update-cta")).toBeTruthy());
@@ -2092,7 +2092,7 @@ describe("Command Center v2 frontend & compliance", () => {
       const git = { ...offered, toVersion: commit, display: `https://example.com/plugin.git@v1.2.0 (${commit.slice(0, 12)})` };
       const answer = () => ({ ok: true, outcome: "updated", waitingApproval: false, error: null, status: installed });
       const { said, offer } = await pressUpdate("en", answer, git);
-      expect(offer).toContain("Command Center v1.2.0");
+      expect(offer).toContain("Executive Center v1.2.0");
       expect(offer).not.toContain("0123456789");
       expect(said).toEqual(["success: Updated to v1.2.0."]);
     });
@@ -2219,7 +2219,7 @@ describe("Command Center v2 frontend & compliance", () => {
         ),
       },
       {},
-      { pluginId: "command-center" },
+      { pluginId: "executive-center" },
     );
 
     const files = ["results.json", "checks.json", "hold.json", "summary.md"];

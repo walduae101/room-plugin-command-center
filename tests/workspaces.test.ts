@@ -62,7 +62,7 @@ const HOUR = 60 * 60_000;
 async function later(hours: number): Promise<void> {
   if (!vi.isFakeTimers()) vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(Date.now() + hours * HOUR);
-  await board.schedule("command-center-watchdog");
+  await board.schedule("executive-center-watchdog");
 }
 const hasBranch = (name: string) => commitOf(board.folder, `refs/heads/${name}`) !== "";
 const messagesFor = (threadId: string, start: string) =>
@@ -255,7 +255,7 @@ describe("one task keeps one workspace, and all its work arrives in the project"
     expect(() => git(board.folder, "merge", "-q", "blue")).toThrow();
     git(board.folder, "checkout", "--ours", "colour.txt");
     git(board.folder, "commit", "-q", "-a", "-m", "both");
-    await board.schedule("command-center-watchdog");
+    await board.schedule("executive-center-watchdog");
     await isMerged(taskId);
     expect(isIn(left)).toBe(true);
   });
@@ -346,7 +346,7 @@ describe("two attempts at the same task", () => {
 
     await vi.waitFor(() => expect(taskOf(task.id).tournamentState?.winnerIndex).toBe(1), SOON);
     await vi.waitFor(async () => {
-      await board.schedule("command-center-watchdog");
+      await board.schedule("executive-center-watchdog");
       expect(fs.existsSync(bad)).toBe(false);
     }, SOON);
     expect(board.liveChatsOf(task.id).map((t) => t.id)).toEqual([second]);
@@ -367,7 +367,7 @@ describe("two attempts at the same task", () => {
     // Its branch goes, too, but not the work on it.
     await later(2);
     await vi.waitFor(() => expect(hasBranch(loser)).toBe(false), SOON);
-    expect(git(board.folder, "for-each-ref", "--contains", worse, "--format=%(refname)")).toContain("refs/command-center/");
+    expect(git(board.folder, "for-each-ref", "--contains", worse, "--format=%(refname)")).toContain("refs/executive-center/");
   });
 
   it("a check without the folder of its task says so and never runs in the project folder", async () => {
@@ -570,7 +570,7 @@ describe("after the merge the folder of a task goes away", () => {
         .run(Date.now() - (22 - i) * 60_000, task.id);
       return task.id;
     });
-    await board.schedule("command-center-watchdog");
+    await board.schedule("executive-center-watchdog");
     await vi.waitFor(() => expect(board.db.listStandingWorkspaces()).toHaveLength(20), SOON);
     expect(board.db.listStandingWorkspaces().map((w) => w.taskId).sort()).toEqual(tasks.slice(2).sort());
     await later(1);
@@ -704,7 +704,7 @@ describe("the owner clears away the folders of finished tasks", () => {
 
     expect(await board.rpc("startFolderCleanUp")).toMatchObject({ old: 4, cleanUp: { status: "running", total: 4, waiting: 4 } });
     await vi.waitFor(async () => {
-      await board.schedule("command-center-watchdog");
+      await board.schedule("executive-center-watchdog");
       expect((await folders()).cleanUp?.status).toBe("done");
     }, SOON);
     expect((await folders()).cleanUp).toMatchObject({ total: 4, removed: 3, waiting: 0, kept: [{ reason: "unmerged", count: 1 }] });
@@ -720,7 +720,7 @@ describe("the owner clears away the folders of finished tasks", () => {
     for (let i = 0; i < 5; i += 1) await leaveFolder(`task_deleted_${i}`);
     const left = () => fs.readdirSync(path.join(board.root, "worktrees")).length;
     await board.rpc("startFolderCleanUp");
-    await board.schedule("command-center-watchdog");
+    await board.schedule("executive-center-watchdog");
     await vi.waitFor(() => expect(left()).toBe(3), SOON);
     expect(await board.rpc("stopFolderCleanUp")).toMatchObject({ cleanUp: { status: "stopped" } });
     await later(0.1);

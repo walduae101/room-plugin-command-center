@@ -1,7 +1,7 @@
 import { createFakePluginHost as openHost } from "@cloudroom-dev/plugin-sdk/testing";
 import { vi } from "vitest";
 import { letSettingsCount } from "../src/server/all-projects";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { applyHumanEscalationChoice } from "../src/server/escalations";
 import { buildLiveSnapshot } from "../src/server/live-board";
 import { createProjectInFolder } from "../src/server/new-project";
@@ -37,7 +37,7 @@ export function createFakePluginHost(...options: Parameters<typeof openHost>): H
  * What the owner or a manager does to the board of a running plugin, at once: with the functions behind
  * `holdOwnerAction` and the managers' tools, without the time in which he can take a press back.
  */
-export function actsOn(room: Room, db: CommandCenterDb) {
+export function actsOn(room: Room, db: ExecutiveCenterDb) {
   const board = () => ({ snapshot: buildLiveSnapshot(db) });
   const changed = () => ({ snapshot: publishSnapshot(room, db) });
   type Answers = Parameters<typeof submitDecisionAnswersAndResume>[2];
@@ -50,7 +50,7 @@ export function actsOn(room: Room, db: CommandCenterDb) {
   };
 
   return {
-    createTask: async (task: Parameters<CommandCenterDb["createTask"]>[0]) => {
+    createTask: async (task: Parameters<ExecutiveCenterDb["createTask"]>[0]) => {
       const made = db.createTask(task);
       publishSnapshot(room, db);
       const supervised = db.getProject(made.projectId)?.autonomyMode === "supervised";
@@ -59,7 +59,7 @@ export function actsOn(room: Room, db: CommandCenterDb) {
       if (made.ownerKind === "agent" && (made.useSwarm || !supervised)) await kickAutoSwarmQueue(room, db, made.projectId);
       return board();
     },
-    createSubtask: async (step: Parameters<CommandCenterDb["createSubtask"]>[0]) => {
+    createSubtask: async (step: Parameters<ExecutiveCenterDb["createSubtask"]>[0]) => {
       db.createSubtask(step);
       return changed();
     },
@@ -91,7 +91,7 @@ export function actsOn(room: Room, db: CommandCenterDb) {
       db.setTaskDependencies(taskId, dependsOn);
       return changed();
     },
-    askDecision: async (question: Parameters<CommandCenterDb["askDecision"]>[0]) => {
+    askDecision: async (question: Parameters<ExecutiveCenterDb["askDecision"]>[0]) => {
       db.askDecision(question);
       return changed();
     },
@@ -116,14 +116,14 @@ export async function letCount(host: Room | Harness): Promise<void> {
   const room = rooms.get(host as Harness) ?? (host as Room);
   const table = room.storage.database() as unknown as { exec(sql: string): unknown };
   table.exec("UPDATE coming_settings SET due_at = 0");
-  await letSettingsCount(room, new CommandCenterDb(table as never), () => false);
+  await letSettingsCount(room, new ExecutiveCenterDb(table as never), () => false);
 }
 
 /** `actsOn` for a plugin that was started with `createFakePluginHost` of this file. */
 export function byHand(harness: Harness): ReturnType<typeof actsOn> {
   const room = rooms.get(harness);
   if (!room) throw new Error("Start the plugin with createFakePluginHost of tests/by-hand.ts.");
-  const known = acts.get(room) ?? actsOn(room, new CommandCenterDb(room.storage.database() as never));
+  const known = acts.get(room) ?? actsOn(room, new ExecutiveCenterDb(room.storage.database() as never));
   acts.set(room, known);
   return known;
 }

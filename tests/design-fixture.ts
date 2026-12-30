@@ -5,7 +5,7 @@ import { vi } from "vitest";
 import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
 import type { BoardSnapshot } from "../src/shared/model";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { byHand, createFakePluginHost, letCount } from "./by-hand";
 
 // Every step of a task starts about 10 Git programs: 3 to 5 seconds alone, many times that beside other runs.
@@ -39,7 +39,7 @@ export async function startDesignBoard(
     String(spawned.find((s) => s.id === threadId)?.pluginMetadata?.projectId ?? "proj_alpha");
   let lastOutput = "";
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: root,
     sdk: {
       plugins: { list: async () => [] },
@@ -99,7 +99,7 @@ export async function startDesignBoard(
     await harness.lifecycle.dispose();
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
-  const db = new CommandCenterDb(bb.storage.database() as never);
+  const db = new ExecutiveCenterDb(bb.storage.database() as never);
   const rpc = async <T = { snapshot: BoardSnapshot }>(name: string, input: unknown = null) =>
     (await harness.behavior.callRpc(name, input as never)) as T;
   await rpc("syncCloudroomProjects");
@@ -153,7 +153,7 @@ export async function startDesignBoard(
   const card = () => db.listOpenDecisions().find((d) => d.category === "design");
   const later = async (ms: number) => {
     vi.setSystemTime(Date.now() + ms);
-    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("executive-center-watchdog");
   };
   /** The first words of every agent that was started for this task. */
   const startsOf = (taskId: string) => spawned.filter((s) => s.pluginMetadata?.taskId === taskId).map((s) => String(s.prompt));

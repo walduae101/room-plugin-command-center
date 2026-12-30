@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   formatAccountLabel,
   maskAccountEmail,
@@ -32,7 +32,7 @@ describe("Pre-Ship Audit P0 & P1 Regressions", () => {
   });
 
   it("P0-4: clearExpiredProviderBlocks resets pacing_regime and resets_at_ms", () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const past = Date.now() - 60_000;
     db.upsertProviderHealth({
       providerId: "codex",
@@ -52,7 +52,7 @@ describe("Pre-Ship Audit P0 & P1 Regressions", () => {
   });
 
   it("P0-5: updateProjectProfile clears stale gmModelPool on inherit/auto or single-model change", () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.updateProjectProfile({
       projectId: "proj_gm_test",
       name: "GM Test",

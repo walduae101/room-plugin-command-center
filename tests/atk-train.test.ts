@@ -6,7 +6,7 @@ import { createFakePluginHost } from "@cloudroom-dev/plugin-sdk/testing";
 import Database from "better-sqlite3";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { bootstrapGoalPlan } from "../src/server/goal-planner";
 import {
   clearMergeTrainState,
@@ -80,7 +80,7 @@ describe("the merge train in a project folder that somebody else uses too", () =
   let dir = "";
   let before = "";
   let sqlite: InstanceType<typeof Database>;
-  let db: CommandCenterDb;
+  let db: ExecutiveCenterDb;
   let taskId = "";
   let itemId = "";
   const reopened: string[] = [];
@@ -99,7 +99,7 @@ describe("the merge train in a project folder that somebody else uses too", () =
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-atk-"));
     fs.cpSync(template, dir, { recursive: true });
     sqlite = new Database(":memory:");
-    db = new CommandCenterDb(sqlite);
+    db = new ExecutiveCenterDb(sqlite);
     ({ taskId, itemId } = setUpMergeProject(db, dir));
     reopened.length = 0;
     registerMergeReopenHandler(async (_room, _db, _taskId, feedback) => {
@@ -1053,7 +1053,7 @@ describe("the merge train in a project folder that somebody else uses too", () =
   });
 
   it("ends a merge that is still being checked before the owner's rollback of a night", async () => {
-    db.updateProjectMemoryCheckpoint("proj_m", { ref: "refs/command-center/night", sha: before, createdAt: 1 });
+    db.updateProjectMemoryCheckpoint("proj_m", { ref: "refs/executive-center/night", sha: before, createdAt: 1 });
     let finish = () => undefined as unknown;
     verify.run = (_cwd, signal) =>
       new Promise((resolve) => {
@@ -1466,14 +1466,14 @@ describe("the merge train in a project folder that somebody else uses too", () =
 describe("the queue of finished work", () => {
   let dir = "";
   let sqlite: InstanceType<typeof Database>;
-  let db: CommandCenterDb;
+  let db: ExecutiveCenterDb;
   let taskId = "";
   let itemId = "";
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-atk-q-"));
     sqlite = new Database(":memory:");
-    db = new CommandCenterDb(sqlite);
+    db = new ExecutiveCenterDb(sqlite);
     ({ taskId, itemId } = setUpMergeProject(db, dir));
   });
 
@@ -1658,7 +1658,7 @@ describe("Retry and Dismiss on a board that is a moment old", () => {
   it("leave work alone that is on its way, merged, back at work or gone", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-atk-rpc-"));
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir,
       sdk: {
         plugins: { list: async () => [] },
@@ -1668,7 +1668,7 @@ describe("Retry and Dismiss on a board that is a moment old", () => {
     await plugin(bb);
     const rpc = harness.behavior.callRpc;
     await rpc("getBoardSnapshot", null);
-    const db = new CommandCenterDb(bb.storage.database());
+    const db = new ExecutiveCenterDb(bb.storage.database());
     const { taskId, itemId: id } = setUpMergeProject(db, path.join(dataDir, "away"));
     const status = () => db.getMergeItem(id)?.status;
 

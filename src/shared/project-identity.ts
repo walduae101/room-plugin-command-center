@@ -40,13 +40,13 @@ export function projectMonogramColor(name: string): number {
 }
 
 export function buildProjectIconUrl(projectId: string): string {
-  return `/api/v1/plugins/command-center/http/project-icon?projectId=${encodeURIComponent(projectId)}`;
+  return `/api/v1/plugins/executive-center/http/project-icon?projectId=${encodeURIComponent(projectId)}`;
 }
 
 export function buildEvidenceMediaUrl(filePath: string): string {
-  return `/api/v1/plugins/command-center/http/evidence-media?path=${encodeURIComponent(filePath)}`;
+  return `/api/v1/plugins/executive-center/http/evidence-media?path=${encodeURIComponent(filePath)}`;
 }
 
 export function buildEvidenceTextUrl(filePath: string): string {
-  return `/api/v1/plugins/command-center/http/evidence-text?path=${encodeURIComponent(filePath)}`;
+  return `/api/v1/plugins/executive-center/http/evidence-text?path=${encodeURIComponent(filePath)}`;
 }

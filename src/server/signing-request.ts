@@ -1,5 +1,5 @@
 import { normalizeForMatching, SIGNING_RULE, wordsBesidesSigning } from "../shared/owner-gates";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 
 /** What its manager reads instead of an answer. It tells how the question still reaches him. */
 export const SIGN_IT_YOURSELF = `SIGN_IT_YOURSELF: The owner has not seen this question. ${SIGNING_RULE} Have it signed now and go on. If one of these exceptions is the case, ask again and say only that, in plain words.`;
@@ -27,7 +27,7 @@ const countKey = (projectId: string | null) => `sign_it:${projectId ?? "board"}`
  * Sends a question that only asks whether an app may be signed back to its manager. After three the next one goes on
  * as every question, until one has reached the owner (`hasAskedToSign`). It decides nothing: no choice is applied.
  */
-export function signItYourself(db: CommandCenterDb, projectId: string | null, asksToSign: boolean): string | null {
+export function signItYourself(db: ExecutiveCenterDb, projectId: string | null, asksToSign: boolean): string | null {
   const count = asksToSign ? Number(db.getMeta(countKey(projectId)) ?? 0) : GOES_BACK;
   if (count >= GOES_BACK) return null;
   db.setMeta(countKey(projectId), String(count + 1));
@@ -35,6 +35,6 @@ export function signItYourself(db: CommandCenterDb, projectId: string | null, as
 }
 
 /** It has reached the owner: the next one goes back again. */
-export function hasAskedToSign(db: CommandCenterDb, projectId: string | null, asksToSign: boolean): void {
+export function hasAskedToSign(db: ExecutiveCenterDb, projectId: string | null, asksToSign: boolean): void {
   if (asksToSign) db.setMeta(countKey(projectId), null);
 }

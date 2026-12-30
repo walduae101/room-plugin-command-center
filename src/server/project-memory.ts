@@ -10,12 +10,13 @@ import {
   type ProjectMemorySourceThread,
 } from "../shared/model";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { completeWithAiServicesFailover } from "./critic";
 import { isPathWithinPolicy, isSensitiveLocalFile } from "./evidence-media";
 import { publishSnapshot } from "./orchestrator";
 import { asHeMeant } from "./owner-answers";
 import { redactSensitiveText } from "./redaction";
+import { isTeamChat } from "./workspaces";
 
 export { redactSensitiveText };
 export { createProjectSafetyCheckpoint, type SafetyCheckpointResult } from "./safety-copies";
@@ -66,7 +67,7 @@ type ListedThreadLike = {
 
 async function collectPriorProjectThreads(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
 ): Promise<ListedThreadLike[]> {
   if (typeof room.sdk?.threads?.list !== "function") return [];
@@ -110,7 +111,7 @@ async function collectPriorProjectThreads(
         if (!t?.id || t.deletedAt != null || skipIds.has(t.id)) continue;
         if (t.visibility === "hidden") continue;
         // Rooms of GMs and agents, old ones too: what they were told is not the owner's own words.
-        if (t.originPluginId && t.originPluginId === room.pluginId) continue;
+        if (isTeamChat(room, t)) continue;
         byId.set(t.id, t);
       }
     } catch {
@@ -273,7 +274,7 @@ const OWNER_ANSWERS_IN_MEMORY = 8;
  * answers and his lasting directives. It reads only the plugin's own database and writes nothing
  * when nothing changed. Notes from chats, Git and docs stay as the last sync left them.
  */
-export function refreshProjectMemoryFromBoard(db: CommandCenterDb, projectId: string): boolean {
+export function refreshProjectMemoryFromBoard(db: ExecutiveCenterDb, projectId: string): boolean {
   const ar = db.getLocale() === "ar";
   const { finishedTasks, ownerAnswers, ownerDirectives } = db.readBoardFacts(projectId);
 
@@ -322,7 +323,7 @@ const firstSyncs = new Map<string, Promise<unknown>>();
  */
 export async function loadProjectMemory(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   maxWaitMs = 60_000,
 ): Promise<ProjectMemory | null> {
@@ -397,7 +398,7 @@ export function formatProjectMemoryForPrompt(
  */
 export async function syncProjectMemory(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   opts?: { force?: boolean },
 ): Promise<ProjectMemory> {
@@ -650,7 +651,7 @@ function fitLists(
  */
 export async function readProjectChatHistoryForTool(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     projectId: string;
     action: "summary" | "finished_tasks" | "read_thread";

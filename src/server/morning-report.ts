@@ -13,7 +13,7 @@ import {
 import { ownerQueue } from "../shared/owner-queue";
 import { tasksInQuestion } from "../shared/owner-waits";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { fitToSchema } from "./fit-to-schema";
 import { runChecksAfterMerges } from "./merge-train";
 import { publishSnapshot } from "./orchestrator";
@@ -45,7 +45,7 @@ function listCheckCommands(project: ProjectProfile): string[] {
  */
 export function buildMorningHandoverReport(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts: { checks?: boolean; now?: number } = {},
 ): MorningHandoverReport {
   const now = opts.now ?? Date.now();
@@ -118,7 +118,7 @@ function tasksOnlyHeCanFree(snap: BoardSnapshot, projectId: string, now: number)
 }
 
 function summarizeProject(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   snap: BoardSnapshot,
   project: ProjectProfile,
   mission: OvernightMissionState | null,
@@ -221,7 +221,7 @@ export function clearMorningReportState(): void {
   checksUnderWay = null;
 }
 
-function findNextCheck(db: CommandCenterDb): { night: number | null; projectId: string } | null {
+function findNextCheck(db: ExecutiveCenterDb): { night: number | null; projectId: string } | null {
   const report = db.getMorningHandover();
   // One that "runs" while nobody runs any was cut off by a restart.
   const next = report?.projects.find((p) => p.checks === "running" || p.checks === "waiting");
@@ -233,7 +233,7 @@ function findNextCheck(db: CommandCenterDb): { night: number | null; projectId: 
  * computer stays usable, and in the background, because a test suite can take many minutes. Every look
  * of the watchdog calls this too, which continues after a restart or a merge that needed the folder.
  */
-export function continueMorningChecks(room: RoomPluginApi, db: CommandCenterDb): void {
+export function continueMorningChecks(room: RoomPluginApi, db: ExecutiveCenterDb): void {
   if (checksUnderWay || !findNextCheck(db)) return;
   const run = runMorningChecks(room, db)
     .catch(() => undefined)
@@ -243,7 +243,7 @@ export function continueMorningChecks(room: RoomPluginApi, db: CommandCenterDb):
   checksUnderWay = run;
 }
 
-async function runMorningChecks(room: RoomPluginApi, db: CommandCenterDb): Promise<void> {
+async function runMorningChecks(room: RoomPluginApi, db: ExecutiveCenterDb): Promise<void> {
   for (let next = findNextCheck(db); next; next = findNextCheck(db)) {
     const { night, projectId } = next;
     const show = (checks: FinalChecks) => {
@@ -272,7 +272,7 @@ async function runMorningChecks(room: RoomPluginApi, db: CommandCenterDb): Promi
 
 /** Only into the report of that night, and only for this project: the owner may have asked for a new one meanwhile. */
 function saveChecks(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   night: number | null,
   projectId: string,
   checks: FinalChecks,
@@ -286,7 +286,7 @@ function saveChecks(
   });
 }
 
-function describeChecks(db: CommandCenterDb, result: HarnessRunResult | null): string {
+function describeChecks(db: ExecutiveCenterDb, result: HarnessRunResult | null): string {
   const say = sayInBoardLanguage(db);
   const command = result?.results.at(-1)?.command.slice(0, 160) ?? "";
   if (!result || !command) return say("تعذّر تشغيل الفحوص.", "The checks could not be started.");
@@ -302,7 +302,7 @@ function describeChecks(db: CommandCenterDb, result: HarnessRunResult | null): s
  */
 export function announceMorningReport(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   report: MorningHandoverReport,
   why: "all_done" | "wake_up_hour",
 ): void {

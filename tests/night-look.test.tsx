@@ -5,7 +5,7 @@ import type { ComponentType } from "react";
 import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
-import CommandCenterPlugin from "../app";
+import ExecutiveCenterPlugin from "../app";
 import { applySnapshot, resetUiStateForTest } from "../src/app/store";
 import { emptyBoardSnapshot, type BoardSnapshot, type OvernightMissionState } from "../src/shared/ui-model";
 
@@ -25,7 +25,7 @@ const close = () => act(async () => leave());
 function openPage(load: () => Promise<{ snapshot: BoardSnapshot }> = () => new Promise(() => undefined)) {
   let page: ComponentType | undefined;
   let overlay: ComponentType | undefined;
-  (CommandCenterPlugin as unknown as { setup(app: unknown): void }).setup({
+  (ExecutiveCenterPlugin as unknown as { setup(app: unknown): void }).setup({
     slots: {
       experimental_appOverlay: (slot: { component: ComponentType }) => (overlay = slot.component),
       experimental_threadHeaderAction: () => undefined,

@@ -77,7 +77,7 @@ export function useStopWork({
         applySnapshot((await rpc.call("pauseOrResumeProject", wish)).snapshot);
         ask(null);
       } catch (err) {
-        console.warn("[command-center]", err);
+        console.warn("[executive-center]", err);
         worked = false;
         const why = isAnswerLost(err) ? (ar ? arabic` لا يصل Cloudroom الآن.` : " Cloudroom cannot be reached.") : "";
         setFailure((paused ? (ar ? arabic`لم يتوقف شيء بعد.` : "Nothing has stopped yet.") : ar ? arabic`لم يُستأنف العمل بعد.` : "Work has not gone on yet.") + why);

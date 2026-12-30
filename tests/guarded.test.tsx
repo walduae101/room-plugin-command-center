@@ -84,7 +84,7 @@ async function open(locale: BoardLocale = "en") {
   const app = await loadPluginApp(() => import("../app"));
   applySnapshot(next(), { source: "rpc" });
   const view = renderSlot(app.navPanels[0]!, { subPath: "" } as never, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     sdk: { threads: { events: { list: async () => [] } } } as never,
     rpc: {
       getBoardSnapshot: () => ({ snapshot: next() }),

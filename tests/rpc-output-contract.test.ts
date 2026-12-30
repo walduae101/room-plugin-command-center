@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { buildDecisionUiSpec, buildEscalationUiSpec } from "../src/server/generative-ui";
 import { buildLiveSnapshot } from "../src/server/orchestrator";
 import { rpcContract } from "../src/server/rpc-contract";
@@ -9,7 +9,7 @@ import { rpcContract } from "../src/server/rpc-contract";
 // repeatOwnerAction, updateTask, markTakeoverHumanActive): every snapshot variant the
 // server can return must satisfy the output schemas once the board holds real-shaped rows.
 function seedBoard() {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([
     { id: "proj_alpha", name: "Alpha", gitRemoteUrl: null, sources: [{ path: "C:/projects/alpha", isDefault: true }] },
     { id: "proj_personal", name: "Personal", kind: "personal" },

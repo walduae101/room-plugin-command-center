@@ -20,7 +20,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   return { ...real, default: { ...real, execFile }, execFile };
 });
 
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   previewOvernightRollback,
   rollbackProjectToOvernightCheckpoint,
@@ -48,7 +48,7 @@ describe("overnight rollback never loses work", () => {
   let checkpoint = "";
   let before = "";
   let sqlite: InstanceType<typeof Database>;
-  let db: CommandCenterDb;
+  let db: ExecutiveCenterDb;
 
   beforeAll(() => {
     template = fs.mkdtempSync(path.join(os.tmpdir(), "cc-rollback-tpl-"));
@@ -76,7 +76,7 @@ describe("overnight rollback never loses work", () => {
     fs.cpSync(template, dir, { recursive: true });
 
     sqlite = new Database(":memory:");
-    db = new CommandCenterDb(sqlite);
+    db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_rb", name: "Rollback", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_rb", sourcePath: dir, status: "active" });
     db.setOvernightMission({
@@ -94,7 +94,7 @@ describe("overnight rollback never loses work", () => {
         {
           projectId: "proj_rb",
           projectName: "Rollback",
-          checkpointRef: "refs/command-center/checkpoints/x",
+          checkpointRef: "refs/executive-center/checkpoints/x",
           checkpointSha: checkpoint,
           dirtyCheckpointRef: null,
           verifyCommandsBootstrapped: [],
@@ -144,7 +144,7 @@ describe("overnight rollback never loses work", () => {
     expect(git(dir, "rev-parse", "HEAD")).toBe(checkpoint);
     expect(res.stashedRef).toBeTruthy();
     expect(git(dir, "show", `${res.stashedRef}:README.md`)).toBe("# owner edit");
-    const pinned = git(dir, "for-each-ref", "--format=%(objectname)", "refs/command-center/pre-rollback");
+    const pinned = git(dir, "for-each-ref", "--format=%(objectname)", "refs/executive-center/pre-rollback");
     expect(pinned.split("\n")).toContain(before);
     expect(res.previousHeadRef).toBeTruthy();
     expect(git(dir, "rev-parse", res.previousHeadRef!)).toBe(before);
@@ -166,7 +166,7 @@ describe("overnight rollback never loses work", () => {
       checkpoints: mission.checkpoints.map((c) => ({ ...c, checkpointSha: null, checkpointRef: null })),
     });
     db.updateProjectMemoryCheckpoint("proj_rb", {
-      ref: "refs/command-center/checkpoints/later",
+      ref: "refs/executive-center/checkpoints/later",
       sha: git(dir, "rev-parse", "HEAD"),
       createdAt: 5,
     });

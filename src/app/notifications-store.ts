@@ -106,9 +106,9 @@ export function pushAwarenessEvent(
     : Date.now();
   const kind = normalizeKind(payload.kind);
   const projectId = payload.projectId ? String(payload.projectId) : null;
-  const projectName = (payload.projectName ?? "").trim() || (projectId ?? "Command Center");
+  const projectName = (payload.projectName ?? "").trim() || (projectId ?? "Executive Center");
   const taskId = payload.taskId ? String(payload.taskId) : null;
-  const title = (payload.title ?? "").trim() || "Command Center";
+  const title = (payload.title ?? "").trim() || "Executive Center";
   const reason = (payload.reason ?? "").trim();
 
   const sig = `${kind}::${projectId ?? ""}::${taskId ?? ""}::${title}`;

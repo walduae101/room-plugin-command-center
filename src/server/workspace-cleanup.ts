@@ -5,7 +5,7 @@ import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { FolderKeptReason, ProjectProfile, TaskItem, WorkFolders } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
 import { resolveKeptFilesRoot } from "./browser-and-terminal";
-import type { CommandCenterDb, TaskWorkspace } from "./db";
+import type { ExecutiveCenterDb, TaskWorkspace } from "./db";
 import { isPathInsideRoots, isSensitiveLocalFile } from "./evidence-media";
 import { hasCommits, readHead } from "./git";
 import { checkLeftOverWork, hasRecentWork, listOpenBranches, readLeftOverWork } from "./left-over-work";
@@ -90,7 +90,7 @@ async function didOwnerWriteIn(room: RoomPluginApi, chat: Chat): Promise<boolean
 }
 
 /** Whether a chat has to stay: pinned, one the owner used, or one that is not for a single task. */
-async function isKeptChat(room: RoomPluginApi, db: CommandCenterDb, chat: Chat, role: unknown): Promise<boolean> {
+async function isKeptChat(room: RoomPluginApi, db: ExecutiveCenterDb, chat: Chat, role: unknown): Promise<boolean> {
   // An agent may have started a chat of its own in the folder.
   const isTeams = isTeamChat(room, chat) || Boolean(chat.parentThreadId);
   if (chat.pinnedAt !== null || !isTeams || STANDING_ROLES.has(role) || db.isOwnerChat(chat.id)) return true;
@@ -103,7 +103,7 @@ async function isKeptChat(room: RoomPluginApi, db: CommandCenterDb, chat: Chat, 
  * Copies every file inside `folder` that a card or a report shows into the plugin's own store and lets them
  * show the copy. Throws when one cannot be copied: the folder then has to stay. Returns the files it copied.
  */
-export async function keepShownFiles(db: CommandCenterDb, projectId: string, folder: string): Promise<Set<string>> {
+export async function keepShownFiles(db: ExecutiveCenterDb, projectId: string, folder: string): Promise<Set<string>> {
   const roots = [folder, await fs.promises.realpath(folder)];
   const entries = db.listEntriesWithFiles((file) => isPathInsideRoots(file, roots, true));
   const copies = new Map<string, string>();
@@ -153,7 +153,7 @@ async function isInProject(
  * Keeps the number of work folders small. Nothing here deletes a folder: when the last chat of a worktree
  * goes to the archive, Cloudroom saves what is not committed on its branch and removes the folder itself.
  */
-export function createWorkspaceCare(room: RoomPluginApi, db: CommandCenterDb, isDisposed: () => boolean) {
+export function createWorkspaceCare(room: RoomPluginApi, db: ExecutiveCenterDb, isDisposed: () => boolean) {
   let current: Promise<void> | null = null;
   /** Folders and branches that could not go yet, with the time to look again. */
   const notBefore = new Map<string, number>();
@@ -319,7 +319,7 @@ export function createWorkspaceCare(room: RoomPluginApi, db: CommandCenterDb, is
       }
       if (tip && !isInUse && place.discarded) {
         // The attempt that was not chosen is in no other branch, so its commits stay under a name of their own.
-        const kept = await runGit(cwd, ["update-ref", `refs/command-center/discarded/${branchName}`, tip]);
+        const kept = await runGit(cwd, ["update-ref", `refs/executive-center/discarded/${branchName}`, tip]);
         if (kept.ok) await runGit(cwd, ["update-ref", "-d", ref, tip]);
       } else if (tip && !isInUse) {
         // Git refuses when a commit is in no other branch, and then the branch stays.

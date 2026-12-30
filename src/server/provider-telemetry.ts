@@ -24,7 +24,7 @@ import {
 } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
 import { BoundedMap } from "./bounded-map";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { redactSensitiveText } from "./redaction";
 import { sendScreenNotice } from "./screen-notice";
 import {
@@ -177,7 +177,7 @@ export function clearAntigravityBucketCooldown(bucket?: "1p" | "3p"): void {
 }
 
 export function hasAnyBlockedProviderOrBucket(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   now = Date.now(),
 ): boolean {
   if (
@@ -324,7 +324,7 @@ const FAMILY_IN_ERROR = /\b(opus|sonnet|haiku|fable)\b[^.;\n]{0,30}\blimit\b/i;
  * provider.
  */
 export function pauseFailedProvider(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     providerId: string | null;
     /** Null when nobody knows which model the chat ran on. */
@@ -594,7 +594,7 @@ export function readSignedOut(room: RoomPluginApi): Map<string, boolean> {
 }
 
 /** Asks one provider now whether he is signed in to it. The next look of the watchdog starts what waited for it. */
-export async function askAboutSignIn(room: RoomPluginApi, db: CommandCenterDb, providerId: string): Promise<void> {
+export async function askAboutSignIn(room: RoomPluginApi, db: ExecutiveCenterDb, providerId: string): Promise<void> {
   const { providers } = await room.sdk.system.providerStates({ providerId });
   const last = lastAnswersOf(room);
   const others = (last.states?.answer.providers ?? []).filter((p) => p.providerId !== providerId);
@@ -1607,7 +1607,7 @@ function toCatalogModelItem(m: CatalogModelInfo): ProviderCatalogModelItem {
 
 export async function discoverAllProviderCatalogs(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts?: {
     force?: boolean;
     providerId?: string;
@@ -1801,7 +1801,7 @@ export async function discoverAllProviderCatalogs(
 
 export function emitRedeemSurplusBannerIfNeeded(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   entry: ProviderHealthEntry,
 ): void {
   const policy = db.getSmartHarnessPolicy();
@@ -1834,7 +1834,7 @@ export function emitRedeemSurplusBannerIfNeeded(
       key: null,
       kind: "harness",
       projectId: null,
-      projectName: "Command Center",
+      projectName: "Executive Center",
       taskId: null,
       title,
       reason,
@@ -1845,7 +1845,7 @@ export function emitRedeemSurplusBannerIfNeeded(
   }
 }
 
-export function recomputeProviderPacingInDb(db: CommandCenterDb): void {
+export function recomputeProviderPacingInDb(db: ExecutiveCenterDb): void {
   const policy = db.getSmartHarnessPolicy();
   const now = Date.now();
   for (const h of db.listProviderHealth()) {
@@ -1903,7 +1903,7 @@ export function recomputeProviderPacingInDb(db: CommandCenterDb): void {
 
 export async function refreshProviderTelemetry(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts?: { force?: boolean; now?: number },
 ): Promise<ProviderTelemetrySnapshot> {
   const now = opts?.now ?? Date.now();
@@ -2382,7 +2382,7 @@ export async function refreshProviderTelemetry(
               key: null,
               kind: "harness",
               projectId: null,
-              projectName: "Command Center",
+              projectName: "Executive Center",
               taskId: null,
               title: say(`عادت نماذج ${name} إلى العمل`, `The models of ${name} work again`),
               reason: say(
@@ -2488,7 +2488,7 @@ export function getOrdinaryWorkExclusion(
 }
 
 function applyActiveAccountSelectionInDb(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   providerId: string,
   accounts: readonly ProviderAccountQuota[],
   activeAccountId: string,
@@ -2534,7 +2534,7 @@ function applyActiveAccountSelectionInDb(
  */
 export async function tryRotateProviderAccount(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   providerId: string,
   opts: {
     reason: string;
@@ -2694,7 +2694,7 @@ export async function tryRotateProviderAccount(
  */
 export async function ensureOptimalProviderAccount(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   providerId: string,
   ctx?: { projectId?: string | null; taskId?: string | null; model?: string | null },
 ): Promise<AccountRotationResult> {
@@ -2759,7 +2759,7 @@ export async function ensureOptimalProviderAccount(
 
 export async function switchProviderAccountManual(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   providerId: string,
   accountId: string,
 ): Promise<ProviderHealthEntry> {

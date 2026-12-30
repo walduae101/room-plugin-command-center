@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { spawnWithSmartFailover } from "../src/server/orchestrator";
 import { forgetPermissionModesForTest } from "../src/server/provider-permissions";
 import type { ModelChoiceEntry } from "../src/shared/ui-model";
@@ -13,7 +13,7 @@ type Start = { providerId: string; permissionMode?: string };
 
 /** The provider of the first model knows only `modes`. Every other one knows all three. */
 function start(modes: string[]) {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   const started: Start[] = [];
   const warn = vi.fn();
   const spawn = async ({ providerId, permissionMode }: Start) => {

@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 
 vi.mock("../src/server/orchestrator", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/server/orchestrator")>();
@@ -23,7 +23,7 @@ const SECRET = "sk-abcdefghijklmnopqrstuvwxyz123456";
 
 function makeRoom(send: (args: unknown) => Promise<unknown>) {
   return {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     realtime: { publish: vi.fn() },
     sdk: {
@@ -38,7 +38,7 @@ function makeRoom(send: (args: unknown) => Promise<unknown>) {
 
 function makeDb(projectIds: string[]) {
   const sqlite = new Database(":memory:");
-  const db = new CommandCenterDb(sqlite);
+  const db = new ExecutiveCenterDb(sqlite);
   db.syncProjects(projectIds.map((id) => ({ id, name: id, kind: "standard" })));
   for (const projectId of projectIds) {
     db.updateProjectProfile({ projectId, autonomyMode: "full_autonomous", status: "active" });
@@ -48,7 +48,7 @@ function makeDb(projectIds: string[]) {
 }
 
 /** Makes db.getSnapshot throw only when called from breakAutonomousProjectDeadlock. */
-function failDeadlockBreakerReads(db: CommandCenterDb, error: Error) {
+function failDeadlockBreakerReads(db: ExecutiveCenterDb, error: Error) {
   const original = db.getSnapshot.bind(db);
   let throws = 0;
   vi.spyOn(db, "getSnapshot").mockImplementation(() => {

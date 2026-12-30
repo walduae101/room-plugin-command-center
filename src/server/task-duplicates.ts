@@ -1,6 +1,6 @@
 import { normalizeForMatching } from "../shared/owner-gates";
 import { normalizeOwnedPath, type TaskItem } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 
 const wordsOf = (title: string): string[] => normalizeForMatching(title).match(/[\p{L}\p{N}]+/gu) ?? [];
 
@@ -12,7 +12,7 @@ const SAME_WORK_WORD_SHARE = 0.75;
 
 /** The open task of the project that a new one would repeat: the same title, or the same files and nearly the same title. */
 export function findOpenDuplicate(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   wanted: { title: string; ownedPaths?: readonly string[] },
 ): TaskItem | null {

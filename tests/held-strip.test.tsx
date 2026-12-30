@@ -41,7 +41,7 @@ function strip(acts: HeldAction[], { boardTime = T0, locale = "en" as "ar" | "en
   };
   const props = { acts, boardTime, locale, onTakenBack };
   const view = renderSlot(slot as never, props as never, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     rpc: { undoOwnerAction: answer("undo", { undone }), repeatOwnerAction: answer("repeat"), ...rpc } as never,
   });
   const line = () => view.container.querySelector(".cc-held-row");
@@ -131,7 +131,7 @@ describe("the line that takes back what he pressed", () => {
     const again = renderSlot(
       { component: () => <HeldStrip acts={[held()]} boardTime={T0} locale="en" onTakenBack={s.onTakenBack} /> } as never,
       {} as never,
-      { pluginId: "command-center", rpc: {} as never },
+      { pluginId: "executive-center", rpc: {} as never },
     );
     const line = () => again.container.querySelector(".cc-held-row");
     expect(again.container.querySelector<HTMLElement>(".cc-held-bar-fill")!.style.animationDelay).toBe("-5000ms");

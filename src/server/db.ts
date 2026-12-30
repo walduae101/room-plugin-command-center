@@ -363,7 +363,7 @@ const SAME_SETTING_MS = 10 * 60_000;
 /** His page tells for 3 days what he has allowed or refused (`past` in `ownerQueue`). */
 const PERMISSION_TOLD_MS = 3 * 24 * 60 * 60_000;
 
-export class CommandCenterDb {
+export class ExecutiveCenterDb {
   private readonly db: Database.Database;
   private lastSnapshotUpdatedAt = 0;
   private registeredPathsVersion = 0;

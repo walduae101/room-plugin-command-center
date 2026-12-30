@@ -10,7 +10,7 @@ import { isMergeStuck, type ExecutionReceipt, type ProjectLesson } from "../shar
 import { nightOnBoard } from "../shared/overnight-scope";
 import { firstRoundOf, ownerQueue, type OwnerQueue } from "../shared/owner-queue";
 import { getCachedCapabilities } from "./capability-registry";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { listCachedPendingInteractions } from "./interaction-bridge";
 import { isBoardsOwnQuestion } from "./owner-question";
 import { asHeChose } from "./pressed-settings";
@@ -84,7 +84,7 @@ const firstImage = once((e: EvidenceItem): EvidenceItem => ({
   attachments: e.attachments.filter((a) => a.kind === "image" && a.path).slice(0, 1),
 }));
 
-function trimBoard(db: CommandCenterDb, board: BoardSnapshot): BoardSnapshot {
+function trimBoard(db: ExecutiveCenterDb, board: BoardSnapshot): BoardSnapshot {
   const finished = board.tasks
     .filter((t) => t.stage === "done")
     .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -209,10 +209,10 @@ function isSame(a: unknown, b: unknown): boolean {
   return a === b || (typeof a === "object" && JSON.stringify(a) === JSON.stringify(b));
 }
 
-const feeds = new WeakMap<CommandCenterDb, BoardFeed>();
+const feeds = new WeakMap<ExecutiveCenterDb, BoardFeed>();
 const trimmed = new WeakMap<readonly TaskItem[], BoardSnapshot>();
 
-function readLiveBoard(db: CommandCenterDb): { board: BoardSnapshot; feed: BoardFeed } {
+function readLiveBoard(db: ExecutiveCenterDb): { board: BoardSnapshot; feed: BoardFeed } {
   const read = db.getSnapshot();
   // An unchanged board comes with the same list of tasks.
   let live = trimmed.get(read.tasks);
@@ -249,7 +249,7 @@ function sectionBytes(value: unknown): number {
  * The board as a window gets it. An answer to a click stays below 400 KB: the sections it leaves out are
  * named, and the window keeps its own copy until it asks for the changes. The first load wants it whole.
  */
-export function buildLiveSnapshot(db: CommandCenterDb, opts?: { lite?: boolean }): BoardSnapshot {
+export function buildLiveSnapshot(db: ExecutiveCenterDb, opts?: { lite?: boolean }): BoardSnapshot {
   const { board } = readLiveBoard(db);
   if (opts?.lite === false) return board;
   let bytes = Object.values(board).reduce<number>((sum, value) => sum + 24 + sectionBytes(value), 0);
@@ -266,7 +266,7 @@ export function buildLiveSnapshot(db: CommandCenterDb, opts?: { lite?: boolean }
 }
 
 /** What waits for the owner. A mode that he can still take back does not count here, though his windows show it already. */
-export const queueOf = (db: CommandCenterDb, now = Date.now()): OwnerQueue =>
+export const queueOf = (db: ExecutiveCenterDb, now = Date.now()): OwnerQueue =>
   ownerQueue({ ...buildLiveSnapshot(db, { lite: false }), projects: db.getSnapshot().projects }, null, now);
 
 let answerKeys: string[] | null = null;
@@ -275,7 +275,7 @@ let answerKeys: string[] | null = null;
  * The answer to a click that is built when somebody looks at it, with the time at which it was promised.
  * An ordinary object for every reader: its fields are listed, copied and written as JSON like any other.
  */
-export function buildAnswerWhenRead(db: CommandCenterDb, updatedAt: number): BoardSnapshot {
+export function buildAnswerWhenRead(db: ExecutiveCenterDb, updatedAt: number): BoardSnapshot {
   let built: Sections | null = null;
   const read = () => (built ??= buildLiveSnapshot(db) as Sections);
   answerKeys ??= Object.keys(read());
@@ -291,7 +291,7 @@ export function buildAnswerWhenRead(db: CommandCenterDb, updatedAt: number): Boa
 }
 
 /** What changed since the version a window has; all of it for a window of an earlier start. */
-export function readBoardChanges(db: CommandCenterDb, since: string | null): BoardChanges {
+export function readBoardChanges(db: ExecutiveCenterDb, since: string | null): BoardChanges {
   const { board, feed } = readLiveBoard(db);
   const changes = feed.since(since);
   changes.board.updatedAt = board.updatedAt;

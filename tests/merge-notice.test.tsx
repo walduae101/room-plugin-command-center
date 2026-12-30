@@ -8,15 +8,15 @@ import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import { applySnapshot, resetUiStateForTest } from "../src/app/store";
 import { keptState } from "../src/app/ui";
 import { UsageAndQuality } from "../src/app/UsageAndQuality";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import type { BoardLocale } from "../src/shared/ui-model";
 
 let sqlite: Database.Database;
-let db: CommandCenterDb;
+let db: ExecutiveCenterDb;
 
 beforeEach(() => {
   sqlite = new Database(":memory:");
-  db = new CommandCenterDb(sqlite);
+  db = new ExecutiveCenterDb(sqlite);
 });
 
 afterEach(() => {
@@ -30,7 +30,7 @@ afterEach(() => {
 /** The part of the settings that tells what the team used up and what did not arrive. */
 function open(locale: BoardLocale, rpc: Record<string, (input: never) => unknown> = {}) {
   applySnapshot(db.getSnapshot());
-  const view = renderSlot({ component: UsageAndQuality }, { locale }, { pluginId: "command-center", rpc: rpc as never });
+  const view = renderSlot({ component: UsageAndQuality }, { locale }, { pluginId: "executive-center", rpc: rpc as never });
   return {
     ...view,
     text: () => view.container.textContent ?? "",

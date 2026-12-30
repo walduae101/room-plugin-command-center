@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import type { EvidenceItem } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import {
   buildEvidenceTextResponse,
   extractFileExtension,
@@ -28,7 +28,7 @@ function shorten(text: string): string {
  * The text files that a worker attached, for the reviewer. By their names alone nobody can tell what they prove, so the
  * same work came back again and again with the wish to attach what was attached already.
  */
-export async function readAttachedTexts(db: CommandCenterDb, evidence: readonly EvidenceItem[]): Promise<string> {
+export async function readAttachedTexts(db: ExecutiveCenterDb, evidence: readonly EvidenceItem[]): Promise<string> {
   const files = new Map<string, string>();
   for (const { path: file, label } of evidence.flatMap((e) => e.attachments)) {
     if (!file || files.has(file) || isSensitiveLocalFile(file)) continue;

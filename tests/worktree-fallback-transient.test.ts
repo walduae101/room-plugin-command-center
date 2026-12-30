@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   classifyProviderFailure,
   parseResetsAtFromError,
@@ -51,7 +51,7 @@ describe("T1: infra_transient classification", () => {
   it.each(INFRA_ERRORS)(
     "spawnWithSmartFailover rethrows %s without cooldown, rotation or next model",
     async (msg) => {
-      const db = new CommandCenterDb(new Database(":memory:"));
+      const db = new ExecutiveCenterDb(new Database(":memory:"));
       const spawn = vi.fn().mockRejectedValue(new Error(msg));
       await expect(
         spawnWithSmartFailover({
@@ -103,7 +103,7 @@ const baseArgs = {
   prompt: "hi",
 };
 const DAY = 86_400_000;
-const blockedUntil = (db: CommandCenterDb, pid: string) =>
+const blockedUntil = (db: ExecutiveCenterDb, pid: string) =>
   db.listProviderHealth().find((h) => h.providerId === pid)?.resetsAtMs ?? null;
 
 describe("T9: rate limit with a stated reset time", () => {
@@ -124,7 +124,7 @@ describe("T9: rate limit with a stated reset time", () => {
     ["Usage limit reached. Try again in 3 days.", 3 * DAY],
     ["Usage limit reached. Try again in 30 days.", 7 * DAY],
   ])("blocks the provider until the stated reset (capped at 7 days): %s", async (msg, expectedMs) => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const spawn = vi
       .fn()
       .mockRejectedValueOnce(new Error(msg))
@@ -150,7 +150,7 @@ describe("T9: rate limit with a stated reset time", () => {
 
 describe("T10: failover never picks a blocked (BLK) provider", () => {
   it("skips an exhausted weekly quota after cooldown and reuses the provider after reset", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const spawn = vi.fn().mockResolvedValue({ id: "thr_ok", environmentId: null });
     const args = {
       room: makeRoom(spawn), db, baseArgs,
@@ -171,7 +171,7 @@ describe("T10: failover never picks a blocked (BLK) provider", () => {
   });
 
   it("rethrows without spawning when every allowed candidate is blocked", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     for (const providerId of ["claude-code", "codex"]) {
       db.upsertProviderHealth({ providerId, status: "blocked", resetsAtMs: Date.now() + DAY });
     }
@@ -192,7 +192,7 @@ describe("T10: failover never picks a blocked (BLK) provider", () => {
   });
 
   it("skips a provider blocked earlier in the same failover chain", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const spawn = vi
       .fn()
       .mockRejectedValueOnce(new Error("HTTP 429 Too Many Requests"))
@@ -213,7 +213,7 @@ describe("T10: failover never picks a blocked (BLK) provider", () => {
   });
 
   it("rethrows the provider error when no healthy candidate is left", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const spawn = vi.fn().mockRejectedValue(new Error("HTTP 429 Too Many Requests"));
     await expect(
       spawnWithSmartFailover({

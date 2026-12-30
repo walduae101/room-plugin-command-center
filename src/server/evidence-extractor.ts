@@ -8,7 +8,7 @@ import type {
 import { cutAtWord } from "../shared/cut-text";
 import { AGENT_LIMITS, SHOWN } from "../shared/field-limits";
 import { HOLDS_APPROVAL_RE } from "../shared/governance-policy";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import {
   IMAGE_EXTENSIONS,
   MEDIA_MIME_TYPES,
@@ -398,7 +398,7 @@ export function extractHighlightsAndCaveats(
  * What a piece of work has to show, also when it is older than the reports with files of their own. It comes
  * from the board alone: he waits for it with the details open, and Cloudroom may take seconds to answer.
  */
-export function buildTaskApprovalPackage(db: CommandCenterDb, taskId: string): ApprovalPackage {
+export function buildTaskApprovalPackage(db: ExecutiveCenterDb, taskId: string): ApprovalPackage {
   const task = db.getTask(taskId);
   if (!task) throw new Error(`Task not found: ${taskId}`);
   const projectRoot = db.getProject(task.projectId)?.sourcePath ?? null;

@@ -14,7 +14,7 @@ import {
 } from "../shared/ui-model";
 import { isolated } from "../shared/isolated";
 import { BoundedMap } from "./bounded-map";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import {
   computeAntigravityBucketPacing,
   getCachedTelemetry,
@@ -44,7 +44,7 @@ export type EffectivePrioritySlot = {
 
 type ProviderHealthById = ReadonlyMap<string, ProviderHealthEntry>;
 
-const providerHealthById = (db: CommandCenterDb): ProviderHealthById =>
+const providerHealthById = (db: ExecutiveCenterDb): ProviderHealthById =>
   new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
 
 /** Whether anything is known about the providers here: an empty answer from Cloudroom is one, too. */
@@ -72,7 +72,7 @@ export function isProviderReady(providerId: string, health: ProviderHealthById):
  * adaptive-router, AI critic, orchestrator rotation, and Cloudroom + New Thread sync.
  */
 export function resolveEffectivePrioritySlots(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts?: { requireUncensored?: boolean },
 ): EffectivePrioritySlot[] {
   const policy = db.getSmartHarnessPolicy();
@@ -163,7 +163,7 @@ export function resolveEffectivePrioritySlots(
 }
 
 export function computeDynamicPriorityRank(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   providerId: string,
   model?: string | null,
 ): number {
@@ -323,7 +323,7 @@ export type ModelAvailability = {
  * Claude) count separately; without a model name either of them is enough.
  */
 export function getModelAvailability(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   choice: { providerId: string; model?: string | null },
   now = Date.now(),
   health: ProviderHealthById = providerHealthById(db),
@@ -424,7 +424,7 @@ export type NoModelExplanation = {
 
 /** Why none of the allowed `choices` can start now, and what brings the work back. */
 export function explainNoModel(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   choices: ReadonlyArray<{ providerId: string; model?: string | null }>,
   now = Date.now(),
 ): NoModelExplanation {
@@ -506,7 +506,7 @@ export const slotChoice = (
 });
 
 /** The allowed models ordinary work can start on now, as `provider/model`. */
-export function listUsableModels(db: CommandCenterDb, now = Date.now()): string[] {
+export function listUsableModels(db: ExecutiveCenterDb, now = Date.now()): string[] {
   const health = providerHealthById(db);
   return resolveEffectivePrioritySlots(db)
     .map(slotChoice)
@@ -516,7 +516,7 @@ export function listUsableModels(db: CommandCenterDb, now = Date.now()): string[
 
 /** Why no model that ordinary work may use can start now; null while at least one can. */
 export function findNoModelReason(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   now = Date.now(),
 ): NoModelExplanation | null {
   const health = providerHealthById(db);
@@ -601,7 +601,7 @@ function pickRecommendedModelForSlot(
  */
 export async function syncUnifiedModelController(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   opts?: {
     now?: number;
     preloadedConfig?: unknown;
@@ -785,7 +785,7 @@ export async function syncUnifiedModelController(
         key: null,
         kind: "harness",
         projectId: null,
-        projectName: "Command Center",
+        projectName: "Executive Center",
         taskId: null,
         title: ar ? "لا يوجد نموذج يعمل الآن" : "No model can run now",
         reason: noModel.ownerMessage[ar ? "ar" : "en"],
@@ -822,7 +822,7 @@ export async function syncUnifiedModelController(
  * Compact live digest injected into Executive GM, Project GM, and Executive Ops instructions.
  */
 export function formatUnifiedModelControllerForPrompt(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   maxChars = 320,
 ): string {
   const policy = db.getSmartHarnessPolicy();

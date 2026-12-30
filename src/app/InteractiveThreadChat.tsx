@@ -159,8 +159,8 @@ function extractPlainLinkText(el: HTMLElement): string {
 function isSelfPluginOrEmptyHref(rawHref: string): boolean {
   const trimmed = rawHref.trim();
   if (!trimmed || trimmed === "#") return true;
-  if (/^\/?plugins\/command-center(?:\/|$)/i.test(trimmed)) return true;
-  if (/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/plugins\/command-center(?:\/|$)/i.test(trimmed)) {
+  if (/^\/?plugins\/(?:executive|command)-center(?:\/|$)/i.test(trimmed)) return true;
+  if (/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/plugins\/(?:executive|command)-center(?:\/|$)/i.test(trimmed)) {
     return true;
   }
   if (typeof window !== "undefined") {
@@ -184,7 +184,7 @@ function isOtherCloudroomAppRoute(rawHref: string): boolean {
   const trimmed = rawHref.trim();
   if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false;
   if (/^\/threads\//i.test(trimmed)) return false;
-  if (/^\/plugins\/command-center(?:\/|$)/i.test(trimmed)) return false;
+  if (/^\/plugins\/(?:executive|command)-center(?:\/|$)/i.test(trimmed)) return false;
   if (/^\/(?:Users|home|tmp|var|opt|etc|mnt|Volumes|root)\//i.test(trimmed)) return false;
   if (/\.[A-Za-z0-9]{1,8}(?:[#?].*)?$/.test(trimmed)) return false;
   return /^\/(?:projects|settings|skills|plugins|new|inbox|search|agents)(?:\/|$|\?|#)/i.test(trimmed);
@@ -385,7 +385,7 @@ export function ReportMarkdown({ text, locale }: { text: string; locale: "ar" | 
 /**
  * Delegated capture-phase click + right-click context menu interceptor and
  * first-word auto RTL/LTR observer for `<ThreadChat>` and `<Markdown>` rendered
- * inside Command Center panels.
+ * inside Executive Center panels.
  */
 export function InteractiveLinkBoundary({
   projectId = null,

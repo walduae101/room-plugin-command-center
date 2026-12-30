@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { TaskItem } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { BoundedMap } from "./bounded-map";
 import { stopThreadTree } from "./orchestrator";
 import { captureLessonFromFailure } from "./project-playbook";
@@ -312,7 +312,7 @@ const warned = (kind: LoopDetection["kind"], ar: boolean): string =>
  */
 export async function handleLoopGuardIntervention(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   task: TaskItem,
   detection: LoopDetection,
   deps: {

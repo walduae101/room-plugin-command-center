@@ -36,7 +36,7 @@ describe("Task diff RPCs (getTaskDiffFiles / getTaskDiffFile)", () => {
     const diffPatch = vi.fn(async (_args: unknown): Promise<unknown> => ({ patches: [] }));
     let seq = 0;
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: dir,
       sdk: {
         plugins: { list: async () => [] },

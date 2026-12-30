@@ -8,14 +8,14 @@ import { createFakePluginHost } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
 import { applyBoardChanges, fillLeftOut, isOlderBoard, openBoard } from "../src/shared/live-board";
 import { boardChangesSchema, boardSnapshotSchema, type BoardSnapshot } from "../src/shared/model";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { extractAndRecordThreadTokenUsage } from "../src/server/cost-governor";
 import { buildLiveSnapshot, readBoardChanges } from "../src/server/live-board";
 import { clearPublishSnapshotThrottle, publishSnapshot } from "../src/server/orchestrator";
 
 function makeDb(file = ":memory:") {
   const raw = new Database(file);
-  const db = new CommandCenterDb(raw);
+  const db = new ExecutiveCenterDb(raw);
   db.syncProjects([{ id: "proj_a", name: "Alpha", kind: "standard" }]);
   return { raw, db };
 }
@@ -179,7 +179,7 @@ const words = (n: number, seed: string) =>
   Array.from({ length: n }, (_, i) => `${seed}${(i * 7919) % 97} report`).join(" ");
 
 /** As many tasks as the owner's board has after two weeks, with texts as long as agents write them. */
-function fillLikeTheOwnersBoard(db: CommandCenterDb, raw: Database.Database, tasks = 200) {
+function fillLikeTheOwnersBoard(db: ExecutiveCenterDb, raw: Database.Database, tasks = 200) {
   db.syncProjects(
     Array.from({ length: 16 }, (_, i) => ({ id: `proj_${i}`, name: `Project ${i}`, kind: "standard" })),
   );
@@ -354,7 +354,7 @@ describe("windows get a small notice and only what changed", () => {
 describe("the board over RPC", () => {
   it("answers the changes and is open to other plugins like the board itself", async () => {
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       dataDir: tempDir(),
       sdk: {
         plugins: { list: async () => [] },
@@ -383,7 +383,7 @@ describe("the board over RPC", () => {
 describe("the use of tokens", () => {
   /** A moment on the owner's clock. */
   const at = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute).getTime();
-  const use = (db: CommandCenterDb, total: number, cached: number, updatedAt: number, more = {}) =>
+  const use = (db: ExecutiveCenterDb, total: number, cached: number, updatedAt: number, more = {}) =>
     db.upsertThreadTokenUsage({
       projectId: "proj_a", threadId: "thr_a", modelKey: "codex", inputTokens: total, cachedTokens: cached,
       totalTokens: total, updatedAt, ...more,
@@ -477,7 +477,7 @@ describe("the use of tokens", () => {
       INSERT INTO task_cost_daily (date_utc, project_id, model_key, delta_tokens, estimated_credits, updated_at)
       VALUES ('2026-12-28', 'proj_a', 'codex', 1000000, 10.15, 1);
     `);
-    const db = new CommandCenterDb(raw);
+    const db = new ExecutiveCenterDb(raw);
     expect(db.getCostSummary("proj_a", at(28, 12))).toMatchObject({
       todayTokens: 0, todayCredits: 0, totalTokens: 40_000, allTokens: 1_000_000, estimatedCredits: 0.55,
     });
@@ -485,7 +485,7 @@ describe("the use of tokens", () => {
       projectId: "proj_a", threadId: "thr_old", modelKey: "codex", outputTokens: 11_000, cachedTokens: 1_950_000,
       totalTokens: 2_000_000, updatedAt: at(28, 13),
     });
-    expect(new CommandCenterDb(raw).getCostSummary("proj_a", at(28, 14))).toMatchObject({
+    expect(new ExecutiveCenterDb(raw).getCostSummary("proj_a", at(28, 14))).toMatchObject({
       todayTokens: 10_000, totalTokens: 50_000, allTokens: 2_000_000,
     });
   });

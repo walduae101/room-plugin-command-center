@@ -9,9 +9,9 @@ import { normalizeMachineLimit, type MachineLimitStatus } from "../shared/machin
  * Processor: the agent host (the Cloudroom program that starts Claude, Codex and the others) and every program below
  * it may only run on the upper cores. Windows hands this on to each new program, so more agents never use more.
  * Emulators and build services that go on without their agent are limited as well.
- * The tests of a project that Command Center starts itself (`limitedStart`) run on the same cores.
+ * The tests of a project that Executive Center starts itself (`limitedStart`) run on the same cores.
  * Cloudroom's window and server stay unlimited.
- * Memory: Windows has no limit that would not crash the tools, so Command Center starts no new agent while the agents
+ * Memory: Windows has no limit that would not crash the tools, so Executive Center starts no new agent while the agents
  * use more than the share. Running agents are never stopped.
  */
 

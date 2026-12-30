@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { selectAdaptiveModelCandidates } from "../src/server/adaptive-router";
 import { getModelAvailability } from "../src/server/unified-model-controller";
 import { createFakePluginHost, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
@@ -17,9 +17,9 @@ import {
 const NOW = Date.UTC(2026, 11, 28, 0, 0, 0);
 const WEEKLY_RESET = NOW + 6 * 24 * 3600_000;
 
-function seedDb(): CommandCenterDb {
-  const db = new CommandCenterDb(new Database(":memory:"));
-  db.syncProjects([{ id: "proj_cc", name: "CommandCenter", kind: "standard" }]);
+function seedDb(): ExecutiveCenterDb {
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
+  db.syncProjects([{ id: "proj_cc", name: "ExecutiveCenter", kind: "standard" }]);
   const window = {
     label: "Weekly limit",
     usedPercent: 100,
@@ -85,7 +85,7 @@ const GM_POOL = [
   { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high", permissionMode: null },
 ];
 
-function top(db: CommandCenterDb, args: Partial<Parameters<typeof selectAdaptiveModelCandidates>[1]>) {
+function top(db: ExecutiveCenterDb, args: Partial<Parameters<typeof selectAdaptiveModelCandidates>[1]>) {
   const sel = selectAdaptiveModelCandidates(db, {
     seatId: "seat_gm",
     projectId: "proj_cc",
@@ -174,7 +174,7 @@ describe("GM model selection skips a quota-blocked provider", () => {
   it("a stale blocked pacing regime with no reset does not pin codex down after recovery", () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.upsertProviderHealth({ providerId: "codex", status: "blocked", usedPercent: 100, resetsAtMs: NOW + 86_400_000, pacingRegime: "blocked", ready: true });
     // Rows written by older versions kept the old regime next to status "allowed".
     db.upsertProviderHealth({ providerId: "codex", status: "allowed", usedPercent: 0, resetsAtMs: null, pacingRegime: "blocked", ready: true });
@@ -283,11 +283,11 @@ describe("GM thread stays stable across health sweeps while codex is blocked (in
         deletedAt: null,
       });
     const { bb: room } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       sdk: {
         projects: {
           list: async () => [
-            { id: "proj_cc", name: "CommandCenter", kind: "standard", gitRemoteUrl: null, createdAt: 1, updatedAt: 1 },
+            { id: "proj_cc", name: "ExecutiveCenter", kind: "standard", gitRemoteUrl: null, createdAt: 1, updatedAt: 1 },
           ],
         },
         threads: {

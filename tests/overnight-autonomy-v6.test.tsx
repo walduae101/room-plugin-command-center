@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   clearTeamOrchestratorState,
   detectMissingSpecialistRoles,
@@ -87,7 +87,7 @@ function makeRoom(overrides?: Partial<{ send: (...args: any[]) => Promise<unknow
   let seq = 0;
 
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     realtime: {
       publish: (channel: string, payload: unknown) => {
@@ -225,7 +225,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("caches and deduplicates concurrent getLiveDeskSnapshot calls", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_ov", title: "Live work" });
     db.updateTask(task.id, { stage: "doing", activeThreadId: "thr_live_1" }, "owner");
@@ -251,7 +251,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("clears expired provider_health blocks and auto-fails over transient thread.failed errors", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_ov",
@@ -300,7 +300,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
     const { dir } = initTempGitRepo();
     tempDirs.push(dir);
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_ov", sourcePath: dir });
     const task = db.createTask({ projectId: "proj_ov", title: "Merge conflict test" });
@@ -344,7 +344,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("enforces Quiet Hours midnight wrap, also for the morning report: it comes when they are over", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.setPhonePushSettings({
       enabled: true,
       onEscalation: true,
@@ -400,7 +400,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
     const { dir, sha } = initTempGitRepo();
     tempDirs.push(dir);
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_ov",
@@ -532,7 +532,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("notes an answer to an obstacle only once when it arrives twice", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_ov", title: "A3.1", ownerKind: "human" });
     const createdEsc = db.createEscalation({
@@ -559,7 +559,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("throttles rapid publishSnapshot bursts and guarantees strictly monotonic updatedAt", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
 
     const s1 = db.getSnapshot();
@@ -588,7 +588,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("stops reactivate/retire thrashing by honoring seat.updatedAt grace window after reactivation", () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
     const hired = db.hireProjectAgent({
       projectId: "proj_ov",
@@ -621,7 +621,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
   });
 
   it("an agent that would be taken back at once is not let go, and goes when nothing of its kind is left", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_ov", status: "active", autonomyMode: "full_autonomous" });
     const task = db.createTask({ projectId: "proj_ov", title: "Docker image and CI/CD deploy" });
@@ -642,7 +642,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("skips specialist hiring for blocked/unmet-dep tasks and skips waking GM on human-gated projects", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_ov",
@@ -695,7 +695,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("recovers from HTTP 409 locked workspace reuse by spawning in a fresh worktree and tracks db.getTotalChanges()", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     const beforeChanges = db.getTotalChanges();
     const task = db.createTask({ projectId: "proj_ov", title: "Resume step safely" });
@@ -776,7 +776,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("Bug 2: skips compacting active threads, dedupes concurrent calls, and cools down on illegal-transition", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
 
     const compactActiveSpy = vi.fn(async () => ({ ok: true }));
@@ -830,7 +830,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("Bug 3 & 5: uses lightweight getLiveDeskData, and dedupes client getBoardSnapshot", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_ov", title: "Live fast path" });
     db.updateTask(task.id, { stage: "doing", activeThreadId: "thr_fast" }, "owner");
@@ -855,7 +855,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("Bug 4: fails over ensureProjectGmThread to codex and marks temporary cooldown on HTTP 409", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_ov",
@@ -892,7 +892,7 @@ describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
 
   it("Bug 6 & 7: persists doom-loop intervention count across worker respawns and handles malformed GitHub JSON safely", async () => {
     const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
+    const db = new ExecutiveCenterDb(sqlite);
     db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_ov", title: "Run ps script" });
     const onEscalate = vi.fn(async () => undefined);

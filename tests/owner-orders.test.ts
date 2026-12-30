@@ -2,7 +2,7 @@
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { createHeldActions } from "../src/server/held-actions";
 import { checkOwnerDirectiveStopGuard } from "../src/server/owner-directives";
 import { kickAutoSwarmQueue } from "../src/server/orchestrator";
@@ -32,7 +32,7 @@ function newBoard({ spawn }: { spawn?: (args: { prompt?: string }) => Promise<un
   const spawned = vi.fn(spawn ?? (async () => makeThreadResponse({ id: `thr_${++seq}`, projectId: nova })));
   const sent = vi.fn(async (_: unknown) => ({ ok: true }));
   const { bb: room } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     sdk: {
       threads: {
         spawn: spawned,
@@ -44,7 +44,7 @@ function newBoard({ spawn }: { spawn?: (args: { prompt?: string }) => Promise<un
       },
     } as never,
   });
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.setLocale("en");
   db.syncProjects([{ id: nova, name: "Nova" }, { id: "proj_other", name: "Other" }]);
   db.updateProjectProfile({ projectId: nova, gmThreadId: "thr_gm" });

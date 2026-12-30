@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import { toast } from "sonner";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { buildTaskApprovalPackage } from "../src/server/evidence-extractor";
 import {
   ApprovalEvidenceView,
@@ -44,7 +44,7 @@ describe("preview DB registered paths & relative resolution", () => {
     fs.writeFileSync(absShot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
 
     const rawDb = new Database(":memory:");
-    const db = new CommandCenterDb(rawDb);
+    const db = new ExecutiveCenterDb(rawDb);
     db.syncProjects([{ id: "proj_prev", name: "PreviewTest", sources: [{ path: projDir, isDefault: true }] }]);
     const task = db.createTask({
       projectId: "proj_prev",
@@ -651,7 +651,7 @@ describe("a local file opens beside the board, and a failure is explained in the
   /** `shows` is what Cloudroom answers when it is asked to open its own preview. */
   function mount(component: () => React.ReactNode, rpc: Handlers, shows = false) {
     return renderSlot({ component }, {}, {
-      pluginId: "command-center",
+      pluginId: "executive-center",
       openFilePreview: () => shows,
       rpc: { resolveAndPreviewChatFile: () => found, ...rpc } as never,
     });

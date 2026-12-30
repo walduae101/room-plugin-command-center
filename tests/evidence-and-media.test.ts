@@ -216,17 +216,17 @@ describe("evidence-media security & HTTP 206 streaming", () => {
   it("allows safe Cloudroom/Gemini artifact subtrees while strictly blocking secrets and databases", () => {
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\command-center\\references\\ref1.png",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\executive-center\\references\\ref1.png",
       ),
     ).toBe(false);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\command-center\\browser-evidence\\cap.jpg",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\executive-center\\browser-evidence\\cap.jpg",
       ),
     ).toBe(false);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\command-center\\evidence-cache\\evc_1234.png",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\executive-center\\evidence-cache\\evc_1234.png",
       ),
     ).toBe(false);
     expect(
@@ -247,7 +247,7 @@ describe("evidence-media security & HTTP 206 streaming", () => {
 
     // Strictly blocked secrets/internals even inside allowed roots or subtrees
     expect(
-      isSensitiveLocalFile("C:\\Users\\demo\\.gui-cloudroom\\plugins\\command-center\\data.db"),
+      isSensitiveLocalFile("C:\\Users\\demo\\.gui-cloudroom\\plugins\\executive-center\\data.db"),
     ).toBe(true);
     expect(isSensitiveLocalFile("C:\\Users\\demo\\.gui-cloudroom\\cloudroom.db")).toBe(true);
     expect(isSensitiveLocalFile("C:\\Users\\demo\\.gemini\\antigravity\\mcp_config.json")).toBe(true);

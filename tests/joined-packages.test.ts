@@ -4,7 +4,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import type { AutoModelPlanEntry } from "../src/shared/ui-model";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   clearAutonomousContinuationState,
   dispatchTaskStep,
@@ -30,7 +30,7 @@ function setup() {
   /** request id -> chat that Cloudroom created although its answer never arrived. */
   const lostStarts = new Map<string, string>();
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     realtime: { publish: vi.fn() },
     sdk: {
@@ -84,7 +84,7 @@ function setup() {
       environments: { diffFiles: vi.fn(async () => ({ files: [] })) },
     },
   } as never;
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([{ id: "p1", name: "Shop", kind: "standard" }]);
   db.updateProjectProfile({
     projectId: "p1",
@@ -107,11 +107,11 @@ const entry = (providerId: string, model: string): AutoModelPlanEntry => ({
 });
 const CODEX = entry("codex", "gpt-6.3-astra");
 const CLAUDE = entry("claude-code", "claude-opus-5-5[1m]");
-const onlyMyModels = (db: CommandCenterDb, ...plan: AutoModelPlanEntry[]) =>
+const onlyMyModels = (db: ExecutiveCenterDb, ...plan: AutoModelPlanEntry[]) =>
   db.setSmartHarnessPolicy({ autoModelPlanMode: "strict_allowlist", autoModelPlan: plan });
-const signedIn = (db: CommandCenterDb, providerId: string, ready = true) =>
+const signedIn = (db: ExecutiveCenterDb, providerId: string, ready = true) =>
   db.upsertProviderHealth({ providerId, status: "allowed", usedPercent: 10, resetsAtMs: null, ready });
-const outUntil = (db: CommandCenterDb, providerId: string, resetsAtMs: number) =>
+const outUntil = (db: ExecutiveCenterDb, providerId: string, resetsAtMs: number) =>
   db.upsertProviderHealth({ providerId, status: "blocked", usedPercent: 100, resetsAtMs, ready: true });
 
 beforeEach(() => {

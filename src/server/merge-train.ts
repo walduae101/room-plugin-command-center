@@ -6,7 +6,7 @@ import { taskName } from "../shared/governance-policy";
 import { isolated } from "../shared/isolated";
 import type { MergeQueueItem } from "../shared/ui-model";
 import { sayInBoardLanguage, type Say } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { hasCommits } from "./git";
 import { callOffHandBack } from "./hand-back";
 import { mergeHandlers } from "./merge-handlers";
@@ -102,8 +102,8 @@ type Verdict =
 type TrainRun = { stop: AbortController; folder: string; done: Promise<MergeTrainResult> };
 type Train = {
   room: RoomPluginApi;
-  db: CommandCenterDb;
-  project: NonNullable<ReturnType<CommandCenterDb["getProject"]>>;
+  db: ExecutiveCenterDb;
+  project: NonNullable<ReturnType<ExecutiveCenterDb["getProject"]>>;
   cwd: string;
   signal: AbortSignal;
   now: number;
@@ -129,7 +129,7 @@ export function clearMergeTrainState(): void {
 }
 
 /** A stop of the project ends its merges the same way. The watchdog goes on with them after the pause. */
-export function stopMerges(db: CommandCenterDb, projectId: string): void {
+export function stopMerges(db: ExecutiveCenterDb, projectId: string): void {
   trainRuns.get(projectId)?.stop.abort();
   const cwd = db.getProject(projectId)?.sourcePath;
   if (cwd) void stopInformingChecks(workingTreeOf(cwd));
@@ -139,7 +139,7 @@ export function stopMerges(db: CommandCenterDb, projectId: string): void {
  * Puts a branch back on the train once its Conflict Resolver has ended, well or not. The next merge
  * shows whether the conflict is gone, and the Project GM hears about it if it is not.
  */
-function requeueAfterResolver(db: CommandCenterDb, item: MergeQueueItem, isSolved: boolean): void {
+function requeueAfterResolver(db: ExecutiveCenterDb, item: MergeQueueItem, isSolved: boolean): void {
   const say = sayInBoardLanguage(db);
   const summary = isSolved
     ? say("انتهى حل التعارض، ويدخل العمل المشروع الآن.", "The clash is dealt with, and the work goes into the project now.")
@@ -162,7 +162,7 @@ function stopResolverThread(room: RoomPluginApi, threadId: string): void {
 }
 
 /** A task that goes back to work needs its worktree for itself. */
-export function stopConflictResolver(room: RoomPluginApi, db: CommandCenterDb, taskId: string): void {
+export function stopConflictResolver(room: RoomPluginApi, db: ExecutiveCenterDb, taskId: string): void {
   const threadId = db.findActiveMergeForTask(taskId)?.resolverThreadId;
   if (threadId) stopResolverThread(room, threadId);
 }
@@ -170,7 +170,7 @@ export function stopConflictResolver(room: RoomPluginApi, db: CommandCenterDb, t
 /** Called when a thread finished or failed. Returns false when it was not a Conflict Resolver. */
 export function handleConflictResolverEnded(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId: string,
   errorText?: string | null,
 ): boolean {
@@ -192,7 +192,7 @@ export function handleConflictResolverEnded(
 /** Watchdog helper: goes on with conflicts whose resolver thread is gone, has stopped or does not end. */
 export async function recoverStaleConflictResolvers(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   now = Date.now(),
 ): Promise<string[]> {
@@ -336,7 +336,7 @@ const DECIDE =
 /** Tells the Project GM about a merge that needs a decision. Best effort: the queue row keeps the facts. */
 async function reportMergeToProjectGm(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   report: { projectId: string; taskId: string; text: string },
 ): Promise<boolean> {
   if (typeof room.sdk?.threads?.send !== "function") return false;
@@ -512,7 +512,7 @@ function tellUndo(undo: MergeUndo, say: Say): string {
  */
 export async function enqueueTaskForMergeTrain(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
 ): Promise<MergeQueueItem | null> {
   const task = db.getTask(taskId);
@@ -575,7 +575,7 @@ export async function enqueueTaskForMergeTrain(
 export const countMergeRuns = (): number => trainRuns.size;
 
 /** Runs a project's merge train in the background. Whoever waits for a result hears it from the board. */
-export function startMergeTrain(room: RoomPluginApi, db: CommandCenterDb, projectId: string): void {
+export function startMergeTrain(room: RoomPluginApi, db: ExecutiveCenterDb, projectId: string): void {
   processMergeQueueForProject(room, db, projectId).catch((err) => {
     if (err instanceof TrainStopped) return;
     room.log.warn(`Merge train failed for ${projectId}: ${String(err)}`);
@@ -584,7 +584,7 @@ export function startMergeTrain(room: RoomPluginApi, db: CommandCenterDb, projec
 
 /** The next branch to work on, oldest first. An item that waits for somebody is tried once per run. */
 function nextMergeItem(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   tried: ReadonlySet<string>,
   now: number,
@@ -615,7 +615,7 @@ function nextMergeItem(
  */
 export function processMergeQueueForProject(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   now = Date.now(),
 ): Promise<MergeTrainResult> {
@@ -665,7 +665,7 @@ export async function withoutMerges<T>(projectId: string, cwd: string, work: () 
 
 async function runTrain(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   { run, earlier, now }: { run: TrainRun; earlier: readonly TrainRun[]; now: number },
 ): Promise<MergeTrainResult> {
@@ -747,7 +747,7 @@ function teamMayAct({ db, project }: Train): boolean {
 }
 
 /** The name of the work as the owner reads it on every page. Branches are named to the managers only. */
-function workName(db: CommandCenterDb, taskId: string): string {
+function workName(db: ExecutiveCenterDb, taskId: string): string {
   const task = db.getTask(taskId);
   return task ? taskName(task) : sayInBoardLanguage(db)("عمل حُذف", "deleted work");
 }

@@ -93,7 +93,7 @@ import { asksForComputerControl, COMPUTER_NOT_ASKED, formatOwnerGateRule, HIS_DE
 import { asksOnlyForTestDevice, deviceHoldsOthers, testDeviceRefusal } from "./src/server/device-request";
 import { hasAskedForRights, readHelpLater } from "./src/server/test-devices";
 import { asksOnlyAboutRights, mayBeAboutRights, readAsRights, RIGHTS_RULE } from "./src/server/proof-of-rights";
-import { CommandCenterDb } from "./src/server/db";
+import { ExecutiveCenterDb } from "./src/server/db";
 import { agreedBefore, hasLostAgreement, isAgreementUnread, leaveAgreementToHim, noteLaidDown } from "./src/server/earlier-answers";
 import { BoundedMap } from "./src/server/bounded-map";
 import {
@@ -352,7 +352,8 @@ import { fieldsOf, INVALID_CALL, namesFields, readCall } from "./src/server/read
 import { createReadingCopies } from "./src/server/reading-copy";
 import { createWorkspaceCare } from "./src/server/workspace-cleanup";
 import { followOrder, inOrder, effortsNow, withEffort, type Efforts } from "./src/server/model-order";
-import { isTeamChat, resolveTaskWorktreeRoot } from "./src/server/workspaces";
+import { finishTakeOver, oldBoardFolder, takeOver } from "./src/server/take-over";
+import { isTeamChat, rememberTakeOver, resolveTaskWorktreeRoot } from "./src/server/workspaces";
 import { chooseForAllProjects, chooseForProject, followModes } from "./src/server/all-projects";
 import { buildMorningHandoverReport } from "./src/server/morning-report";
 import {
@@ -382,7 +383,7 @@ import { registerFittedRpc } from "./src/server/fit-to-schema";
 import { changeModels, followHisList, followProject, takeBackModels } from "./src/server/model-changes";
 import { readBoardChanges } from "./src/server/live-board";
 import { rpcContract, type ModelsChange } from "./src/server/rpc-contract";
-import { registerCommandCenterHttpRoutes } from "./src/server/http-routes";
+import { registerExecutiveCenterHttpRoutes } from "./src/server/http-routes";
 import { missingPictureNote } from "./src/server/visible-work";
 import { isRecordingName, missingGameProof, noteOnProofs, readProofs } from "./src/server/evidence-proof";
 import { gameContextOf, gameHint, gameWorkOf } from "./src/server/game-work";
@@ -416,7 +417,7 @@ function hasValidImageMagicBytes(mimeType: string, buf: Buffer): boolean {
 }
 
 function enforceProjectReferenceQuota(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   incomingBytes: number,
 ): void {
@@ -508,23 +509,23 @@ function safePathSlug(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80) || "project";
 }
 
-function resolveReferencesRoot(db: CommandCenterDb): string {
+function resolveReferencesRoot(db: ExecutiveCenterDb): string {
   const dbPath = db.getDbFilePath();
   const baseDir =
     dbPath && dbPath !== ":memory:"
       ? path.dirname(path.resolve(dbPath))
-      : path.join(os.tmpdir(), "cloudroom-command-center-refs");
+      : path.join(os.tmpdir(), "cloudroom-executive-center-refs");
   return path.join(baseDir, "references");
 }
 
 /** The folders with the plugin's own files: uploads, browser pictures and copies of evidence. */
-function ownFileRoots(db: CommandCenterDb): string[] {
+function ownFileRoots(db: ExecutiveCenterDb): string[] {
   const roots = [resolveReferencesRoot(db), resolveBrowserEvidenceRoot(db), resolveEvidenceCacheRoot(db)];
   return [...roots, ...normalizeRootList(roots)];
 }
 
 /** The plugin's own files that something on the board uses, directly or as the copy of a file. */
-function listOwnFilesInUse(db: CommandCenterDb): string[] {
+function listOwnFilesInUse(db: ExecutiveCenterDb): string[] {
   const roots = ownFileRoots(db);
   const { allPaths, imagePaths } = db.getRegisteredMediaAndEvidencePathsSplit();
   return [...allPaths, ...imagePaths].flatMap((file) =>
@@ -533,7 +534,7 @@ function listOwnFilesInUse(db: CommandCenterDb): string[] {
 }
 
 /** Deletes the given files of the plugin that nothing on the board uses any more. */
-function removeUnusedOwnFiles(room: RoomPluginApi, db: CommandCenterDb, files: string[]): void {
+function removeUnusedOwnFiles(room: RoomPluginApi, db: ExecutiveCenterDb, files: string[]): void {
   const roots = ownFileRoots(db);
   const inUse = new Set(listOwnFilesInUse(db).map((file) => file.toLowerCase()));
   for (const file of new Set(files)) {
@@ -546,7 +547,7 @@ function removeUnusedOwnFiles(room: RoomPluginApi, db: CommandCenterDb, files: s
   }
 }
 
-function resolveCloudroomWorktreesRoot(db: CommandCenterDb): string | null {
+function resolveCloudroomWorktreesRoot(db: ExecutiveCenterDb): string | null {
   const dbPath = db.getDbFilePath();
   if (!dbPath || dbPath === ":memory:") return null;
   const pluginDataDir = path.dirname(path.resolve(dbPath));
@@ -737,7 +738,7 @@ function getValidApprovedChatLinkPaths(): string[] {
 
 const POLICY_CACHE_TTL_MS = 10_000;
 const policyCacheByDb = new WeakMap<
-  CommandCenterDb,
+  ExecutiveCenterDb,
   {
     atMs: number;
     version: number;
@@ -749,7 +750,7 @@ const policyCacheByDb = new WeakMap<
   }
 >();
 
-function getCachedPolicyBase(db: CommandCenterDb) {
+function getCachedPolicyBase(db: ExecutiveCenterDb) {
   const now = Date.now();
   const version = db.getRegisteredPathsVersion();
   const cached = policyCacheByDb.get(db);
@@ -785,7 +786,7 @@ function getCachedPolicyBase(db: CommandCenterDb) {
   return entry;
 }
 
-function buildAllowedEvidencePolicy(db: CommandCenterDb): EvidencePathPolicy {
+function buildAllowedEvidencePolicy(db: ExecutiveCenterDb): EvidencePathPolicy {
   const base = getCachedPolicyBase(db);
   return {
     allowedRoots: base.allowedRoots,
@@ -796,7 +797,7 @@ function buildAllowedEvidencePolicy(db: CommandCenterDb): EvidencePathPolicy {
   };
 }
 
-function buildAllowedEvidenceMediaPolicy(db: CommandCenterDb): EvidencePathPolicy {
+function buildAllowedEvidenceMediaPolicy(db: ExecutiveCenterDb): EvidencePathPolicy {
   const base = getCachedPolicyBase(db);
   return {
     allowedRoots: base.allowedRoots,
@@ -984,7 +985,15 @@ function invalidCall({ issues }: z.ZodError) {
 
 export default async function plugin(room: RoomPluginApi) {
   keepSecretsOut(room);
-  const db = new CommandCenterDb(room.storage.database());
+  const database = room.storage.database();
+  const oldBoard = oldBoardFolder(database);
+  if (oldBoard) {
+    // The board of Command Center comes here first. After that the plugin starts again, with it.
+    void takeOver(room, database, oldBoard);
+    return;
+  }
+  const db = new ExecutiveCenterDb(database);
+  const cameFromOldId = rememberTakeOver(room, db);
   await db.migrateLegacyKvIfNeeded(room.storage.kv);
 
   let disposed = false;
@@ -1174,7 +1183,7 @@ export default async function plugin(room: RoomPluginApi) {
         : "";
     if (!caller.boardRole) {
       if (tid) {
-        return { ok: false, error: "UNAUTHORIZED_CALLER: Unknown thread cannot invoke Command Center tools." };
+        return { ok: false, error: "UNAUTHORIZED_CALLER: Unknown thread cannot invoke Executive Center tools." };
       }
       return { ok: true, caller };
     }
@@ -1313,7 +1322,7 @@ export default async function plugin(room: RoomPluginApi) {
         tools: [...EXECUTIVE_OPS_TOOL_NAMES],
         skills: [],
         instructions: [
-          "You are the least-privilege background Executive GM Operations runner for Cloudroom Command Center.",
+          "You are the least-privilege background Executive GM Operations runner for Cloudroom Executive Center.",
           formatSafetyRule("hand it to the owner with hq_escalate_to_human"),
           "Resolve L2 escalations, review technical tasks, inspect project history/team status, and escalate ONLY genuine owner blockers.",
           OWNER_AUTHORITY_RULE,
@@ -2805,7 +2814,7 @@ export default async function plugin(room: RoomPluginApi) {
   room.agents.registerTool({
     name: "hq_propose_orders",
     description:
-      `Put what you recommend to start now in front of the owner as an order he gives with one press: a card in this chat, with its result and its work. Use it whenever your reply to him recommends new work, instead of listing choices in the text; the first order is the one you recommend, up to ${MOST_PROPOSALS - 1} others are real alternatives. When he gives it, Command Center creates and starts the work at once and tells you, so do not create or start it yourself before. It is not for work you may already start by yourself, for a stopped project, or for his own decisions (money, a release, his keys, law, the final launch): those you ask with hq_ask_owner_decision. A new call replaces the earlier card. When he asks to change an order, propose it again.`,
+      `Put what you recommend to start now in front of the owner as an order he gives with one press: a card in this chat, with its result and its work. Use it whenever your reply to him recommends new work, instead of listing choices in the text; the first order is the one you recommend, up to ${MOST_PROPOSALS - 1} others are real alternatives. When he gives it, Executive Center creates and starts the work at once and tells you, so do not create or start it yourself before. It is not for work you may already start by yourself, for a stopped project, or for his own decisions (money, a release, his keys, law, the final launch): those you ask with hq_ask_owner_decision. A new call replaces the earlier card. When he asks to change an order, propose it again.`,
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -2912,7 +2921,7 @@ export default async function plugin(room: RoomPluginApi) {
   room.agents.registerTool({
     name: "hq_publish_board_site",
     description:
-      "Bring the board page that the owner has published on *.cloudroom.page up to date, under its name and as public or private as it is. A first page, another name or another visibility becomes a question to the owner, and Command Center itself carries out his answer. Never publish the board with room-cli or thread-pages instead.",
+      "Bring the board page that the owner has published on *.cloudroom.page up to date, under its name and as public or private as it is. A first page, another name or another visibility becomes a question to the owner, and Executive Center itself carries out his answer. Never publish the board with room-cli or thread-pages instead.",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -3003,7 +3012,7 @@ export default async function plugin(room: RoomPluginApi) {
             key: null,
             kind: "team",
             projectId: seat.projectId,
-            projectName: proj?.name ?? seat.projectId ?? "Command Center",
+            projectName: proj?.name ?? seat.projectId ?? "Executive Center",
             taskId: null,
             title: sayInBoardLanguage(db)(`غادر ${isolated(seat.name)} الفريق`, `${isolated(seat.name)} left the team`),
             reason: seat.retireReason,
@@ -3195,7 +3204,7 @@ export default async function plugin(room: RoomPluginApi) {
           key: null,
           kind: "team",
           projectId: seat.projectId,
-          projectName: proj?.name ?? seat.projectId ?? "Command Center",
+          projectName: proj?.name ?? seat.projectId ?? "Executive Center",
           taskId: null,
           title: sayInBoardLanguage(db)(`غادر ${isolated(seat.name)} الفريق`, `${isolated(seat.name)} left the team`),
           reason: seat.retireReason,
@@ -5468,7 +5477,7 @@ export default async function plugin(room: RoomPluginApi) {
         key: null,
         kind: "team",
         projectId: seat.projectId,
-        projectName: proj?.name ?? seat.projectId ?? "Command Center",
+        projectName: proj?.name ?? seat.projectId ?? "Executive Center",
         taskId: null,
         title: sayInBoardLanguage(db)(`غادر ${isolated(seat.name)} الفريق`, `${isolated(seat.name)} left the team`),
         reason: seat.retireReason,
@@ -5483,7 +5492,7 @@ export default async function plugin(room: RoomPluginApi) {
         key: null,
         kind: "team",
         projectId: seat.projectId,
-        projectName: proj?.name ?? seat.projectId ?? "Command Center",
+        projectName: proj?.name ?? seat.projectId ?? "Executive Center",
         taskId: null,
         title: sayInBoardLanguage(db)(`عاد ${isolated(seat.name)} إلى الفريق`, `${isolated(seat.name)} is back in the team`),
         reason: seat.role,
@@ -5926,8 +5935,8 @@ export default async function plugin(room: RoomPluginApi) {
       const isStrippedHref =
         !trimmedHref ||
         trimmedHref === "#" ||
-        /^\/?plugins\/command-center(?:\/|$)/i.test(trimmedHref) ||
-        /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/plugins\/command-center(?:\/|$)/i.test(
+        /^\/?plugins\/(?:executive|command)-center(?:\/|$)/i.test(trimmedHref) ||
+        /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/plugins\/(?:executive|command)-center(?:\/|$)/i.test(
           trimmedHref,
         );
       let effectiveHref = trimmedHref;
@@ -6888,7 +6897,7 @@ export default async function plugin(room: RoomPluginApi) {
     ),
   );
 
-  registerCommandCenterHttpRoutes(
+  registerExecutiveCenterHttpRoutes(
     room,
     db,
     iconCache,
@@ -6927,7 +6936,7 @@ export default async function plugin(room: RoomPluginApi) {
   /* ── Background Watchdog & Thread Lifecycle Hooks ──────────────────────── */
 
   if (typeof room.background?.schedule === "function") {
-    room.background.schedule("command-center-watchdog", "*/1 * * * *", async () => {
+    room.background.schedule("executive-center-watchdog", "*/1 * * * *", async () => {
       if (disposed) return;
       void machineLimiter.check();
       projectSync.syncIfDue();
@@ -7164,8 +7173,8 @@ export default async function plugin(room: RoomPluginApi) {
         return {
           action: "wait",
           reason: say(
-            "أنت تتحكم بهذه الجلسة الآن. تصل هذه الرسالة إلى الوكيل بعد أن تضغط «أنهيت» على بطاقتها في Command Center.",
-            "You have control of this session now. The agent gets this message after you press “Done” on its card in Command Center.",
+            "أنت تتحكم بهذه الجلسة الآن. تصل هذه الرسالة إلى الوكيل بعد أن تضغط «أنهيت» على بطاقتها في Executive Center.",
+            "You have control of this session now. The agent gets this message after you press “Done” on its card in Executive Center.",
           ),
         };
       }
@@ -7379,21 +7388,21 @@ export default async function plugin(room: RoomPluginApi) {
   const CLI_OWN_PROJECT_READS = ["status", "portfolio", "tasks", "agents", "decisions", "audit-human"];
 
   room.cli.register({
-    name: "command-center",
+    name: "executive-center",
     summary:
       "Inspect and control Executive Board projects, goals, pipelines, agents, decisions, and GM.",
     commands: [
-      { name: "status", usage: "room-cli command-center status", summary: "Summary counts." },
-      { name: "portfolio", usage: "room-cli command-center portfolio", summary: "List all projects and honest progress." },
-      { name: "tasks", usage: "room-cli command-center tasks [projectId]", summary: "List tasks and stages." },
-      { name: "agents", usage: "room-cli command-center agents", summary: "List agent seats." },
-      { name: "decisions", usage: "room-cli command-center decisions", summary: "List the questions for the owner." },
-      { name: "gm", usage: "room-cli command-center gm", summary: "Show Executive GM thread id." },
-      { name: "audit-human", usage: "room-cli command-center audit-human [projectId]", summary: "Audit human-assigned tasks and subtasks." },
-      { name: "defaults", usage: "room-cli command-center defaults", summary: "Print portable locale and global agent seat defaults as JSON." },
-      { name: "apply-defaults", usage: "room-cli command-center apply-defaults --file <path>", summary: "Apply portable locale and global agent seat defaults from JSON (owner only, in a terminal without a chat)." },
-      { name: "sweep", usage: "room-cli command-center sweep [--unblock <projectId>]", summary: "Run watchdog sweep (Executive GM) and optionally force unblock check on a project (owner only, in a terminal without a chat)." },
-      { name: "overnight", usage: "room-cli command-center overnight <status|start|stop|handover>", summary: "Manage Overnight Mission mode (start and stop: owner only, in a terminal without a chat) and Morning Handover report." },
+      { name: "status", usage: "room-cli executive-center status", summary: "Summary counts." },
+      { name: "portfolio", usage: "room-cli executive-center portfolio", summary: "List all projects and honest progress." },
+      { name: "tasks", usage: "room-cli executive-center tasks [projectId]", summary: "List tasks and stages." },
+      { name: "agents", usage: "room-cli executive-center agents", summary: "List agent seats." },
+      { name: "decisions", usage: "room-cli executive-center decisions", summary: "List the questions for the owner." },
+      { name: "gm", usage: "room-cli executive-center gm", summary: "Show Executive GM thread id." },
+      { name: "audit-human", usage: "room-cli executive-center audit-human [projectId]", summary: "Audit human-assigned tasks and subtasks." },
+      { name: "defaults", usage: "room-cli executive-center defaults", summary: "Print portable locale and global agent seat defaults as JSON." },
+      { name: "apply-defaults", usage: "room-cli executive-center apply-defaults --file <path>", summary: "Apply portable locale and global agent seat defaults from JSON (owner only, in a terminal without a chat)." },
+      { name: "sweep", usage: "room-cli executive-center sweep [--unblock <projectId>]", summary: "Run watchdog sweep (Executive GM) and optionally force unblock check on a project (owner only, in a terminal without a chat)." },
+      { name: "overnight", usage: "room-cli executive-center overnight <status|start|stop|handover>", summary: "Manage Overnight Mission mode (start and stop: owner only, in a terminal without a chat) and Morning Handover report." },
     ],
     async run(argv, ctx) {
       await projectSync.ensureSynced();
@@ -7564,7 +7573,7 @@ export default async function plugin(room: RoomPluginApi) {
         if (!filePath || !fs.existsSync(filePath)) {
           return {
             exitCode: 1,
-            stderr: "Usage: room-cli command-center apply-defaults --file <path>",
+            stderr: "Usage: room-cli executive-center apply-defaults --file <path>",
           };
         }
         const changed: Array<[en: string, ar: string]> = [];
@@ -7732,7 +7741,8 @@ export default async function plugin(room: RoomPluginApi) {
     room.log.warn(`Deferred startup failed: ${String(err)}`);
   });
 
-  room.log.info("command-center v2 (Executive Board + Single GM + SQLite) loaded");
+  if (cameFromOldId) void finishTakeOver(room, database);
+  room.log.info("executive-center v2 (Executive Board + Single GM + SQLite) loaded");
   room.onDispose(() => {
     disposed = true;
     try {
@@ -7773,6 +7783,6 @@ export default async function plugin(room: RoomPluginApi) {
       clearTimeout(timer);
     }
     pendingSeqScanTimers.clear();
-    room.log.info("command-center disposed");
+    room.log.info("executive-center disposed");
   });
 }

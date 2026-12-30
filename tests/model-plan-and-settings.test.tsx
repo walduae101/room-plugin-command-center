@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup } from "@testing-library/react";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   clearAccountTelemetryStateForTest,
   discoverAllProviderCatalogs,
@@ -21,8 +21,8 @@ import {
 } from "../src/server/unified-model-controller";
 import { listedModel, providersDouble } from "./models-fixture";
 
-function createTestDb(): CommandCenterDb {
-  return new CommandCenterDb(new Database(":memory:"));
+function createTestDb(): ExecutiveCenterDb {
+  return new ExecutiveCenterDb(new Database(":memory:"));
 }
 
 function makeRoom(providers?: ReturnType<typeof providersDouble>) {

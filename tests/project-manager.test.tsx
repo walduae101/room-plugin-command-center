@@ -32,7 +32,7 @@ const settle = () => act(async () => void (await new Promise((done) => setTimeou
 function open(mode: "import_github" | "edit" | "delete", { project = null as ProjectProfile | null, projects = mine, locale = "en" as Locale, rpc = {} as Rpc } = {}) {
   const [onClose, onAdded, onPasteLink, onWhenAsked, onGone] = [vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn()];
   const props = { mode, project, projects, locale, onClose, onAdded, onPasteLink, onWhenAsked, onGone };
-  const slot = renderSlot({ component: ProjectManagerModal } as never, props as never, { pluginId: "command-center", rpc: rpc as never });
+  const slot = renderSlot({ component: ProjectManagerModal } as never, props as never, { pluginId: "executive-center", rpc: rpc as never });
   const view = within(document.body);
   const button = (name: string | RegExp) => view.getByRole<HTMLButtonElement>("button", { name });
   const field = (name: string | RegExp) => view.getByRole<HTMLInputElement>("textbox", { name });

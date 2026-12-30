@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { SEAT_AGENT_TOOLS_FINGERPRINT } from "../src/server/orchestrator";
 import { clearTeamOrchestratorState, sendInterAgentMessage } from "../src/server/team-orchestrator";
 
@@ -18,7 +18,7 @@ function createMockRoom(archived: Set<string> = new Set()) {
     });
   });
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     realtime: { publish: vi.fn() },
     sdk: {
@@ -50,13 +50,13 @@ function createMockRoom(archived: Set<string> = new Set()) {
 
 function setup() {
   const sqlite = new Database(":memory:");
-  const db = new CommandCenterDb(sqlite);
+  const db = new ExecutiveCenterDb(sqlite);
   db.syncProjects([{ id: "proj_a", name: "Meridian", kind: "standard" }]);
   db.updateProjectProfile({ projectId: "proj_a", autonomyMode: "full_autonomous", status: "active" });
   return { sqlite, db };
 }
 
-function startTask(db: CommandCenterDb, threadId: string) {
+function startTask(db: ExecutiveCenterDb, threadId: string) {
   const task = db.createTask({ projectId: "proj_a", title: "Swarm task", assignedSeatId: "seat_builder" });
   db.updateTask(task.id, { stage: "doing", activeThreadId: threadId } as never, "owner");
   return task;

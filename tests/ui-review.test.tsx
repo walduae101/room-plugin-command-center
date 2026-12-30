@@ -175,7 +175,7 @@ function openHome(
     );
   }
   const view = renderSlot({ component: () => <KeepFocus><Host /></KeepFocus> }, {}, {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     rpc: { getBoardSnapshot: async () => ({ snapshot: board() }), ...rpc } as never,
     sdk: { threads: { events: { list: events } } } as never,
   });
@@ -747,7 +747,7 @@ describe("the card says what is true", () => {
     const { app } = await openPage(snapshot);
     const badge = renderSlot(app.threadHeaderActions[0]!, {} as never, { rpc: { getBoardSnapshot: () => ({ snapshot }) } as never });
     await pass(20);
-    expect(badge.getByRole("button", { name: /Command Center/ }).getAttribute("aria-label")).toBe(`Command Center: ${waiting} things wait for you.`);
+    expect(badge.getByRole("button", { name: /Executive Center/ }).getAttribute("aria-label")).toBe(`Executive Center: ${waiting} things wait for you.`);
   });
 });
 
@@ -837,7 +837,7 @@ describe("a notice leads to what it is about", () => {
 
   it("news of no project does not lead to whatever question belongs to no project", async () => {
     const page = await openPage(board({ decisions: [question("dec_a", "Which project comes first?", { projectId: null })] }));
-    const inspect = await page.notice({ kind: "harness", projectId: null, projectName: "Command Center", title: "No model can run now", reason: "All accounts are used up." });
+    const inspect = await page.notice({ kind: "harness", projectId: null, projectName: "Executive Center", title: "No model can run now", reason: "All accounts are used up." });
     press(inspect);
     await pass(20);
     expect(document.activeElement?.textContent ?? "").not.toContain("Which project comes first?");

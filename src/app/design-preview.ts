@@ -55,7 +55,7 @@ function toSvgDataUri(svg: string): string {
 }
 
 export function buildPreviewImageUrl(filePath: string): string {
-  return `/api/v1/plugins/command-center/http/preview-image?path=${encodeURIComponent(filePath)}`;
+  return `/api/v1/plugins/executive-center/http/preview-image?path=${encodeURIComponent(filePath)}`;
 }
 
 /**

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { finishedWork, ResultRows } from "../src/app/AllResults";
 import { LatestResults } from "../src/app/LatestResults";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { latestResults } from "../src/shared/latest-results";
 
 beforeEach(() => {
@@ -32,7 +32,7 @@ const picture = (file: string) => ({
 });
 
 function board() {
-  const db = new CommandCenterDb(new Database(":memory:"));
+  const db = new ExecutiveCenterDb(new Database(":memory:"));
   db.syncProjects([
     { id: "proj_a", name: "Alpha" },
     { id: "proj_b", name: "Beta" },

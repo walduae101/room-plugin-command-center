@@ -8,7 +8,7 @@ import {
   type RiskLevel,
 } from "../shared/model";
 import { isSeatVisibleInProject, resolveSeatRoleKey } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { completeWithAiServicesFailover } from "./critic";
 import { isSafeAbsoluteLocalPath } from "./evidence-media";
 import { wrapUntrustedData } from "./prompt-guard";
@@ -164,7 +164,7 @@ function detectsArabic(text: string, fallbackAr: boolean): boolean {
  */
 export async function enhanceGoalWithAi(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     projectId: string;
     rawGoal: string;
@@ -351,7 +351,7 @@ function buildFallbackPlan(goal: string, ar: boolean): PlannedMilestoneDraft[] {
  */
 export async function bootstrapGoalPlan(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: { projectId: string; goal: string; reconcileExisting?: boolean },
 ): Promise<{
   createdMilestones: number;
@@ -723,7 +723,7 @@ const FOLDER_GOAL_SCHEMA = {
 } as const;
 
 /** The goal of a project that came with files. Empty when they do not tell it, null when no model could read them. */
-export async function goalFromFolder(room: RoomPluginApi, db: CommandCenterDb, projectId: string): Promise<string | null> {
+export async function goalFromFolder(room: RoomPluginApi, db: ExecutiveCenterDb, projectId: string): Promise<string | null> {
   const project = db.getProject(projectId);
   const facts = await readFolderFacts(project?.sourcePath, 6_000);
   const said = [

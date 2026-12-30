@@ -100,7 +100,7 @@ export function useSteps(page: string, asked: string, open: (page: string) => vo
       // Only when the browser stands on the step he closes. Where it never made that step, going back leaves the board.
       const isThere = asked === was.at(-1)!.address && window.history.length === length.current;
       if (back > 0 && was[way.length - 1] === way.at(-1) && isThere) window.history.go(-back);
-      else navigate.toPluginPanel("command-center", { subPath: here, ...(back < 0 ? {} : { replace: true }) });
+      else navigate.toPluginPanel("executive-center", { subPath: here, ...(back < 0 ? {} : { replace: true }) });
     });
     return () => clearTimeout(timer);
   }, [way, asked]);

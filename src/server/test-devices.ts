@@ -4,7 +4,7 @@ import { OWN_COMPUTER_RULE, TEST_DEVICE_RULE } from "../shared/owner-gates";
 import { goesOnWithoutComputer } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
 import { BoundedMap } from "./bounded-map";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { asksOnlyForTestDevice, insistsOnDevice } from "./device-request";
 import { isExplicitlyStoppedTask, publishSnapshot, startOrQueueTask } from "./orchestrator";
 import { hasOpenWork } from "./hand-back";
@@ -22,7 +22,7 @@ const askedByAgent = (instructions: string) =>
   instructions.split(/\n|(?<=\.)\s/).filter((line) => !/استئناف الوكيل|resume agent/i.test(line)).join("\n");
 
 /** Where all agents of a project share one folder, the next task may have gone on in it while this one waited. */
-function isFolderInUse(db: CommandCenterDb, task: TaskItem): boolean {
+function isFolderInUse(db: ExecutiveCenterDb, task: TaskItem): boolean {
   const board = loadStartBoard(db, task.projectId);
   if (!board.sharedFolder) return false;
   const ownerSessionTaskIds = new Set([...board.ownerSessionTaskIds].filter((id) => id !== task.id));
@@ -31,7 +31,7 @@ function isFolderInUse(db: CommandCenterDb, task: TaskItem): boolean {
 }
 
 /** The card as it is now, if it still waits for the owner and nobody stopped its task or project. */
-function readWaitingCard(db: CommandCenterDb, id: string) {
+function readWaitingCard(db: ExecutiveCenterDb, id: string) {
   const card = db.getTakeoverSession(id);
   const forComputer = card?.kind === "computer_use_grant";
   if (!card || (forComputer ? !isOpenTakeover(card) : isInHisHands(db, card))) return null;
@@ -69,7 +69,7 @@ const GOES_ON = {
 /** Closes the card that was judged and sends its agent on. False when it stays open: then it is looked at again later. */
 async function sendOnWithout(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   { card, task }: NonNullable<ReturnType<typeof readWaitingCard>>,
   now: number,
   without: keyof typeof GOES_ON,
@@ -106,7 +106,7 @@ async function sendOnWithout(
  */
 export async function goOnWithoutTestDevice(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   now = Date.now(),
 ): Promise<string[]> {
   const freed: string[] = [];
@@ -131,13 +131,13 @@ export async function goOnWithoutTestDevice(
 const UNREAD_KEY = "help_unread_for_rights";
 type Unread = { request: Request; card: Pick<TakeoverSession, "kind" | "instructionsAr" | "summary"> };
 /** Card -> what its agent has asked, and how it stood on the card. Kept in the data: until an AI can read it, the board may start again. */
-const readUnread = (db: CommandCenterDb): Record<string, Unread> => JSON.parse(db.getMeta(UNREAD_KEY) ?? "{}");
+const readUnread = (db: ExecutiveCenterDb): Record<string, Unread> => JSON.parse(db.getMeta(UNREAD_KEY) ?? "{}");
 
 /**
  * Remembers a request for help that no AI has read, with all that was said: the card itself keeps no choices, and one
  * of them can be to buy a licence. `null` for one that was read, or is not to be: such a card stays with him.
  */
-export function readHelpLater(db: CommandCenterDb, card: Pick<TakeoverSession, "id"> & Unread["card"], request: Request | null): void {
+export function readHelpLater(db: ExecutiveCenterDb, card: Pick<TakeoverSession, "id"> & Unread["card"], request: Request | null): void {
   const { [card.id]: before, ...others } = readUnread(db);
   if (!before && !request) return;
   const clean = (texts: readonly string[] = []) => texts.map(redactSensitiveText);
@@ -158,7 +158,7 @@ export const hasAskedForRights = (taskId: string): boolean => askedForRights.has
  * Closes the requests for help that ask him only about rights. Such a card opens while no AI can read it, or under
  * the name of a sign-in, which waits for no reader. One that was read is not looked at again.
  */
-export async function goOnWithoutProof(room: RoomPluginApi, db: CommandCenterDb, now = Date.now()): Promise<void> {
+export async function goOnWithoutProof(room: RoomPluginApi, db: ExecutiveCenterDb, now = Date.now()): Promise<void> {
   for (const [id, unread] of Object.entries(readUnread(db))) {
     const card = db.getTakeoverSession(id);
     // A closed card opens again when its agent did not get the message, so its request is kept as long as the work.

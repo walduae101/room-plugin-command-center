@@ -12,13 +12,14 @@ import {
   type SafetyProblem,
   type SafetyStore,
 } from "../shared/ui-model";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { isSensitiveLocalFile } from "./evidence-media";
 import { HEAVY_CACHE_DIRS } from "./heavy-cache-dirs";
 import { inOrder } from "./in-order";
 // These two files import each other: nothing here may use it while the files are being loaded.
 import { publishSnapshot } from "./orchestrator";
 import { redactSensitiveText } from "./redaction";
+import { OLD_ID } from "./workspaces";
 
 const MB = 1024 * 1024;
 
@@ -38,8 +39,8 @@ export const SAFETY_LIMITS = {
   retrySlowMs: 30 * 60_000,
 };
 
-export const HEAD_REFS = "refs/command-center/checkpoints/";
-const WORK_REFS = "refs/command-center/dirty-checkpoints/";
+export const HEAD_REFS = "refs/executive-center/checkpoints/";
+const WORK_REFS = "refs/executive-center/dirty-checkpoints/";
 /** Points of older versions have no milliseconds and no reason in their name. */
 const POINT_ID_RE = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)(?:-(\d{3})-([a-z0-9_]{1,40}))?$/;
 const AUTOMATIC_REASONS = new Set([
@@ -50,10 +51,10 @@ const AUTOMATIC_REASONS = new Set([
 ]);
 
 const PLUGIN_IDENTITY = {
-  GIT_AUTHOR_NAME: "Command Center",
-  GIT_AUTHOR_EMAIL: "command-center@localhost",
-  GIT_COMMITTER_NAME: "Command Center",
-  GIT_COMMITTER_EMAIL: "command-center@localhost",
+  GIT_AUTHOR_NAME: "Executive Center",
+  GIT_AUTHOR_EMAIL: "executive-center@localhost",
+  GIT_COMMITTER_NAME: "Executive Center",
+  GIT_COMMITTER_EMAIL: "executive-center@localhost",
 };
 
 /** The save cannot go on; `problem` is what the owner reads, the message is for the log. */
@@ -149,21 +150,21 @@ async function ownRepository(folder: string, deadline: number): Promise<Place | 
   return { store: "git", top, prefix, gitDir, head: /^[0-9a-f]{40,64}$/.test(head) ? head : null, git };
 }
 
-function safetyRoot(db: CommandCenterDb): string {
+function safetyRoot(db: ExecutiveCenterDb): string {
   const file = db.getDbFilePath();
   return file && file !== ":memory:"
     ? path.join(path.dirname(path.resolve(file)), "safety")
-    : path.join(os.tmpdir(), `cloudroom-command-center-safety-${process.pid}`);
+    : path.join(os.tmpdir(), `cloudroom-executive-center-safety-${process.pid}`);
 }
 
-function privateStorePath(db: CommandCenterDb, projectId: string): string {
+function privateStorePath(db: ExecutiveCenterDb, projectId: string): string {
   const name = projectId.replace(/[^\w-]/g, "_").slice(0, 80);
   const suffix = name === projectId ? "" : `-${createHash("sha256").update(projectId).digest("hex").slice(0, 12)}`;
   return path.join(safetyRoot(db), `${name}${suffix}.git`);
 }
 
 async function privateRepository(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   folder: string,
   deadline: number,
@@ -193,7 +194,7 @@ const openPrivate = (gitDir: string, workTree: string, deadline: number) =>
 const BUILD_OUTPUT = ["dist", "build", "out", "target", "coverage"];
 
 /** Folders whose content is made again by a tool. In a Git project the ignore file decides about build output. */
-function foldersToSkip(db: CommandCenterDb, place: Place): string[] {
+function foldersToSkip(db: ExecutiveCenterDb, place: Place): string[] {
   const folder = path.join(place.top, place.prefix);
   const names = [...HEAVY_CACHE_DIRS].filter((name) => place.store === "private" || !BUILD_OUTPUT.includes(name));
   const unity = ["Assets", "ProjectSettings"].every((name) => fs.existsSync(path.join(folder, name)));
@@ -399,7 +400,7 @@ async function listPoints(git: Git): Promise<Point[]> {
     const match = POINT_ID_RE.exec(id);
     if (!match || !tree) continue;
     const point = byId.get(id) ?? { id, reason: match[8] ?? "", head: null, work: null };
-    const ours = author === `<${PLUGIN_IDENTITY.GIT_AUTHOR_EMAIL}>`;
+    const ours = author === `<${PLUGIN_IDENTITY.GIT_AUTHOR_EMAIL}>` || author === `<${OLD_ID}@localhost>`;
     point[ref.startsWith(WORK_REFS) ? "work" : "head"] = { sha, tree, ours };
     byId.set(id, point);
   }
@@ -453,7 +454,7 @@ type SavedPoint = { point: Point; state: FolderState; unchanged: boolean };
 
 /** Saves the folder as it is now. Neither the folder nor the owner's own index changes. */
 async function savePoint(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   place: Place,
   reason: string,
@@ -491,7 +492,7 @@ async function savePoint(
     const commit = async (parent: string | null) => ({
       sha: (
         await git(
-          ["commit-tree", state.tree, ...(parent ? ["-p", parent] : []), "-m", `Command Center safety point (${reason})`],
+          ["commit-tree", state.tree, ...(parent ? ["-p", parent] : []), "-m", `Executive Center safety point (${reason})`],
           { env: PLUGIN_IDENTITY },
         )
       ).out.trim(),
@@ -546,7 +547,7 @@ const pausedStarts = new Map<string, { until: number; problem: SafetyProblem }>(
 const isFolder = (folder: string | null | undefined): folder is string =>
   Boolean(folder) && fs.statSync(folder!, { throwIfNoEntry: false })?.isDirectory() === true;
 
-function projectFolder(db: CommandCenterDb, projectId: string): string {
+function projectFolder(db: ExecutiveCenterDb, projectId: string): string {
   const folder = db.getProject(projectId)?.sourcePath;
   if (!isFolder(folder)) throw new SafetyStop("no_folder");
   return folder;
@@ -564,8 +565,8 @@ function savedText(place: Place, saved: SavedPoint, reason: string, ar: boolean)
         : ` Left out: ${leftOut.length} (secret, very large or locked files${nested}).`;
   if (place.store === "private") {
     return ar
-      ? `حُفظت نسخة أمان في مجلد Command Center (${why}). الملفات فيها: ${count}.${out} لا تشمل الملفات المؤقتة وما يستطيع المشروع أن يُنشئه من جديد.`
-      : `Safety copy saved in Command Center's own folder (${why}). Files in it: ${count}.${out} Temporary files and what the project can make again by itself are not part of it.`;
+      ? `حُفظت نسخة أمان في مجلد Executive Center (${why}). الملفات فيها: ${count}.${out} لا تشمل الملفات المؤقتة وما يستطيع المشروع أن يُنشئه من جديد.`
+      : `Safety copy saved in Executive Center's own folder (${why}). Files in it: ${count}.${out} Temporary files and what the project can make again by itself are not part of it.`;
   }
   if (count === 0) {
     return ar
@@ -579,12 +580,12 @@ function savedText(place: Place, saved: SavedPoint, reason: string, ar: boolean)
 
 /**
  * Saves the project's files so that a risky step can be undone. A Git project keeps the point under
- * `refs/command-center/`, outside its branches; a folder without Git gets a copy in the plugin's data folder.
+ * `refs/executive-center/`, outside its branches; a folder without Git gets a copy in the plugin's data folder.
  * Never rejects: look at `ok`. The owner sees a failure once on the project card and in the activity log.
  */
 export function createProjectSafetyCheckpoint(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   reason = "manual",
 ): Promise<SafetyCheckpointResult> {
@@ -597,7 +598,7 @@ export function createProjectSafetyCheckpoint(
  */
 export async function createSafetyCheckpoints(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectIds: readonly string[],
   reason: string,
   deadline: number,
@@ -615,7 +616,7 @@ export async function createSafetyCheckpoints(
 
 async function saveAndReport(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   reason: string,
   sharedDeadline?: number,
@@ -705,7 +706,7 @@ async function saveAndReport(
  */
 export async function safetyCopyBeforeStart(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   reason: "pre_dispatch" | "worktree_fallback" = "pre_dispatch",
 ): Promise<string> {
@@ -725,7 +726,7 @@ type StoredPoint = Point & { store: SafetyStore };
 
 /** All points of a project, newest first, in both places. One that cannot be read does not hide the other. */
 async function readPoints(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   deadline: number,
 ): Promise<{ points: StoredPoint[]; problem: SafetyProblem | null }> {
@@ -754,7 +755,7 @@ const problemOr = (problem: SafetyProblem, ar: boolean, other: string) =>
 
 /** What the owner can go back to, newest first. `error` is ready to be shown. */
 export async function listProjectSafetyPoints(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
 ): Promise<{ points: SafetyPoint[]; error?: string }> {
   const { points, problem } = await readPoints(db, projectId, Date.now() + 20_000);
@@ -766,7 +767,7 @@ export async function listProjectSafetyPoints(
 }
 
 /** Work that Git is in the middle of must not be mixed with older files. */
-function isMerging(db: CommandCenterDb, projectId: string, gitDir: string): boolean {
+function isMerging(db: ExecutiveCenterDb, projectId: string, gitDir: string): boolean {
   const marks = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "index.lock"];
   return (
     marks.some((name) => fs.existsSync(path.join(gitDir, name))) ||
@@ -830,7 +831,7 @@ export type SafetyRestoreResult = {
  */
 export function restoreProjectSafetyPoint(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   store: SafetyStore,
   pointId: string,
@@ -858,7 +859,7 @@ export function restoreProjectSafetyPoint(
 
 async function restorePoint(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   store: SafetyStore,
   pointId: string,
@@ -1015,7 +1016,7 @@ export async function startRepositoryInNewFolder(room: RoomPluginApi, folder: st
 }
 
 /** For a project that was just added, so that the board can offer Git where it is missing. Never rejects. */
-export async function noteSafetyStore(db: CommandCenterDb, projectId: string): Promise<void> {
+export async function noteSafetyStore(db: ExecutiveCenterDb, projectId: string): Promise<void> {
   const own = await Promise.resolve()
     .then(() => ownRepository(projectFolder(db, projectId), Date.now() + 10_000))
     // The first save will say what is wrong here.
@@ -1029,7 +1030,7 @@ const ignoreLine = (p: string) => `/${p.replace(/[\\*?[\]!# ]/g, "\\$&")}`;
  * Puts what people and agents made into the index of a new repository. Its own ignore list gets the rest,
  * so that a later "add everything" does not bring in secrets or dependencies.
  */
-async function takeFilesIn(db: CommandCenterDb, own: Place, deadline: number): Promise<FolderState> {
+async function takeFilesIn(db: ExecutiveCenterDb, own: Place, deadline: number): Promise<FolderState> {
   const { git, top, gitDir } = own;
   const ignore = async (lines: string[]) => {
     await fsp.mkdir(path.join(gitDir, "info"), { recursive: true });
@@ -1053,7 +1054,7 @@ async function takeFilesIn(db: CommandCenterDb, own: Place, deadline: number): P
  */
 export function createProjectRepository(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
 ): Promise<{ ok: boolean; message: string }> {
   return inOrder(projectId, async () => {
@@ -1123,5 +1124,5 @@ export function createProjectRepository(
 }
 
 /** For a project that the owner has deleted for good. */
-export const removePrivateSafetyCopies = (db: CommandCenterDb, projectId: string): Promise<void> =>
+export const removePrivateSafetyCopies = (db: ExecutiveCenterDb, projectId: string): Promise<void> =>
   inOrder(projectId, () => fsp.rm(privateStorePath(db, projectId), { recursive: true, force: true, maxRetries: 3 }));

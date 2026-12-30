@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import {
   CommandTimeoutError,
   importCommands,
@@ -59,7 +59,7 @@ describe("GitHub import & safe project merging", () => {
     const parentDir = await mkdtemp(path.join(os.tmpdir(), "cc-gh-"));
     tempDirs.push(parentDir);
 
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([
       {
         id: "proj_existing",
@@ -243,7 +243,7 @@ describe("GitHub import & safe project merging", () => {
     await writeFile(path.join(sourceDir, "README.md"), "# Nova Source", "utf8");
     await writeFile(path.join(sourceDir, "feature.ts"), "export const ok = true;", "utf8");
 
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([
       { id: "proj_atlas", name: "Atlas" },
       { id: "proj_nova", name: "Nova" },
@@ -460,7 +460,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
   }
 
   it("says in the owner's words that the list of repositories could not be loaded", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     const run = github({});
     const offline: CommandRunner = async (file, args, opts) => {
@@ -471,7 +471,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
   });
 
   it("offers a repository again whose project he removed from Cloudroom", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const gone = { projectId: "proj_gone", name: "Atlas", gitRemoteUrl: "https://github.com/acme/atlas.git" };
     db.updateProjectProfile({ ...gone, hidden: true, pausedByOwner: true, pauseReason: "removed" });
     const { repos } = await scanGithubAccountRepos(db, github({ repos: ["acme/atlas"] }));
@@ -479,7 +479,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
   });
 
   it("never shows a list that it could not read as an account without projects", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     const run = github({});
     const answering =
@@ -492,7 +492,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
   });
 
   it("tells a computer without internet from an account where he is not signed in", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     const run = github({});
     const failing =
@@ -522,7 +522,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
       { id: "proj_atlas", name: "Atlas (live)", path: atlasDir },
       { id: "proj_beacon", name: "Beacon", path: beaconDir, hidden: true },
     ]);
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.updateProjectProfile({
       projectId: "proj_atlas",
       name: "Atlas (live)",
@@ -594,7 +594,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
     git("-C", started, "remote", "add", "origin", "https://github.com/acme/started.git");
 
     const { room } = importHost();
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     const res = await importGithubRepos(
       room as never,
@@ -619,7 +619,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
   it("leaves nothing behind when a copy fails, so the next try works", async () => {
     const parentDir = await newParentDir();
     const { room, projects } = importHost();
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     let connected = false;
     const run = github({
       clone: async (_fullName, dir) => {
@@ -664,7 +664,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
     ["remote: Repository not found.\nfatal: repository 'https://github.com/acme/atlas/' not found", /^This project could not be opened on GitHub/],
   ])("says what really stopped a copy: %s", async (problem, sentence) => {
     const { room } = importHost();
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("en");
     const run = github({ clone: () => Promise.reject(new Error(problem)) });
     const input = { parentDirectory: await newParentDir(), repos: [{ fullName: "acme/atlas" }] };
@@ -673,7 +673,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
 
   it("says it in Arabic in the words he uses himself", async () => {
     const { room } = importHost();
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     const parentDirectory = await newParentDir();
     const after = async (problem: string) => {
@@ -697,7 +697,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
   it("puts a second repository of that name beside the first, with its owner in front", async () => {
     const parentDir = await newParentDir();
     const { room, projects } = importHost([{ id: "proj_honey", name: "Honeyland", path: path.join(parentDir, "honey") }]);
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const origins: Record<string, string> = {};
     const run = github({
       origins,
@@ -720,7 +720,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
   it("does not clear away a copy that still grows, also when the computer has slept in between", async () => {
     const parentDir = await newParentDir();
     const { room } = importHost();
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const run = github({
       clone: async (_fullName, dir) => {
         await cloneFolder(dir);
@@ -737,7 +737,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
   it("copies a repository once when he asks for it twice in the same moment", async () => {
     const parentDir = await newParentDir();
     const { room, projects } = importHost();
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     const copies: string[] = [];
     const run = github({
       origins: { [path.join(parentDir, "atlas")]: "acme/atlas" },
@@ -762,7 +762,7 @@ describe("GitHub import keeps what exists and accepts only complete copies", () 
   it("gives a project the name of its repository, or with a number when he has that name already", async () => {
     const parentDir = await newParentDir();
     const { room, projects } = importHost();
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.updateProjectProfile({ projectId: "proj_old", name: "Atlas", sourcePath: path.join(parentDir, "old") });
     const run = github({ clone: async (_fullName, dir) => cloneFolder(dir) });
     const { results } = await importGithubRepos(
@@ -899,7 +899,7 @@ describe("Merging never deletes a chat that was not confirmed as moved", () => {
   }
 
   function mergeDb() {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.syncProjects([
       { id: "proj_atlas", name: "Atlas" },
       { id: "proj_nova", name: "Nova" },
@@ -969,7 +969,7 @@ describe("Merging never deletes a chat that was not confirmed as moved", () => {
   });
 
   it("says in the owner's words that a project of the merge is gone", async () => {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale("ar");
     db.syncProjects([{ id: "proj_nova", name: "Nova" }]);
     const merge = { targetProjectId: "proj_gone", sourceProjectIds: ["proj_nova"] };

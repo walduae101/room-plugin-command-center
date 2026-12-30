@@ -1,5 +1,5 @@
 import { isHeldByOwner } from "../shared/governance-policy";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { asHeMeant } from "./owner-answers";
 import { findLookForLater } from "./task-start";
 
@@ -7,7 +7,7 @@ import { findLookForLater } from "./task-start";
  * What a manager's tool answers instead of moving a task that the owner stopped, put on hold or decides about at
  * this moment; null when he may act on it. `newLook`: he brings new options for it, which is what he waits with it for.
  */
-export function ownerHoldRefusal(db: CommandCenterDb, taskId: string, { newLook = false } = {}): string | null {
+export function ownerHoldRefusal(db: ExecutiveCenterDb, taskId: string, { newLook = false } = {}): string | null {
   const task = db.getTask(taskId);
   if (task && db.isOwnerDeciding(taskId)) {
     return `OWNER_IS_DECIDING: the owner has just pressed something about "${task.title}". Nothing was changed. The team gets it within 10 seconds: read the task again then, and do only what is still needed.`;

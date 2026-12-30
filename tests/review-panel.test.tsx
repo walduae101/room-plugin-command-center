@@ -8,7 +8,7 @@ import { ApprovalEvidenceView, resetApprovalPackageCache } from "../src/app/Appr
 import { TaskSheet } from "../src/app/TaskSheet";
 import { applySnapshot, resetUiStateForTest, SETTLE_MS } from "../src/app/store";
 import { keptState } from "../src/app/ui";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import type { OwnerAct } from "../src/server/held-actions";
 import { ownerGateReason } from "../src/shared/governance-policy";
 import { heldKey } from "../src/shared/held-action";
@@ -31,7 +31,7 @@ function mount<Props extends object>(
     set = setProps;
     return <Component {...props} />;
   };
-  const view = renderSlot({ component: Host }, {}, { pluginId: "command-center", rpc: rpc as never });
+  const view = renderSlot({ component: Host }, {}, { pluginId: "executive-center", rpc: rpc as never });
   close = () => view.lifecycle.unmount();
   return { view, update: (props: Props) => act(async () => set(props)) };
 }
@@ -54,7 +54,7 @@ describe("The details of a task", () => {
     handlers: Record<string, Handler> = {},
     { locale = "en" as "ar" | "en", titles = ["Add tabs to the map", "Sort the list"], proof = "Finished." } = {},
   ) {
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const db = new ExecutiveCenterDb(new Database(":memory:"));
     db.setLocale(locale);
     db.syncProjects([{ id: "proj_atlas", name: "Atlas", kind: "standard" }]);
     const [map, list] = titles.map((title) => {

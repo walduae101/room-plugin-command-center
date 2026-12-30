@@ -2,7 +2,7 @@ import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { isolated } from "../shared/isolated";
 import { DEFAULT_PROJECT_BUDGET_POLICY, isBudgetPause, type ProjectBudgetPolicy, type ProjectProfile } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
-import type { CommandCenterDb } from "./db";
+import type { ExecutiveCenterDb } from "./db";
 import { BoundedMap } from "./bounded-map";
 import { goOnAfterPause, publishSnapshot, scheduleAutoSwarmKick, stopProjectAgents } from "./orchestrator";
 import { sendPhonePushAlert } from "./phone-push";
@@ -24,7 +24,7 @@ export function clearCostGovernorState(): void {
 
 /** Whether the daily limit stops the project now. The pause, its end and the owner's resume all ask here. */
 export function isDailyBudgetUsedUp(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   project: ProjectProfile,
   now = Date.now(),
 ): boolean {
@@ -44,7 +44,7 @@ type LimitChange = { budgetPolicy?: Partial<ProjectBudgetPolicy>; scheduledQaInt
  * it takes an earlier press back: only what still is as that press had set it.
  */
 export function changeDailyLimit(
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   wanted: LimitChange,
   ifStill?: LimitChange,
@@ -78,7 +78,7 @@ export function changeDailyLimit(
 }
 
 /** The owner lets a project go on although its budget is used up: that counts for the rest of this day. */
-export function overrideDailyBudget(db: CommandCenterDb, projectId: string, now = Date.now()): void {
+export function overrideDailyBudget(db: ExecutiveCenterDb, projectId: string, now = Date.now()): void {
   const project = db.getProject(projectId);
   if (project && isDailyBudgetUsedUp(db, project, now)) {
     db.updateProjectProfile({ projectId, budgetPolicy: { resumedOn: localDayKey(now) } });
@@ -91,7 +91,7 @@ export function overrideDailyBudget(db: CommandCenterDb, projectId: string, now 
  */
 export async function stopForBudget(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   {
     finishedTaskId = null,
@@ -154,7 +154,7 @@ export async function stopForBudget(
 /** Pauses a project whose daily budget is used up. The pause is not the owner's, and it ends by itself. */
 function pauseForBudget(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   finishedTaskId: string | null,
 ): void {
@@ -194,7 +194,7 @@ function pauseForBudget(
  */
 export function endBudgetPause(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   projectId: string,
   now = Date.now(),
 ): boolean {
@@ -224,7 +224,7 @@ export function endBudgetPause(
  */
 export async function recordThreadUsageAndCheckBudget(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   input: {
     projectId: string;
     /** The task whose turn has just ended, if it was one. */
@@ -293,7 +293,7 @@ export async function recordThreadUsageAndCheckBudget(
 /** Which report of its chat this is, and for a chat that is not counted yet, when it first used tokens. */
 async function placeInTime(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   threadId: string,
   report: object,
 ): Promise<{ reportSeq?: number; startedAt?: number }> {
@@ -314,7 +314,7 @@ async function placeInTime(
  */
 export async function extractAndRecordThreadTokenUsage(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   taskId: string,
   threadId: string,
   deps?: {
@@ -373,7 +373,7 @@ export async function extractAndRecordThreadTokenUsage(
  */
 export async function extractAndRecordSupportThreadTokenUsage(
   room: RoomPluginApi,
-  db: CommandCenterDb,
+  db: ExecutiveCenterDb,
   args: {
     projectId: string;
     threadId: string | null | undefined;

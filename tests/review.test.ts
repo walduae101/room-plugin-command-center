@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makePluginAgentConfigurationContext } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import { clearDeviceRequestState, testDeviceRefusal } from "../src/server/device-request";
 import {
   cancelAllEscalationTimers,
@@ -83,7 +83,7 @@ type Sent = { threadId: string; text: string };
 /** A board with one project and a server that starts workers and answers the AI reviewer's calls. */
 function board(autonomyMode: AutonomyMode = "full_autonomous") {
   const sqlite = new Database(":memory:");
-  const db = new CommandCenterDb(sqlite);
+  const db = new ExecutiveCenterDb(sqlite);
   db.setLocale("ar");
   db.syncProjects([{ id: "proj_p", name: "Orbit", kind: "standard" }]);
   db.updateProjectProfile({ projectId: "proj_p", autonomyMode });
@@ -98,7 +98,7 @@ function board(autonomyMode: AutonomyMode = "full_autonomous") {
     diffFiles: vi.fn(async (_input: { target: string }): Promise<unknown> => ({ outcome: "available", files: [] })),
   };
   const room = {
-    pluginId: "command-center",
+    pluginId: "executive-center",
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     realtime: {
       publish: (channel: string, payload: unknown) => {
@@ -600,8 +600,8 @@ describe("A phone for a test", () => {
   });
 
   it.each([
-    ["a sign-in on it", "افتح هاتفك وسجّل الدخول بحسابك في التطبيق.", (_: CommandCenterDb, __: string) => {}],
-    ["a project the owner paused", LOCKED, (db: CommandCenterDb) => void db.updateProjectProfile({ projectId: "proj_p", pausedByOwner: true })],
+    ["a sign-in on it", "افتح هاتفك وسجّل الدخول بحسابك في التطبيق.", (_: ExecutiveCenterDb, __: string) => {}],
+    ["a project the owner paused", LOCKED, (db: ExecutiveCenterDb) => void db.updateProjectProfile({ projectId: "proj_p", pausedByOwner: true })],
   ] as const)("keeps waiting for %s", async (_name, instructions, prepare) => {
     const { db, room, id, sent, status } = waiting(instructions);
     prepare(db, id);
@@ -742,7 +742,7 @@ describe("A phone for a test", () => {
 
 describe("A question about a physical device", () => {
   /** Runs the board check at these minutes from now, one after the other. */
-  async function watch(room: never, db: CommandCenterDb, minutes: number[]) {
+  async function watch(room: never, db: ExecutiveCenterDb, minutes: number[]) {
     for (const minute of minutes) {
       await runWatchdogSweep(room, db, { now: Date.now() + minute * MINUTE });
       await settleRunningReviews();
@@ -892,7 +892,7 @@ describe("Repairs raise the effort first, then change the model, then the provid
     await dispatchTaskStep(room, first, id, { stepIndex: 1 });
 
     for (let repair = 1; repair <= 4; repair += 1) {
-      const db = new CommandCenterDb(sqlite);
+      const db = new ExecutiveCenterDb(sqlite);
       db.addEvidence({ taskId: id, kind: "report", summary: `Attempt ${repair}` });
       db.updateTask(id, { stage: "review" }, "worker");
       await requestTaskChanges(room, db, id, "Add the second tab.", { actor: "gm" });
@@ -1049,7 +1049,7 @@ describe("With the real plugin", () => {
 
   async function start(autonomyMode: AutonomyMode = "full_autonomous") {
     const { bb, harness } = createFakePluginHost({
-      pluginId: "command-center",
+      pluginId: "executive-center",
       sdk: { projects: { list: async () => [{ id: "proj_alpha", name: "Alpha", kind: "standard" }] } } as never,
     });
     await plugin(bb);
@@ -1063,7 +1063,7 @@ describe("With the real plugin", () => {
       useSwarm: false,
     })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
     const { id } = snapshot.tasks.find((t) => t.title === "Add tabs to the map")!;
-    const db = new CommandCenterDb(bb.storage.database() as never);
+    const db = new ExecutiveCenterDb(bb.storage.database() as never);
     db.setLocale("ar");
     const { tools } = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({ pluginMetadata: { boardRole: "gm" } }),
@@ -1128,7 +1128,7 @@ describe("With the real plugin", () => {
       db.addEvidence({ taskId: id, kind: "report", summary: "The build for the iPhone is ready." });
       const verdict = { criticVerdict: NEEDS_DEVICE.verdict as "escalate_owner", criticSummary: NEEDS_DEVICE.summary };
       db.updateTask(id, { stage: "review", reviewLane: "gm_review", ...verdict }, "owner");
-      await harness.behavior.runSchedule("command-center-watchdog");
+      await harness.behavior.runSchedule("executive-center-watchdog");
       await decide({ action: "escalate_owner_decision", auditNote: "It needs a real iPhone.", ownerChoices: ["I run it", "Wait"] });
       const question = db.findOpenEscalationByTask(id)!;
       expect(question).toMatchObject({ level: "human", choices: ["I run it", "Wait"] });
@@ -1144,7 +1144,7 @@ describe("With the real plugin", () => {
       expect(await decide({ action: "escalate_owner_decision", auditNote: "He runs it himself." })).toContain(
         "owner_approval",
       );
-      for (let sweep = 0; sweep < 3; sweep += 1) await harness.behavior.runSchedule("command-center-watchdog");
+      for (let sweep = 0; sweep < 3; sweep += 1) await harness.behavior.runSchedule("executive-center-watchdog");
       expect(db.findOpenEscalationByTask(id)).toBeNull();
       expect(db.getTask(id)).toMatchObject({ stage: "review", reviewLane: "owner", activeThreadId: null });
 
@@ -1188,7 +1188,7 @@ describe("With the real plugin", () => {
 describe("Records from before this change", () => {
   it("gives automatic change requests back to their author and leaves the owner's own words alone", () => {
     const sqlite = new Database(":memory:");
-    let db = new CommandCenterDb(sqlite);
+    let db = new ExecutiveCenterDb(sqlite);
     db.setLocale("en");
     db.syncProjects([{ id: "proj_p", name: "Orbit", kind: "standard" }]);
     const { id } = db.createTask({ projectId: "proj_p", title: "Add tabs to the map" });
@@ -1224,7 +1224,7 @@ describe("Records from before this change", () => {
     sqlite.prepare("DELETE FROM board_meta WHERE key = 'migrated_review_rounds_v1'").run();
 
     for (let start = 0; start < 2; start += 1) {
-      db = new CommandCenterDb(sqlite);
+      db = new ExecutiveCenterDb(sqlite);
       expect(
         db
           .listEvidenceForTask(id)

@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
-import { CommandCenterDb } from "../src/server/db";
+import { ExecutiveCenterDb } from "../src/server/db";
 import type { BoardSnapshot } from "../src/shared/model";
 import { letCount } from "./by-hand";
 
@@ -25,7 +25,7 @@ async function startBoard() {
   const names = ["alpha", "beta", "gamma", "hidden"];
   const told: Array<{ threadId: string; text: string }> = [];
   const { bb, harness } = createFakePluginHost({
-    pluginId: "command-center",
+    pluginId: "executive-center",
     dataDir: root,
     sdk: {
       projects: {
@@ -52,7 +52,7 @@ async function startBoard() {
     await harness.lifecycle.dispose();
     await rm(root, { recursive: true, force: true });
   });
-  const db = new CommandCenterDb(bb.storage.database() as never);
+  const db = new ExecutiveCenterDb(bb.storage.database() as never);
   const rpc = async (name: string, input: unknown = null) => {
     const answer = (await harness.behavior.callRpc(name, input as never)) as Answer;
     await letCount(bb);
