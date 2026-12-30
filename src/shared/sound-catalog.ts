@@ -1,3 +1,4 @@
+import { arabic } from "./arabic";
 // Auto-synced verbatim from approved sound_audition.html (Zero zod).
 export type SoundNote = {
   freq: number;
@@ -314,9 +315,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
   "approval": [
     {
       "id": 1,
-      "name": "ختم اعتماد ملكي",
+      "name": arabic`ختم اعتماد ملكي`,
       "nameEn": "Royal Approval Stamp",
-      "desc": "رباعية صاعدة واثقة بنبرة جرسية واضحة",
+      "desc": arabic`رباعية صاعدة واثقة بنبرة جرسية واضحة`,
       "descEn": "Confident ascending four-note chime",
       "notes": [
         {
@@ -358,9 +359,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 2,
-      "name": "جرس القيادة التنفيذي",
+      "name": arabic`جرس القيادة التنفيذي`,
       "nameEn": "Executive Desk Bell",
-      "desc": "نغمتان فخمتان رنانتان بتوافق غني",
+      "desc": arabic`نغمتان فخمتان رنانتان بتوافق غني`,
       "descEn": "Two rich resonant executive tones",
       "notes": [
         {
@@ -396,9 +397,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 3,
-      "name": "إشعار جاهزية فوري",
+      "name": arabic`إشعار جاهزية فوري`,
       "nameEn": "Instant Ready Ping",
-      "desc": "ثلاثية دافئة ومستقرة تدعو للمراجعة",
+      "desc": arabic`ثلاثية دافئة ومستقرة تدعو للمراجعة`,
       "descEn": "Warm stable three-note review prompt",
       "notes": [
         {
@@ -433,9 +434,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 4,
-      "name": "ماريمبا القرار",
+      "name": arabic`ماريمبا القرار`,
       "nameEn": "Decision Marimba",
-      "desc": "أربع طرقات دافئة متصاعدة بنعومة",
+      "desc": arabic`أربع طرقات دافئة متصاعدة بنعومة`,
       "descEn": "Four soft ascending marimba taps",
       "notes": [
         {
@@ -486,9 +487,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 5,
-      "name": "جرس مكتب تنفيذي",
+      "name": arabic`جرس مكتب تنفيذي`,
       "nameEn": "Crystal Office Chime",
-      "desc": "رنة كريستالية واضحة متزنة وطويلة",
+      "desc": arabic`رنة كريستالية واضحة متزنة وطويلة`,
       "descEn": "Balanced crisp crystal tone",
       "notes": [
         {
@@ -516,9 +517,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 6,
-      "name": "إشارة مراجعة مشرقة",
+      "name": arabic`إشارة مراجعة مشرقة`,
       "nameEn": "Bright Review Signal",
-      "desc": "نغمة ثلاثية بختام مفتوح للانتباه",
+      "desc": arabic`نغمة ثلاثية بختام مفتوح للانتباه`,
       "descEn": "Three-note cue with open ending",
       "notes": [
         {
@@ -549,9 +550,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 7,
-      "name": "وتر اعتماد متكامل",
+      "name": arabic`وتر اعتماد متكامل`,
       "nameEn": "Full Approval Chord",
-      "desc": "نغمتان متتاليتان ثم وتر كامل فخم",
+      "desc": arabic`نغمتان متتاليتان ثم وتر كامل فخم`,
       "descEn": "Two lead notes into a lush chord",
       "notes": [
         {
@@ -591,9 +592,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 8,
-      "name": "دعوة توقيع هادئة",
+      "name": arabic`دعوة توقيع هادئة`,
       "nameEn": "Calm Sign-Off Cue",
-      "desc": "قفزة سلسة دافئة ومسموعة جداً",
+      "desc": arabic`قفزة سلسة دافئة ومسموعة جداً`,
       "descEn": "Smooth audible warm interval leap",
       "notes": [
         {
@@ -627,9 +628,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 9,
-      "name": "نبضة جاهزية عصرية",
+      "name": arabic`نبضة جاهزية عصرية`,
       "nameEn": "Modern Ready Pulse",
-      "desc": "إيقاع ثلاثي سريع ومرتّب ومميز",
+      "desc": arabic`إيقاع ثلاثي سريع ومرتّب ومميز`,
       "descEn": "Fast crisp three-beat rhythm",
       "notes": [
         {
@@ -662,9 +663,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 10,
-      "name": "جرس إشعار كلاسيكي",
+      "name": arabic`جرس إشعار كلاسيكي`,
       "nameEn": "Classic Notice Bell",
-      "desc": "رنتان متزنتان بنقاء عالٍ ووضوح تام",
+      "desc": arabic`رنتان متزنتان بنقاء عالٍ ووضوح تام`,
       "descEn": "Two pure balanced bell chimes",
       "notes": [
         {
@@ -691,9 +692,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
   "escalation": [
     {
       "id": 1,
-      "name": "منارة طوارئ مزدوجة",
+      "name": arabic`منارة طوارئ مزدوجة`,
       "nameEn": "Dual Beacon Alert",
-      "desc": "نبضتان متكررتان صاعدتان لا يمكن تفويتهما",
+      "desc": arabic`نبضتان متكررتان صاعدتان لا يمكن تفويتهما`,
       "descEn": "Two ascending pulses you cannot miss",
       "notes": [
         {
@@ -722,9 +723,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 2,
-      "name": "نداء قائد عاجل",
+      "name": arabic`نداء قائد عاجل`,
       "nameEn": "Urgent Lead Call",
-      "desc": "رباعية عالية الوضوح ذات إيقاع حازم",
+      "desc": arabic`رباعية عالية الوضوح ذات إيقاع حازم`,
       "descEn": "Clear assertive four-note cadence",
       "notes": [
         {
@@ -768,9 +769,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 3,
-      "name": "جرس أولوية قصوى",
+      "name": arabic`جرس أولوية قصوى`,
       "nameEn": "Top Priority Bell",
-      "desc": "رنة معدنية حاضرة متكررة مرتين",
+      "desc": arabic`رنة معدنية حاضرة متكررة مرتين`,
       "descEn": "Double resonant metallic ring",
       "notes": [
         {
@@ -809,9 +810,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 4,
-      "name": "إشارة رادار عاجلة",
+      "name": arabic`إشارة رادار عاجلة`,
       "nameEn": "Radar Escalation",
-      "desc": "ثلاث نبضات سريعة متصاعدة بحدة متزنة",
+      "desc": arabic`ثلاث نبضات سريعة متصاعدة بحدة متزنة`,
       "descEn": "Three quick rising alert pings",
       "notes": [
         {
@@ -848,9 +849,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 5,
-      "name": "تنبيه غرفة العمليات",
+      "name": arabic`تنبيه غرفة العمليات`,
       "nameEn": "Ops Room Alert",
-      "desc": "نغمتان متناوبتان عاليتا النقاء والحضور",
+      "desc": arabic`نغمتان متناوبتان عاليتا النقاء والحضور`,
       "descEn": "Two alternating high-clarity tones",
       "notes": [
         {
@@ -889,9 +890,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 6,
-      "name": "صافرة تدخل مصفّاة",
+      "name": arabic`صافرة تدخل مصفّاة`,
       "nameEn": "Clean Siren Cue",
-      "desc": "انزلاقان صاعدان حاسمان لشدّ الانتباه",
+      "desc": arabic`انزلاقان صاعدان حاسمان لشدّ الانتباه`,
       "descEn": "Two decisive rising sweeps",
       "notes": [
         {
@@ -918,9 +919,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 7,
-      "name": "طرق عاجل ثلاثي",
+      "name": arabic`طرق عاجل ثلاثي`,
       "nameEn": "Triple Urgent Knock",
-      "desc": "ثلاث طرقات حادة وواضحة بإيقاع عاجل",
+      "desc": arabic`ثلاث طرقات حادة وواضحة بإيقاع عاجل`,
       "descEn": "Three sharp unmistakable taps",
       "notes": [
         {
@@ -960,9 +961,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 8,
-      "name": "تنبيه استغاثة نقي",
+      "name": arabic`تنبيه استغاثة نقي`,
       "nameEn": "Pure Distress Signal",
-      "desc": "إيقاع ثلاثي قصير وطويل واضح عن بُعد",
+      "desc": arabic`إيقاع ثلاثي قصير وطويل واضح عن بُعد`,
       "descEn": "Clear short-long three-beat beacon",
       "notes": [
         {
@@ -996,9 +997,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 9,
-      "name": "نبضة إنذار متزنة",
+      "name": arabic`نبضة إنذار متزنة`,
       "nameEn": "Balanced Alert Pulse",
-      "desc": "تحذير تقني قوي بدون قسوة مزعجة",
+      "desc": arabic`تحذير تقني قوي بدون قسوة مزعجة`,
       "descEn": "Firm technical warning without harshness",
       "notes": [
         {
@@ -1038,9 +1039,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 10,
-      "name": "نداء عاجل عميق وعالٍ",
+      "name": arabic`نداء عاجل عميق وعالٍ`,
       "nameEn": "Deep-High Urgent Call",
-      "desc": "تباين قوي بين نغمة عميقة وأخرى عالية",
+      "desc": arabic`تباين قوي بين نغمة عميقة وأخرى عالية`,
       "descEn": "Strong contrast between low and high tones",
       "notes": [
         {
@@ -1085,9 +1086,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
   "milestone": [
     {
       "id": 1,
-      "name": "تتويج معلم قصير",
+      "name": arabic`تتويج معلم قصير`,
       "nameEn": "Short Milestone Fanfare",
-      "desc": "قوس نغمي احتفالي من 4 نغمات واضحة",
+      "desc": arabic`قوس نغمي احتفالي من 4 نغمات واضحة`,
       "descEn": "Celebratory four-note arc",
       "notes": [
         {
@@ -1127,9 +1128,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 2,
-      "name": "رنة إنجاز بلّورية",
+      "name": arabic`رنة إنجاز بلّورية`,
       "nameEn": "Crystal Achievement",
-      "desc": "أربع نغمات زجاجية صاعدة متلألئة",
+      "desc": arabic`أربع نغمات زجاجية صاعدة متلألئة`,
       "descEn": "Four sparkling rising glass tones",
       "notes": [
         {
@@ -1168,9 +1169,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 3,
-      "name": "نغمة تحديث فريق",
+      "name": arabic`نغمة تحديث فريق`,
       "nameEn": "Team Update Chime",
-      "desc": "نغمتان ناعمتان ثم استقرار مشرق متزن",
+      "desc": arabic`نغمتان ناعمتان ثم استقرار مشرق متزن`,
       "descEn": "Two soft notes with bright resolve",
       "notes": [
         {
@@ -1205,9 +1206,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 4,
-      "name": "مقطوعة إنجاز تنفيذية",
+      "name": arabic`مقطوعة إنجاز تنفيذية`,
       "nameEn": "Executive Done Suite",
-      "desc": "صعود سلس ينتهي بوتر دافئ ومشرق",
+      "desc": arabic`صعود سلس ينتهي بوتر دافئ ومشرق`,
       "descEn": "Smooth rise into a warm bright chord",
       "notes": [
         {
@@ -1256,9 +1257,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 5,
-      "name": "شرارة تقدم سريعة",
+      "name": arabic`شرارة تقدم سريعة`,
       "nameEn": "Quick Progress Spark",
-      "desc": "صعود خماسي خفيف وسريع مليء بالحيوية",
+      "desc": arabic`صعود خماسي خفيف وسريع مليء بالحيوية`,
       "descEn": "Lively five-note upward flutter",
       "notes": [
         {
@@ -1303,9 +1304,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 6,
-      "name": "جرس ترقية حديث",
+      "name": arabic`جرس ترقية حديث`,
       "nameEn": "Modern Level-Up Bell",
-      "desc": "قفزتان نقيتان واسعتان للأعلى",
+      "desc": arabic`قفزتان نقيتان واسعتان للأعلى`,
       "descEn": "Two pure wide upward leaps",
       "notes": [
         {
@@ -1338,9 +1339,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 7,
-      "name": "ماريمبا الإنجاز",
+      "name": arabic`ماريمبا الإنجاز`,
       "nameEn": "Achievement Marimba",
-      "desc": "ثلاث نقرات خشبية احتفالية دافئة",
+      "desc": arabic`ثلاث نقرات خشبية احتفالية دافئة`,
       "descEn": "Three warm celebratory wooden taps",
       "notes": [
         {
@@ -1378,9 +1379,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 8,
-      "name": "نغمة انضمام وكيل",
+      "name": arabic`نغمة انضمام وكيل`,
       "nameEn": "Agent Joined Cue",
-      "desc": "ترحيب موسيقي قصير ومشرق لوكيل جديد",
+      "desc": arabic`ترحيب موسيقي قصير ومشرق لوكيل جديد`,
       "descEn": "Short bright musical welcome",
       "notes": [
         {
@@ -1418,9 +1419,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 9,
-      "name": "تحية معلم هادئة",
+      "name": arabic`تحية معلم هادئة`,
       "nameEn": "Calm Milestone Salute",
-      "desc": "وتران متتابعان دافئان ومريحان للأذن",
+      "desc": arabic`وتران متتابعان دافئان ومريحان للأذن`,
       "descEn": "Two gentle comfortable warm chords",
       "notes": [
         {
@@ -1458,9 +1459,9 @@ export const CC_SOUND_SAMPLES: Record<CcSoundKind, readonly SoundSampleSpec[]> =
     },
     {
       "id": 10,
-      "name": "إعلان نجاح مشرق",
+      "name": arabic`إعلان نجاح مشرق`,
       "nameEn": "Bright Success Call",
-      "desc": "قفزة واثقة بتوافق غني ومُبهج",
+      "desc": arabic`قفزة واثقة بتوافق غني ومُبهج`,
       "descEn": "Confident rich harmonic leap",
       "notes": [
         {

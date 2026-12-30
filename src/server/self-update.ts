@@ -30,12 +30,33 @@ export const applySelfUpdateResultSchema = z
 
 const INITIAL_DELAY_MS = 20_000;
 const MIN_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+/** Cloudroom drops an approval request that nobody answered after 10 minutes. */
+const APPROVAL_WAIT_MS = 10 * 60 * 1000;
+
+/** What it means that the update call did not come back with a result. */
+function failedOutcome(err: unknown, message: string) {
+  const { name, code, body } = Object(err) as {
+    name?: unknown;
+    code?: unknown;
+    body?: { requestId?: unknown } | null;
+  };
+  // The SDK gives up after 75 seconds, while Cloudroom goes on with the update.
+  if (name === "RoomRequestTimeoutError") return "no-answer";
+  // In the desktop app an update needs a click: Cloudroom refuses the call at once and asks the owner.
+  if (/person must approve/i.test(message) || (code === "human_click_required" && body?.requestId)) {
+    return "waiting-approval";
+  }
+  // The same code without a request: five others wait already, so Cloudroom did not take this one.
+  if (/too many requests are already waiting/i.test(message)) return "too-many-requests";
+  return "error";
+}
 
 export function createSelfUpdater(room: RoomPluginApi) {
   let disposed = false;
   let applying = false;
   let lastCheckMs = 0;
   let initTimer: ReturnType<typeof setTimeout> | null = null;
+  let approvalTimer: ReturnType<typeof setTimeout> | null = null;
   let state: SelfUpdateStatus = {
     checkedAt: null,
     hasUpdate: false,
@@ -55,25 +76,24 @@ export function createSelfUpdater(room: RoomPluginApi) {
 
   const checkNow = async (): Promise<SelfUpdateStatus> => {
     lastCheckMs = Date.now();
-    if (typeof room.sdk?.plugins?.checkUpdates !== "function") {
-      return state;
-    }
     try {
+      if (typeof room.sdk?.plugins?.checkUpdates !== "function") {
+        return state;
+      }
       const entries = await room.sdk.plugins.checkUpdates({
         pluginId: room.pluginId,
       });
-      const hit = (entries ?? []).find(
-        (e) => e.id === room.pluginId && e.outcome === "update-available" && e.candidate,
-      );
-      const nextVer = hit?.candidate?.version ?? null;
+      const own = (entries ?? []).find((e) => e.id === room.pluginId);
+      const candidate = own?.outcome === "update-available" ? own.candidate : undefined;
+      const nextVer = candidate?.version ?? null;
       state = {
         checkedAt: Date.now(),
-        hasUpdate: Boolean(hit && hit.candidate),
-        fromVersion: hit?.installed?.version ?? null,
+        hasUpdate: Boolean(candidate),
+        fromVersion: own?.installed?.version ?? null,
         toVersion: nextVer,
-        display: hit?.candidate?.display ?? nextVer,
+        display: candidate?.display ?? nextVer,
         applying,
-        waitingApproval: false,
+        waitingApproval: state.waitingApproval,
         dismissedVersion:
           nextVer && state.dismissedVersion === nextVer ? state.dismissedVersion : null,
         lastError: null,
@@ -89,6 +109,11 @@ export function createSelfUpdater(room: RoomPluginApi) {
     }
     if (!disposed) publish();
     return state;
+  };
+
+  const stopWaiting = () => {
+    if (approvalTimer !== null) clearTimeout(approvalTimer);
+    approvalTimer = null;
   };
 
   const maybeCheck = async () => {
@@ -108,37 +133,55 @@ export function createSelfUpdater(room: RoomPluginApi) {
       };
     }
     applying = true;
+    stopWaiting();
     state = { ...state, applying: true, waitingApproval: false, lastError: null };
     publish();
-    let outcome = "current";
+    let outcome: string;
     let waitingApproval = false;
     let error: string | null = null;
     try {
       const res = await room.sdk.plugins.applyUpdate({ pluginId: room.pluginId });
       outcome = res.outcome;
-      if (res.outcome === "rolled-back") {
-        error = res.detail ?? "Update rolled back";
+      if (res.outcome === "updated") {
+        // Cloudroom has already replaced this instance: any use of `room` from here on would throw.
+        state = {
+          ...state,
+          hasUpdate: false,
+          fromVersion: res.to?.version ?? state.toVersion,
+          toVersion: null,
+          display: null,
+          applying: false,
+        };
+        return { ok: true, outcome, waitingApproval, error, status: state };
+      }
+      if (res.outcome === "current") {
+        state = { ...state, hasUpdate: false, toVersion: null, display: null };
+      } else {
+        error = redactSensitiveText(res.detail ?? "Update rolled back").slice(0, 200);
       }
     } catch (err) {
       const msg = redactSensitiveText(
         String(err instanceof Error ? err.message : err),
       ).slice(0, 200);
-      error = msg;
-      outcome = "error";
-      waitingApproval = /approv|confirm|permission|prompt|desktop/i.test(msg);
+      outcome = failedOutcome(err, msg);
+      waitingApproval = outcome === "waiting-approval";
+      error = waitingApproval ? null : msg;
     } finally {
       applying = false;
     }
-    const refreshed = await checkNow();
-    state = {
-      ...refreshed,
-      applying: false,
-      waitingApproval,
-      lastError: error ?? refreshed.lastError,
-    };
+    state = { ...state, applying: false, waitingApproval, lastError: error };
+    if (!disposed) {
+      if (error) room.log.warn(`Self-update ${outcome}: ${error}`);
+      if (waitingApproval) {
+        approvalTimer = setTimeout(() => {
+          state = { ...state, waitingApproval: false };
+          publish();
+        }, APPROVAL_WAIT_MS);
+      }
+    }
     publish();
     return {
-      ok: outcome === "updated" || outcome === "current",
+      ok: outcome === "current",
       outcome,
       waitingApproval,
       error,
@@ -164,6 +207,7 @@ export function createSelfUpdater(room: RoomPluginApi) {
 
   const dispose = () => {
     disposed = true;
+    stopWaiting();
     if (initTimer !== null) {
       clearTimeout(initTimer);
       initTimer = null;
@@ -172,7 +216,6 @@ export function createSelfUpdater(room: RoomPluginApi) {
 
   return {
     getStatus: () => state,
-    checkNow,
     maybeCheck,
     applySelfUpdate,
     dismiss,

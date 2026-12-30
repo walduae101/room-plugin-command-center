@@ -8,6 +8,12 @@ import {
   type HumanPolicyEvaluation,
   type HumanPolicyVerdict,
 } from "./human-policy";
+import { detectFirstWordDir, shownTextDir } from "./text-dir";
+import type { PressedSetting } from "./common-choice";
+import type { HeldAction, PostponedMatter } from "./held-action";
+import type { OwnerOrderCard } from "./owner-order";
+import type { OwnerAnswerIntent } from "./owner-answer-intent";
+import type { HisPress } from "./owner-meaning";
 import {
   BLOCKED_KINDS,
   OWNER_GATE_CATEGORIES,
@@ -21,14 +27,19 @@ import {
   detectHoldOrIncompleteEvidence,
   hasOnlyBlockedRemainingSteps,
   humanizeTechnicalText,
+  plainTitle,
+  taskName,
+  isBudgetPause,
   type AutonomousDeadlockKind,
   type AutonomousDeadlockStatus,
   type BlockedHandlingMode,
   type BlockedKind,
+  type ConfirmedMatter,
   type ExecutiveReviewResolution,
   type OwnerGateCategory,
   type ReviewLane,
 } from "./governance-policy";
+import type { FinishedTaskRow } from "./live-board";
 
 export {
   BLOCKED_KINDS,
@@ -48,6 +59,9 @@ export {
   evaluateHumanOnlyClaim,
   hasOnlyBlockedRemainingSteps,
   humanizeTechnicalText,
+  plainTitle,
+  taskName,
+  isBudgetPause,
   type AutonomousDeadlockKind,
   type AutonomousDeadlockStatus,
   type BlockedHandlingMode,
@@ -65,6 +79,18 @@ export type BoardLocale = (typeof BOARD_LOCALES)[number];
 
 export const PROJECT_STATUSES = ["active", "paused", "completed"] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
+
+/**
+ * Why a project is paused: the owner paused its work or stopped all projects at once, it was hidden or
+ * deleted in Cloudroom, or its daily budget is used up.
+ */
+export const PROJECT_PAUSE_REASONS = ["owner", "all", "hidden", "removed", "budget"] as const;
+export type ProjectPauseReason = (typeof PROJECT_PAUSE_REASONS)[number];
+
+export function pausedProjectLabel(project: Parameters<typeof isBudgetPause>[0], ar: boolean): string {
+  if (isBudgetPause(project)) return ar ? arabic`متوقف: نفدت ميزانية اليوم` : "Paused: today's budget is used up";
+  return ar ? arabic`متوقف مؤقتاً` : "Paused";
+}
 
 export const TASK_STAGES = [
   "backlog",
@@ -99,16 +125,6 @@ export const HAT_KINDS = [
   "visor",
 ] as const;
 export type HatKind = (typeof HAT_KINDS)[number];
-
-export const SEAT_LIVE_STATUSES = [
-  "WORKING",
-  "THINKING",
-  "REVIEW",
-  "BLOCKED",
-  "WAITING_INPUT",
-  "IDLE",
-] as const;
-export type SeatLiveStatus = (typeof SEAT_LIVE_STATUSES)[number];
 
 export const EVIDENCE_KINDS = [
   "report",
@@ -147,8 +163,6 @@ export type ApprovalPackage = {
   highlights: string[];
   caveats: string[];
   attachments: EvidenceAttachment[];
-  workerReplyExcerpt: string;
-  diffSummary: { fileCount: number; additions: number; deletions: number } | null;
   subtaskCounts: { done: number; total: number };
   evidenceCount: number;
 };
@@ -167,7 +181,14 @@ export const OWNER_DIRECTIVE_ACTION_KINDS = [
   "pause_project",
   "resume_project",
   "stop_agent",
+  "hold_task",
   "undo_decision",
+  "steer",
+  "delegate_to_gm",
+  "reopen_task",
+  "set_autonomy",
+  "prompt_answer",
+  "give_order",
 ] as const;
 export type OwnerDirectiveActionKind = (typeof OWNER_DIRECTIVE_ACTION_KINDS)[number];
 
@@ -183,6 +204,10 @@ export type OwnerDirective = {
   supersedesPrior: boolean;
   undone: boolean;
   createdAt: number;
+  /** The project it was said in, when that has become part of this one since. */
+  cameFrom?: string;
+  /** Only for a comparison with it (`forComparison`): all that he said, where `summary` keeps the start of it. */
+  hisWords?: string;
 };
 
 export const MILESTONE_STATUSES = ["planned", "active", "done"] as const;
@@ -248,6 +273,8 @@ export type MergePolicy = (typeof MERGE_POLICIES)[number];
 
 export const MERGE_QUEUE_STATUSES = [
   "queued",
+  /** Local edits are in the way; `lastError` says whose. */
+  "waiting",
   "verifying",
   "merging",
   "conflict",
@@ -256,6 +283,70 @@ export const MERGE_QUEUE_STATUSES = [
   "failed",
 ] as const;
 export type MergeQueueStatus = (typeof MERGE_QUEUE_STATUSES)[number];
+
+/**
+ * What a task says about its merge. `none`: it has not come to one, or nobody knows. `no_changes`: it was
+ * finished and brought nothing to merge. `on_branch`: this project's branches are merged by hand.
+ */
+export const TASK_MERGE_STATUSES = [...MERGE_QUEUE_STATUSES, "no_changes", "on_branch", "none"] as const;
+export type TaskMergeStatus = (typeof TASK_MERGE_STATUSES)[number];
+
+/** The merge goes on by itself, so whatever builds on it is better off waiting for it. */
+export function isMergeUnderWay(status: TaskMergeStatus | undefined): boolean {
+  return (
+    status === "queued" ||
+    status === "merging" ||
+    status === "verifying" ||
+    status === "resolving_conflict"
+  );
+}
+
+/** The merge stopped until something in its way goes away or somebody decides about it. */
+export function isMergeStuck(status: TaskMergeStatus | undefined): boolean {
+  return status === "waiting" || status === "conflict" || status === "failed";
+}
+
+export function mergeStatusLabel(status: Exclude<TaskMergeStatus, "none">, ar: boolean): string {
+  switch (status) {
+    case "queued":
+      return ar ? arabic`ينتظر دوره ليدخل المشروع` : "Waiting to go into the project";
+    case "waiting":
+      return ar ? arabic`شيء يمنع دخوله المشروع` : "Something keeps it out of the project";
+    case "merging":
+      return ar ? arabic`يدخل المشروع الآن` : "Going into the project now";
+    case "verifying":
+      return ar ? arabic`دخل المشروع ويُفحص الآن` : "In the project, being checked";
+    case "conflict":
+      return ar ? arabic`يتعارض مع عمل آخر` : "Clashes with other work";
+    case "resolving_conflict":
+      return ar ? arabic`وكيل يحل تعارضه مع عمل آخر` : "An agent solves its clash with other work";
+    case "merged":
+      return ar ? arabic`دخل المشروع` : "In the project";
+    case "failed":
+      return ar ? arabic`لم يدخل المشروع` : "Did not go into the project";
+    case "no_changes":
+      return ar ? arabic`لم يغيّر شيئاً في المشروع` : "Changed nothing in the project";
+    case "on_branch":
+      return ar ? arabic`جاهز، ولم يدخل المشروع بعد` : "Ready, not in the project yet";
+  }
+}
+
+/** Why the folder of a finished task stays. */
+export const FOLDER_KEPT_REASONS = ["at_work", "owner", "unmerged", "only_copy", "files", "cloudroom", "error"] as const;
+export type FolderKeptReason = (typeof FOLDER_KEPT_REASONS)[number];
+
+/** Folders of finished or deleted tasks that do not go by themselves, and the owner's clean-up of them. */
+export type WorkFolders = {
+  old: number;
+  cleanUp: {
+    status: "running" | "stopped" | "done";
+    total: number;
+    waiting: number;
+    removed: number;
+    kept: Array<{ reason: FolderKeptReason; count: number }>;
+    endedAt: number | null;
+  } | null;
+};
 
 export const LESSON_TRIGGER_KINDS = [
   "critic_revise",
@@ -282,6 +373,31 @@ export type ExecutionReceipt = {
   harnessPassed: boolean | null;
   harnessSummary: string;
 };
+
+/** What the project's own checks say about a task, in the owner's words. */
+export function describeCheckResult(
+  receipt: Pick<ExecutionReceipt, "commands" | "harnessPassed">,
+  projectHasChecks: boolean,
+  ar: boolean,
+): string {
+  const checks = receipt.commands.filter((c) => c.source === "harness");
+  const last = checks[checks.length - 1];
+  if (receipt.harnessPassed) {
+    return ar ? arabic`نجحت كل فحوص المشروع: ${checks.length}.` : `All checks of the project passed: ${checks.length}.`;
+  }
+  if (last && receipt.harnessPassed === false) {
+    return ar ? arabic`لم ينجح هذا الفحص: ${last.command}` : `This check did not pass: ${last.command}`;
+  }
+  if (last) {
+    return ar
+      ? arabic`لم يكتمل هذا الفحص، فلا نتيجة له بعد: ${last.command}`
+      : `This check could not finish, so it has no result yet: ${last.command}`;
+  }
+  if (projectHasChecks) {
+    return ar ? arabic`لم تُشغَّل فحوص المشروع على هذا العمل بعد.` : "The project's checks have not run on this work yet.";
+  }
+  return ar ? arabic`لا توجد فحوص تلقائية لهذا المشروع.` : "This project has no automatic checks.";
+}
 
 export type HandoffCriterionResult = {
   criterion: string;
@@ -386,7 +502,7 @@ export const APPROVAL_SOURCES = [
   "auto_critic",
   "gm_project",
   "gm_executive",
-  "owner",
+  "local_call",
 ] as const;
 export type ApprovalSource = (typeof APPROVAL_SOURCES)[number];
 
@@ -473,13 +589,38 @@ export const SEAT_ROLE_ICON_KEYS = [
 ] as const;
 export type SeatRoleIconKey = (typeof SEAT_ROLE_ICON_KEYS)[number];
 
+/** The built-in seats, and everybody who is hired for the same role. */
+const CORE_ROLES: Readonly<Record<string, SeatRoleIconKey>> = {
+  seat_architect: "architect",
+  "plan & system design": "architect",
+  seat_builder: "builder",
+  "implementation engineer": "builder",
+  seat_qa: "qa",
+  "tests & evidence": "qa",
+  seat_reviewer: "reviewer",
+  "code & quality reviewer": "reviewer",
+  seat_researcher: "researcher",
+  "discovery & specs": "researcher",
+};
+
 export function resolveSeatRoleKey(
   seat: Pick<AgentSeat, "id" | "isGm" | "name" | "role" | "specialty">,
 ): SeatRoleIconKey {
   if (seat.isGm) return "gm_exec";
-  const id = seat.id.toLowerCase();
-  const text = `${seat.name} ${seat.role} ${seat.specialty}`.toLowerCase();
-  if (id === "seat_architect" || /\b(arch|architect|system\s+design|planner?)\b|معمار|تخطيط/.test(text)) {
+  const core =
+    CORE_ROLES[seat.id.toLowerCase()] ??
+    CORE_ROLES[seat.role.trim().toLowerCase().replace(/\s+\d+$/, "")];
+  if (core) return core;
+  // The role itself says more than the specialty, which also names what the role only deals with.
+  const own = roleKeyFromText(`${seat.name} ${seat.role}`);
+  return own === "builder" || own === "specialist"
+    ? roleKeyFromText(`${seat.name} ${seat.role} ${seat.specialty}`)
+    : own;
+}
+
+function roleKeyFromText(value: string): SeatRoleIconKey {
+  const text = value.toLowerCase();
+  if (/\b(arch|architect|system\s+design|planner?)\b|معمار|تخطيط/.test(text)) {
     return "architect";
   }
   if (/\b(ui|ux|design|figma|visual|accessib|a11y)\b|مصمم|تصميم|تجربة|واجهة/.test(text)) {
@@ -494,16 +635,16 @@ export function resolveSeatRoleKey(
   if (/\b(devops|infra|ci|cd|deploy|release|cloud|docker|k8s|sre|backend|data|sql)\b|بنية|نشر|خادم|سحابة|بيانات/.test(text)) {
     return "devops";
   }
-  if (id === "seat_qa" || /\b(qa|test|verif|e2e|quality|automation)\b|اختبار|فحص|جودة/.test(text)) {
+  if (/\b(qa|test|verif|e2e|quality|automation)\b|اختبار|فحص|جودة/.test(text)) {
     return "qa";
   }
-  if (id === "seat_reviewer" || /\b(review|audit|critic)\b|مراجع|تدقيق|ناقد/.test(text)) {
+  if (/\b(review|reviewer|audit|auditor|critic)\b|مراجع|تدقيق|ناقد/.test(text)) {
     return "reviewer";
   }
-  if (id === "seat_researcher" || /\b(research|discover|investigat|spec|analyst)\b|بحث|تحليل|استكشاف/.test(text)) {
+  if (/\b(research|discover|investigat|spec|analyst)\b|بحث|تحليل|استكشاف/.test(text)) {
     return "researcher";
   }
-  if (id === "seat_builder" || /\b(build|engineer|dev|developer|implement|cod|frontend|fullstack)\b|مطوّر|مطور|برمجة|تنفيذ|بناء/.test(text)) {
+  if (/\b(build|engineer|dev|developer|implement|cod|frontend|fullstack)\b|مطوّر|مطور|برمجة|تنفيذ|بناء/.test(text)) {
     return "builder";
   }
   return "specialist";
@@ -656,6 +797,8 @@ export type ResearchSolution = {
   confidence: number;
   executionPlan: string;
   recommended: boolean;
+  /** What choosing it does with the task; older solutions have none. */
+  intent?: OwnerAnswerIntent;
 };
 
 export type EscalationAttempt = {
@@ -669,8 +812,8 @@ export * from "./generative-ui-model";
 import type {
   InteractionResponsePayload,
   InteractionUiSpec,
-  SmartHarnessStats,
 } from "./generative-ui-model";
+import { arabic } from "./arabic";
 
 export type EscalationItem = {
   id: string;
@@ -694,6 +837,16 @@ export type EscalationItem = {
   resolvedBy: EscalationResolver;
   uiSpec?: InteractionUiSpec | null;
   responsePayload?: InteractionResponsePayload | null;
+  /** Since when its manager writes it again, because the owner could not understand it. */
+  sentBackAt?: number | null;
+  /** Which of his 5 decisions it is; "none": somebody has read it and found that it is none. Missing: only its words tell. */
+  ownerGate?: OwnerGateCategory;
+  /** Answers after which its work rests until he comes back to it. Missing: nobody has marked them. */
+  stopsWork?: string[];
+  /** Answers that mean nothing until he adds words, a time or a file. Missing: nobody has looked. */
+  needsWords?: string[];
+  /** What he pressed when he was asked what his own words mean. It belongs to this answer only. Missing: he was not asked. */
+  pressed?: HisPress;
   levelEnteredAt: number;
   createdAt: number;
   updatedAt: number;
@@ -701,12 +854,16 @@ export type EscalationItem = {
 
 export type ProviderWindowQuota = {
   label: string;
+  /** The model family ("opus", "3p") that alone uses it; missing when every model does. */
+  model?: string;
   usedPercent: number;
   remainingPct: number;
   resetsAtMs: number | null;
   windowDurationMs: number | null;
   daysLeft: number | null;
   hoursLeft: number | null;
+  /** When a chat reported it; missing for numbers that were read from the provider. */
+  reportedAtMs?: number;
 };
 
 export type ProviderAccountQuota = {
@@ -764,6 +921,14 @@ export type UnifiedModelControllerState = {
   managedCloudroomDefault: boolean;
   lastSyncedAt: number | null;
   lastCloudroomDefaultSyncAt: number | null;
+  /** No allowed model can run now, so automatic work waits. `effective*` then names the next one. */
+  noModelAvailable?: boolean;
+  /** When the first allowed model returns; null when that is unknown or needs the owner. */
+  nextModelAvailableAt?: number | null;
+  /** Why nothing can run and what the owner can do; set while `noModelAvailable`. */
+  noModelMessage?: { ar: string; en: string } | null;
+  /** "My selected models only" is on, but the list allows no model for ordinary work. */
+  exclusiveListEmpty?: boolean;
 };
 
 export const DEFAULT_UNIFIED_MODEL_CONTROLLER_STATE: UnifiedModelControllerState = {
@@ -782,25 +947,82 @@ export const DEFAULT_UNIFIED_MODEL_CONTROLLER_STATE: UnifiedModelControllerState
   lastCloudroomDefaultSyncAt: null,
 };
 
-export type SmartHarnessPrioritySlot = {
-  id: "chatgpt" | "claude" | "antigravity" | "antigravity_opus" | "unlimited_free";
+export const AUTO_MODEL_PLAN_MODES = ["strict_allowlist", "auto_all"] as const;
+export type AutoModelPlanMode = (typeof AUTO_MODEL_PLAN_MODES)[number];
+
+export type AutoModelPlanEntry = {
   providerId: string;
-  labelEn: string;
-  labelAr: string;
+  model: string;
+  displayName?: string;
+  reasoningEffort: string;
+  enabled: boolean;
 };
 
-export const DEFAULT_SMART_HARNESS_PRIORITY_ORDER: readonly SmartHarnessPrioritySlot[] = [
-  { id: "chatgpt", providerId: "codex", labelEn: "1. ChatGPT (Codex)", labelAr: "1. ChatGPT (Codex)" },
-  { id: "claude", providerId: "claude-code", labelEn: "2. Claude (Claude Code)", labelAr: "2. Claude (Claude Code)" },
-  { id: "antigravity", providerId: "acp-antigravity", labelEn: "3. Antigravity (Gemini)", labelAr: "3. Antigravity (Gemini)" },
-  { id: "antigravity_opus", providerId: "acp-antigravity", labelEn: "4. Antigravity / Opus", labelAr: "4. Antigravity / Opus" },
-  {
-    id: "unlimited_free",
-    providerId: "acp-opencode",
-    labelEn: "5. Best Unlimited Free (0 Cloud Credits)",
-    labelAr: "5. أقوى نموذج غير محدود مجاني (0 رصيد Cloudroom)",
-  },
-];
+/**
+ * What a provider's own answer says about a model. "existing_only": it still runs where it is already
+ * chosen, but is not offered for new choices. "unconfirmed": the provider has not answered yet, so the
+ * entry comes from a built-in list.
+ */
+export const MODEL_OFFERS = ["offered", "existing_only", "unconfirmed"] as const;
+export type ModelOffer = (typeof MODEL_OFFERS)[number];
+
+/** Why the last look at a provider's model list failed. */
+export const MODEL_LIST_PROBLEMS = [
+  "unavailable",
+  "not_installed",
+  "outdated",
+  "sign_in",
+  "timeout",
+  "offline",
+  "unreadable",
+] as const;
+export type ModelListProblem = (typeof MODEL_LIST_PROBLEMS)[number];
+
+/** The most models that one provider's group in the settings holds. OpenCode lists several hundred. */
+export const MAX_CATALOG_MODELS = 2_000;
+
+export type ProviderCatalogModelItem = {
+  providerId: string;
+  model: string;
+  displayName: string;
+  description: string;
+  isDefault: boolean;
+  defaultReasoningEffort: string | null;
+  supportedEfforts: string[];
+  creditsPer1M: { input: number; output: number } | null;
+  contextWindow: number | null;
+  tier: "economy" | "standard" | "frontier";
+  isUncensored: boolean;
+  localOnly: boolean;
+  isFreeUnlimited: boolean;
+  isCloudCreditsBilled: boolean;
+  /** Missing means offered. */
+  offer?: ModelOffer;
+};
+
+export type ProviderCatalogGroup = {
+  providerId: string;
+  displayName: string;
+  ready: boolean;
+  enabledInCloudroom: boolean;
+  pickerOrder: number | null;
+  status: ProviderHealthStatus;
+  remainingPct: number | null;
+  hoursLeft: number | null;
+  daysLeft: number | null;
+  pacingRegime: ProviderPacingRegime;
+  loadError: ModelListProblem | null;
+  models: ProviderCatalogModelItem[];
+};
+
+/** How the owner's list stands: as he put it, or sorted by one of three rules. */
+export const MODEL_ORDERS = ["own", "strongest", "balanced", "free"] as const;
+export type ModelOrder = (typeof MODEL_ORDERS)[number];
+
+/** The place of a model in a saved order. */
+export function modelKey(entry: { providerId: string; model: string }): string {
+  return `${entry.providerId}::${entry.model}`;
+}
 
 export type SmartHarnessPolicy = {
   enabled: boolean;
@@ -819,6 +1041,14 @@ export type SmartHarnessPolicy = {
   allowCloudCreditsForUncensored: boolean;
   syncCloudroomDefaultProvider: boolean;
   priorityOrder: string[];
+  autoModelPlanMode: AutoModelPlanMode;
+  autoModelPlan: AutoModelPlanEntry[];
+  /** Counts for a list in the owner's own order; the other orders settle it themselves (`balancesByDifficulty`). */
+  allowSmartRerankWithinPlan: boolean;
+  modelOrder: ModelOrder;
+  /** His own order, by `modelKey`, while the list is sorted by a rule. */
+  ownOrder: string[];
+  uncensoredModelPlan: AutoModelPlanEntry[];
 };
 
 export const DEFAULT_SMART_HARNESS_POLICY: SmartHarnessPolicy = {
@@ -835,10 +1065,185 @@ export const DEFAULT_SMART_HARNESS_POLICY: SmartHarnessPolicy = {
   uncensoredAfterStandardRefusals: 2,
   notifyOnUncensoredAndRedeem: true,
   allowCloudCreditsForStandardTasks: false,
-  allowCloudCreditsForUncensored: true,
-  syncCloudroomDefaultProvider: true,
+  // What costs credits, or changes Cloudroom outside of the board, begins with his own press.
+  allowCloudCreditsForUncensored: false,
+  syncCloudroomDefaultProvider: false,
   priorityOrder: [],
+  autoModelPlanMode: "auto_all",
+  autoModelPlan: [],
+  allowSmartRerankWithinPlan: true,
+  modelOrder: "own",
+  ownOrder: [],
+  uncensoredModelPlan: [],
 };
+
+export function sanitizeAutoModelPlan(raw: unknown, maxItems = 60): AutoModelPlanEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: AutoModelPlanEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const providerId = String(obj.providerId ?? "").trim();
+    const model = String(obj.model ?? "").trim();
+    if (!providerId || !model) continue;
+    // A shortened name would be another model.
+    if (providerId.length > MODEL_CHOICE_MAX.providerId || model.length > MODEL_CHOICE_MAX.model) continue;
+    const key = `${providerId}::${model}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const rawEffort = typeof obj.reasoningEffort === "string" ? obj.reasoningEffort.trim().toLowerCase() : "";
+    const reasoningEffort = rawEffort ? rawEffort.slice(0, 32) : "auto";
+    const displayName =
+      typeof obj.displayName === "string" && obj.displayName.trim()
+        ? obj.displayName.trim().slice(0, MODEL_CHOICE_MAX.model)
+        : undefined;
+    out.push({
+      providerId,
+      model,
+      ...(displayName ? { displayName } : {}),
+      reasoningEffort,
+      enabled: typeof obj.enabled === "boolean" ? obj.enabled : true,
+    });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+export function getEnabledAutoModelPlan(
+  policy: Pick<SmartHarnessPolicy, "autoModelPlanMode" | "autoModelPlan">,
+): AutoModelPlanEntry[] {
+  if (policy.autoModelPlanMode !== "strict_allowlist") return [];
+  return policy.autoModelPlan.filter((e) => e.enabled !== false);
+}
+
+/**
+ * How an agent starts a helper. Without a model Cloudroom takes the last one used in the project, which can be
+ * one that the owner's list does not allow.
+ */
+export function helperChatCommand(
+  policy: Pick<SmartHarnessPolicy, "autoModelPlanMode" | "autoModelPlan"> | undefined,
+): string {
+  const first = policy ? getEnabledAutoModelPlan(policy)[0] : undefined;
+  const model = first ? ` --provider ${first.providerId} --model "${first.model}"` : "";
+  return `room-cli thread spawn --parent-self${model} --project "$ROOM_PROJECT_ID" --environment "$ROOM_ENVIRONMENT_ID" --prompt-file PATH`;
+}
+
+/** "My selected models only" is on. An empty or fully paused list then allows no model at all. */
+export function isStrictModelAllowlistActive(
+  policy: Pick<SmartHarnessPolicy, "autoModelPlanMode">,
+): boolean {
+  return policy.autoModelPlanMode === "strict_allowlist";
+}
+
+/** Whether easy work may go to a lighter model of the list, and hard work to a stronger one. */
+export function balancesByDifficulty(
+  policy: Pick<SmartHarnessPolicy, "modelOrder" | "allowSmartRerankWithinPlan">,
+): boolean {
+  return policy.modelOrder === "own" ? policy.allowSmartRerankWithinPlan : policy.modelOrder === "balanced";
+}
+
+/** Cloudroom may report "claude-opus-5-5" for a chat that was started as "claude-opus-5-5[1m]". */
+export function isSameModel(a: string, b: string): boolean {
+  const baseName = (model: string) => model.trim().replace(/\[[^[\]]*\]$/, "");
+  return baseName(a) === baseName(b);
+}
+
+/** Whether a running thread's model is in the owner's list; true for every model without a list. */
+export function isModelInStrictAllowlist(
+  policy: Pick<SmartHarnessPolicy, "autoModelPlanMode" | "autoModelPlan">,
+  providerId: string,
+  model?: string | null,
+): boolean {
+  if (!isStrictModelAllowlistActive(policy)) return true;
+  const cleanPid = providerId.trim();
+  return getEnabledAutoModelPlan(policy).some(
+    (e) => e.providerId === cleanPid && (!model?.trim() || isSameModel(e.model, model)),
+  );
+}
+
+/** Cloudroom Uncensored models. They run only after a safety refusal, never ordinary work. */
+export function isUncensoredModel(providerId: string, model?: string | null): boolean {
+  return providerId === "uncensored" || /uncensored|abliterated/i.test(model ?? "");
+}
+
+type CreditPrice = { input: number; output: number } | null | undefined;
+
+/** Models paid with Cloudroom credits instead of the owner's own subscriptions. */
+export function isCloudCreditsBilledModel(
+  providerId: string,
+  model: string,
+  creditsPer1M?: CreditPrice,
+): boolean {
+  if (providerId === "cloudroom-agent" || providerId === "uncensored") return true;
+  if (/^(cloudroom|nearai|cloudroom-credits)\//i.test(model)) return true;
+  if (/cloudroom-credits/i.test(model)) return true;
+  return creditsPer1M != null && (creditsPer1M.input > 0 || creditsPer1M.output > 0);
+}
+
+/**
+ * The part of the owner's list that may do ordinary work, in the owner's order: no uncensored
+ * models, and models paid with Cloudroom credits only when allowed, and then last.
+ */
+export function getStandardTaskPlan(
+  policy: Pick<
+    SmartHarnessPolicy,
+    "autoModelPlanMode" | "autoModelPlan" | "allowCloudCreditsForStandardTasks"
+  >,
+  creditPriceOf?: (entry: AutoModelPlanEntry) => CreditPrice,
+): AutoModelPlanEntry[] {
+  const plan = getEnabledAutoModelPlan(policy).filter(
+    (e) => !isUncensoredModel(e.providerId, e.model),
+  );
+  const paid = (e: AutoModelPlanEntry) =>
+    isCloudCreditsBilledModel(e.providerId, e.model, creditPriceOf?.(e));
+  return [
+    ...plan.filter((e) => !paid(e)),
+    ...(policy.allowCloudCreditsForStandardTasks ? plan.filter(paid) : []),
+  ];
+}
+
+export type ModelExclusionReason =
+  | "list_empty"
+  | "not_in_list"
+  | "uncensored_only_after_refusal"
+  | "cloudroom_credits_off"
+  | "no_longer_offered";
+
+/** An own model of a seat or GM that was not used, and why. */
+export type IgnoredModelChoice = {
+  providerId: string;
+  model: string;
+  reason: ModelExclusionReason;
+};
+
+/** Whether work that the other models refuse may go to one that costs credits. The settings turn all three together. */
+export const mayPayForRefused = (
+  policy: Partial<Pick<SmartHarnessPolicy, "allowCloudCreditsForUncensored" | "safetyRefusalFallback" | "uncensoredEscalationEnabled">>,
+): boolean => ![policy.allowCloudCreditsForUncensored, policy.safetyRefusalFallback, policy.uncensoredEscalationEnabled].includes(false);
+
+/** Why the owner's settings keep a seat's or GM's own model out of ordinary work; null if they allow it. */
+export function getModelExclusionReason(
+  policy: Pick<SmartHarnessPolicy, "autoModelPlanMode" | "autoModelPlan" | "allowCloudCreditsForStandardTasks"> & Parameters<typeof mayPayForRefused>[0],
+  providerId: string,
+  model: string,
+  creditsPer1M?: CreditPrice,
+): ModelExclusionReason | null {
+  if (isUncensoredModel(providerId, model)) {
+    const paid = isCloudCreditsBilledModel(providerId, model, creditsPer1M);
+    return paid && !mayPayForRefused(policy) ? "cloudroom_credits_off" : "uncensored_only_after_refusal";
+  }
+  if (
+    !policy.allowCloudCreditsForStandardTasks &&
+    isCloudCreditsBilledModel(providerId, model, creditsPer1M)
+  ) {
+    return "cloudroom_credits_off";
+  }
+  if (!isStrictModelAllowlistActive(policy)) return null;
+  const plan = getEnabledAutoModelPlan(policy);
+  if (plan.length === 0) return "list_empty";
+  return plan.some((e) => e.providerId === providerId && e.model === model) ? null : "not_in_list";
+}
 
 const PRIORITY_SLOT_ALIASES: Record<string, string> = {
   chatgpt: "codex",
@@ -860,17 +1265,20 @@ export function prioritySlotProviderId(slotId: string): string {
   return colon > 0 ? norm.slice(0, colon) : norm;
 }
 
+/** Room for every provider Cloudroom can show (40), the second Antigravity slot and the credits. */
+export const PRIORITY_ORDER_MAX = 50;
+
 export function sanitizePriorityOrderList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== "string") continue;
-    const norm = normalizePrioritySlotId(item).slice(0, 64);
-    if (!norm || seen.has(norm)) continue;
+    const norm = normalizePrioritySlotId(item);
+    if (!norm || norm.length > MODEL_CHOICE_MAX.providerId || seen.has(norm)) continue;
     seen.add(norm);
     out.push(norm);
-    if (out.length >= 20) break;
+    if (out.length >= PRIORITY_ORDER_MAX) break;
   }
   return out;
 }
@@ -886,7 +1294,7 @@ export function formatPrioritySlotLabel(
   if (norm === "acp-antigravity:1p") return "Antigravity (Gemini 1P)";
   if (norm === "acp-antigravity:3p") return "Antigravity / Opus (3P)";
   if (norm === "acp-opencode") {
-    return ar ? "opencode (مجاني غير محدود)" : "opencode (Unlimited Free)";
+    return ar ? arabic`opencode (مجاني غير محدود)` : "opencode (Unlimited Free)";
   }
   if (norm === "cloudroom-agent") return "Cloudroom";
   if (norm === "uncensored") return "Uncensored";
@@ -1071,6 +1479,26 @@ export function sanitizeSmartHarnessPolicy(
       obj.priorityOrder !== undefined
         ? sanitizePriorityOrderList(obj.priorityOrder)
         : [...base.priorityOrder],
+    autoModelPlanMode:
+      obj.autoModelPlanMode === "strict_allowlist" || obj.autoModelPlanMode === "auto_all"
+        ? obj.autoModelPlanMode
+        : base.autoModelPlanMode,
+    autoModelPlan:
+      obj.autoModelPlan !== undefined
+        ? sanitizeAutoModelPlan(obj.autoModelPlan, 60)
+        : base.autoModelPlan.map((e) => ({ ...e })),
+    allowSmartRerankWithinPlan:
+      typeof obj.allowSmartRerankWithinPlan === "boolean"
+        ? obj.allowSmartRerankWithinPlan
+        : base.allowSmartRerankWithinPlan,
+    modelOrder: MODEL_ORDERS.find((order) => order === obj.modelOrder) ?? base.modelOrder,
+    ownOrder: Array.isArray(obj.ownOrder)
+      ? obj.ownOrder.filter((key): key is string => typeof key === "string" && key.length <= MODEL_KEY_MAX).slice(0, 60)
+      : [...base.ownOrder],
+    uncensoredModelPlan:
+      obj.uncensoredModelPlan !== undefined
+        ? sanitizeAutoModelPlan(obj.uncensoredModelPlan, 20)
+        : base.uncensoredModelPlan.map((e) => ({ ...e })),
   };
 }
 
@@ -1101,37 +1529,17 @@ export function sanitizeAllProjectsGmDefault(
     obj.poolStrategy === "priority_fallback" || obj.poolStrategy === "round_robin"
       ? obj.poolStrategy
       : base.poolStrategy;
-  const modelPool = Array.isArray(obj.modelPool)
-    ? obj.modelPool
-        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"))
-        .map((e) => ({
-          providerId: String(e.providerId ?? "").trim().slice(0, 80),
-          model: String(e.model ?? "").trim().slice(0, 120),
-          reasoningLevel: String(e.reasoningLevel ?? "high").trim().slice(0, 32) || "high",
-          permissionMode:
-            typeof e.permissionMode === "string" && e.permissionMode.trim()
-              ? e.permissionMode.trim().slice(0, 64)
-              : null,
-        }))
-        .filter((e) => e.providerId.length > 0 && e.model.length > 0)
-        .slice(0, 8)
-    : base.modelPool;
+  const modelPool = Array.isArray(obj.modelPool) ? sanitizeModelPool(obj.modelPool) : base.modelPool;
   const permissionMode =
     obj.permissionMode === null
       ? null
-      : typeof obj.permissionMode === "string" && obj.permissionMode.trim()
-        ? obj.permissionMode.trim().slice(0, 64)
+      : typeof obj.permissionMode === "string" &&
+          obj.permissionMode.trim() &&
+          obj.permissionMode.trim().length <= MODEL_CHOICE_MAX.permissionMode
+        ? obj.permissionMode.trim()
         : base.permissionMode;
   return { mode, modelPool, poolStrategy, permissionMode };
 }
-
-export type ExecutiveBrief = {
-  id: string;
-  projectId: string | null;
-  summary: string;
-  highlights: string[];
-  createdAt: number;
-};
 
 export type DesignOption = {
   id: string;
@@ -1170,8 +1578,6 @@ export type ProjectReferenceImage = {
   createdAt: number;
 };
 
-export type ProjectReference = ProjectReferenceImage;
-
 export type TastePreference = {
   id: string;
   projectId: string | null;
@@ -1189,6 +1595,34 @@ export type ModelChoiceEntry = {
   permissionMode?: string | null;
 };
 
+/** The schema of a model choice and everything that saves one use these limits. */
+export const MODEL_CHOICE_MAX = { providerId: 80, model: 160, reasoningLevel: 40, permissionMode: 40 } as const;
+/** Provider and model of a `modelKey`. */
+export const MODEL_KEY_MAX = MODEL_CHOICE_MAX.providerId + MODEL_CHOICE_MAX.model + 2;
+
+/** Reads a list of model choices. A shortened name would be another model, so a choice that is too long is left out. */
+export function sanitizeModelPool(raw: unknown): ModelChoiceEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"))
+    .map((e) => ({
+      providerId: String(e.providerId ?? "").trim(),
+      model: String(e.model ?? "").trim(),
+      reasoningLevel: String(e.reasoningLevel ?? "").trim() || "high",
+      permissionMode: (typeof e.permissionMode === "string" && e.permissionMode.trim()) || null,
+    }))
+    .filter(
+      (e) =>
+        e.providerId &&
+        e.model &&
+        e.providerId.length <= MODEL_CHOICE_MAX.providerId &&
+        e.model.length <= MODEL_CHOICE_MAX.model &&
+        e.reasoningLevel.length <= MODEL_CHOICE_MAX.reasoningLevel &&
+        (e.permissionMode?.length ?? 0) <= MODEL_CHOICE_MAX.permissionMode,
+    )
+    .slice(0, 8);
+}
+
 export type ProjectSeatOverride = {
   projectId: string;
   seatId: string;
@@ -1199,54 +1633,36 @@ export type ProjectSeatOverride = {
   updatedAt: number;
 };
 
+/** `unconfirmed`: Cloudroom did not say who can open the page. `not_private`: everyone can, though the owner wanted it private. */
+export const PAGE_PROBLEMS = ["unconfirmed", "not_private"] as const;
+
+/** The board's page on *.cloudroom.page, as Cloudroom reports it. */
 export type PublishedSiteInfo = {
   url: string;
   slug: string;
   isPublic: boolean;
   publishedAt: number;
-};
-
-export const STAGE_LABELS_EN: Record<TaskStage, string> = {
-  backlog: "Backlog",
-  doing: "Doing",
-  blocked: "Blocked",
-  review: "Review",
-  done: "Done",
-};
-
-export const STAGE_LABELS_AR: Record<TaskStage, string> = {
-  backlog: "قائمة الانتظار",
-  doing: "قيد التنفيذ",
-  blocked: "متوقفة",
-  review: "بانتظار الاعتماد",
-  done: "معتمدة",
+  problem?: (typeof PAGE_PROBLEMS)[number];
 };
 
 export const SUBTASK_STATUS_LABELS_EN: Record<SubtaskStatus, string> = {
-  todo: "To do",
-  doing: "Running",
-  blocked: "Blocked",
-  review: "Review",
-  done: "Done",
+  todo: "Not started",
+  doing: "In progress",
+  blocked: "Stopped",
+  review: "In review",
+  done: "Finished",
 };
 
 export const SUBTASK_STATUS_LABELS_AR: Record<SubtaskStatus, string> = {
-  todo: "مخطط",
-  doing: "قيد التنفيذ",
-  blocked: "متوقف",
-  review: "مراجعة",
-  done: "مكتمل",
+  todo: arabic`لم تبدأ`,
+  doing: arabic`قيد العمل`,
+  blocked: arabic`متوقفة`,
+  review: arabic`قيد المراجعة`,
+  done: arabic`أُنجزت`,
 };
 
-export const OWNER_LABELS_EN: Record<OwnerKind, string> = {
-  agent: "Agent",
-  human: "Human",
-};
-
-export const OWNER_LABELS_AR: Record<OwnerKind, string> = {
-  agent: "وكيل",
-  human: "بشري",
-};
+/** What everybody in one project works with, unless he chose something else for one of them there. Off: like all projects. */
+export type ProjectModels = { on: boolean; pool: ModelChoiceEntry[] };
 
 export type ProjectProfile = {
   projectId: string;
@@ -1265,9 +1681,11 @@ export type ProjectProfile = {
   gmPermissionMode: string | null;
   gmModelPool?: ModelChoiceEntry[];
   gmPoolStrategy?: PoolStrategy;
+  ownModels?: ProjectModels | null;
   gmThreadId: string | null;
   autopilotEnabled: boolean;
   useSwarmByDefault: boolean;
+  /** The team chooses between designs. Off: the owner does, before they are built. */
   designAutopilot: boolean;
   hasDesignReference: boolean;
   intakeStatus: IntakeStatus;
@@ -1276,6 +1694,7 @@ export type ProjectProfile = {
   maxConcurrentSwarms: number;
   maxAutoRevisions: number;
   pausedByOwner: boolean;
+  pauseReason?: ProjectPauseReason;
   autoPublishSiteOnMilestone: boolean;
   projectGmOpsThreadId: string | null;
   autoResearchBeforeHuman: boolean;
@@ -1284,6 +1703,10 @@ export type ProjectProfile = {
   bestOfTwoEnabled?: boolean;
   autoCompactPct?: number;
   capabilityPolicy?: ExecutionCapabilityPolicy;
+  /** The permission the owner saved for this project. Without one the agents keep their own. */
+  ownPermissionMode?: CapabilityPermissionMode;
+  /** What he has set differently here than for the others. A choice for all projects leaves it alone. */
+  ownSettings?: PressedSetting[];
   budgetPolicy?: ProjectBudgetPolicy;
   scheduledQaIntervalHours?: number;
   lastScheduledQaAt?: number | null;
@@ -1291,6 +1714,8 @@ export type ProjectProfile = {
   pinOrder?: number | null;
   lastActivityAt?: number;
   hidden?: boolean;
+  /** Branches with work that the project's main branch does not have, and nobody has decided about yet. */
+  leftOverBranches?: number;
   updatedAt: number;
 };
 
@@ -1387,6 +1812,8 @@ export type TaskItem = {
   projectId: string;
   milestoneId: string | null;
   title: string;
+  /** What the owner reads in its place: what he gets, in everyday words. Use `taskName`. */
+  ownerTitle?: string;
   targetOutcome: string;
   description: string;
   assignedSeatId: string | null;
@@ -1421,10 +1848,46 @@ export type TaskItem = {
   ownedPaths?: string[];
   handoffPackets?: HandoffPacket[];
   lastExecutionReceipt?: ExecutionReceipt | null;
-  mergeStatus?: MergeQueueStatus | "none";
+  mergeStatus?: TaskMergeStatus;
   tournamentState?: TaskTournamentState | null;
+  startWait?: TaskStartWait | null;
+  /** When it became done. Null while it is not. `updatedAt` also moves when something is noted on it later. */
+  finishedAt?: number | null;
   createdAt: number;
   updatedAt: number;
+};
+
+export const TASK_START_WAIT_CODES = [
+  "held",
+  "owner_session",
+  "paused",
+  /** He is asked before every task here, and has not said yes to this one. */
+  "owner_start",
+  "waiting_tasks",
+  "path_busy",
+  "no_slot",
+  "starting",
+  "start_failed",
+  "provider_wait",
+] as const;
+
+export type TaskStartWaitCode = (typeof TASK_START_WAIT_CODES)[number];
+
+/** Why a task has no agent yet, in words the owner can read. */
+export type TaskStartWait = {
+  code: TaskStartWaitCode;
+  ar: string;
+  en: string;
+  /** The tasks it waits for: unfinished dependencies, or the task that works on the same files. */
+  taskIds: string[];
+  /** The declared path both tasks claim (only for `path_busy`). */
+  path?: string;
+  /** Earliest next attempt (epoch ms); null when it starts as soon as the reason is gone. */
+  retryAt: number | null;
+  /** The question to the owner whose answer the task waits for (only for `held`). */
+  questionId?: string;
+  /** True once somebody asked for this start: it then starts by itself even where the queue is off. */
+  asked: boolean;
 };
 
 export type SubtaskItem = {
@@ -1454,6 +1917,8 @@ export type EvidenceItem = {
   attachments: EvidenceAttachment[];
   highlights: string[];
   caveats: string[];
+  /** What is different now for somebody who uses the product, written for the owner. */
+  forOwner?: string;
   createdAt: number;
 };
 
@@ -1465,6 +1930,22 @@ export type DecisionCard = {
   choices: string[];
   recommendedChoices: string[];
   recommendation: string;
+  /** What a specialist needs to know. The card keeps it folded. */
+  details?: string;
+  /** Since when its manager writes this question again, because the owner could not understand it. */
+  sentBackAt?: number | null;
+  /** The board wrote it, so there is no manager who could write it again. */
+  askedByBoard?: boolean;
+  /** Which of his 5 decisions it is. "none": the team settles it. Missing: nobody has judged it. */
+  ownerGate?: OwnerGateCategory;
+  /** Answers after which its work rests until he comes back to it. Missing: nobody has marked them. */
+  stopsWork?: string[];
+  /** Answers that mean nothing until he adds words, a time or a file. Missing: nobody has looked. */
+  needsWords?: string[];
+  /** What he pressed when he was asked what his own words mean. It belongs to this answer only. Missing: he was not asked. */
+  pressed?: HisPress;
+  /** Of a choice between designs: the first question about the same screen or part. Missing: this one is it. */
+  lookOf?: string;
   selectionMode: SelectionMode;
   allowManual: boolean;
   category: DecisionCategory;
@@ -1480,6 +1961,32 @@ export type DecisionCard = {
   createdAt: number;
   answeredAt: number | null;
 };
+
+/** If its manager has not written a question again by then, the owner gets the old one back. */
+export const REWRITE_TAKES_AT_MOST_MS = 30 * 60_000;
+
+/** Its manager is writing this question again: until then there is nothing for the owner to answer. */
+export function isBeingRewritten(
+  asked: Pick<DecisionCard, "status" | "sentBackAt"> | Pick<EscalationItem, "level" | "sentBackAt">,
+): boolean {
+  const isOpen = "level" in asked ? asked.level === "human" : asked.status === "open";
+  return isOpen && Boolean(asked.sentBackAt) && Date.now() - asked.sentBackAt! < REWRITE_TAKES_AT_MOST_MS;
+}
+
+/** An obstacle that is with the owner now. */
+export function obstacleWaitsForOwner(esc: Pick<EscalationItem, "level" | "sentBackAt">): boolean {
+  return esc.level === "human" && !isBeingRewritten(esc);
+}
+
+/** An open question he sees now. */
+export function isAskedNow(d: Pick<DecisionCard, "status" | "sentBackAt">): boolean {
+  return d.status === "open" && !isBeingRewritten(d);
+}
+
+/** An open question that needs him. Of these, only a `requirements` question holds the whole project. */
+export function decisionWaitsForOwner(d: Pick<DecisionCard, "status" | "blocking" | "sentBackAt">): boolean {
+  return isAskedNow(d) && d.blocking;
+}
 
 export type ActivityEntry = {
   id: string;
@@ -1523,32 +2030,103 @@ export type ProjectMemory = {
   sourceFingerprint: string;
   syncedAt: number;
   usedAi: boolean;
+  /** Where this project's safety points go. Absent until the first attempt. */
+  safetyStore?: SafetyStore;
+  /** Why the last attempt to save a safety point failed; absent when it worked. */
+  safetyProblem?: SafetyProblem;
 };
 
-export type ExecutiveFollowUpCategory =
-  | "urgent"
-  | "progress"
-  | "inactive"
-  | "vision"
-  | "custom";
+/** The project's own Git repository, or the plugin's private folder when it has none. */
+export const SAFETY_STORES = ["git", "private"] as const;
+export type SafetyStore = (typeof SAFETY_STORES)[number];
 
-export type ExecutiveCustomFollowUp = {
-  id: string;
-  title: string;
-  prompt: string;
-  category: Exclude<ExecutiveFollowUpCategory, "urgent">;
-  pinned: boolean;
-  createdAt: number;
+export const SAFETY_PROBLEMS = [
+  "no_folder",
+  "empty_folder",
+  "git_missing",
+  "too_large",
+  "timeout",
+  "nothing_saved",
+  "failed",
+] as const;
+export type SafetyProblem = (typeof SAFETY_PROBLEMS)[number];
+
+const SAFETY_PROBLEM_TEXT: Record<SafetyProblem, readonly [ar: string, en: string]> = {
+  no_folder: [
+    arabic`مجلد المشروع غير موجود على الكمبيوتر.`,
+    "The project folder is not on your computer.",
+  ],
+  empty_folder: [
+    arabic`المجلد فارغ حتى الآن، فلا يوجد ما يُحفظ.`,
+    "The folder is still empty, so there is nothing to save.",
+  ],
+  git_missing: [
+    arabic`برنامج Git غير مثبّت على الكمبيوتر، وبدونه لا يمكن حفظ نسخة أمان.`,
+    "Git is not installed on your computer, and safety copies need it.",
+  ],
+  too_large: [
+    arabic`في المجلد ملفات أكثر مما تتسع له نسخة أمان.`,
+    "The folder holds more files than a safety copy can take.",
+  ],
+  timeout: [
+    arabic`استغرق حفظ النسخة وقتًا أطول من المسموح فتوقّف.`,
+    "Saving the copy took too long and was stopped.",
+  ],
+  nothing_saved: [
+    arabic`لم يُنسخ شيء: كل ما في المجلد ملفات أسرار أو ملفات كبيرة جدًا أو مقفلة.`,
+    "Nothing was copied: the folder holds only secret, very large or locked files.",
+  ],
+  failed: [arabic`تعذّر حفظ النسخة.`, "The copy could not be saved."],
 };
+
+export function safetyProblemText(problem: SafetyProblem, ar: boolean): string {
+  return SAFETY_PROBLEM_TEXT[problem][ar ? 0 : 1];
+}
+
+/** One earlier state of a project's files that can be brought back. */
+export type SafetyPoint = { id: string; store: SafetyStore; createdAt: number; reason: string };
+
+/** A coming moment as the owner reads it: the time, and the day when that is not today. */
+export function ownerTime(ts: number, now: number, locale: "ar" | "en"): string {
+  const sameDay = new Date(ts).toDateString() === new Date(now).toDateString();
+  return new Intl.DateTimeFormat(locale === "ar" ? "ar-u-nu-latn" : "en-US", {
+    ...(sameDay ? {} : { weekday: "long", month: "long", day: "numeric" }),
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(ts);
+}
+
+export function safetyPointTime(createdAt: number, ar: boolean): string {
+  return new Intl.DateTimeFormat(ar ? "ar-AE-u-nu-latn-ca-gregory" : "en-GB", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(createdAt);
+}
+
+const SAFETY_REASON_TEXT: Record<string, readonly [ar: string, en: string]> = {
+  owner_manual: [arabic`بطلب منك`, "at your request"],
+  autopilot_start: [arabic`قبل بدء الفريق`, "before the team started"],
+  pre_overnight: [arabic`قبل عمل الليل`, "before the night"],
+  pre_dispatch: [arabic`قبل بدء وكيل`, "before an agent started"],
+  worktree_fallback: [arabic`قبل عمل وكيل داخل مجلد المشروع`, "before an agent worked in the project folder"],
+  pre_merge_train: [arabic`قبل أن يدخل عمل جديد المشروع`, "before new work went into the project"],
+  before_restore: [arabic`قبل استرجاع سابق`, "before an earlier restore"],
+};
+
+/** What a safety point was made for, in the owner's words. */
+export function safetyReasonText(reason: string, ar: boolean): string {
+  return (SAFETY_REASON_TEXT[reason] ?? [arabic`تلقائيًا`, "automatic"])[ar ? 0 : 1];
+}
 
 export type BoardSnapshot = {
   schemaVersion: 2;
   locale: BoardLocale;
   gmThreadId: string | null;
   executiveOpsThreadId?: string | null;
-  executiveCustomFollowUps?: ExecutiveCustomFollowUp[];
-  gmToolsUpgradePending?: boolean;
+  /** The project the owner chose last, in any window. Only the start value of the next window. */
   focusedProjectId: string | null;
+  /** Merged project -> the project it went into. */
+  mergedProjects?: Record<string, string>;
   publishedSite: PublishedSiteInfo | null;
   projects: ProjectProfile[];
   milestones: MilestoneItem[];
@@ -1569,6 +2147,18 @@ export type BoardSnapshot = {
   capabilities?: CapabilityInventory | null;
   pendingInteractions?: PendingInteractionSummary[];
   takeoverSessions?: TakeoverSession[];
+  /** What the owner pressed and is not carried out yet, the oldest first. */
+  heldActions?: HeldAction[];
+  /** What the managers propose to him, and what he has ordered, the newest first. */
+  orders?: OwnerOrderCard[];
+  /** The matters he wants to see again later. */
+  postponed?: PostponedMatter[];
+  signIns?: SignInNeeded[];
+  /**
+   * Where he stopped the work and somebody is still at it: a project, or null for those who serve all of them.
+   * `left` is how many, null until somebody has looked; `stuck` how many of them did not stop after several tries.
+   */
+  stopping?: Array<{ projectId: string | null; left: number | null; stuck: number }>;
   phonePushSettings?: PhonePushSettings;
   overnightMission?: OvernightMissionState | null;
   morningHandover?: MorningHandoverReport | null;
@@ -1577,14 +2167,24 @@ export type BoardSnapshot = {
   tasteProfile: TastePreference[];
   providerHealth: ProviderHealthEntry[];
   smartHarnessPolicy?: SmartHarnessPolicy;
-  smartHarnessStats?: SmartHarnessStats;
   unifiedModelController?: UnifiedModelControllerState;
+  /** Saved models that their provider has stopped offering; automatic work skips them. */
+  noLongerOfferedModels?: Array<{ providerId: string; model: string }>;
+  /** Models of the owner's lists whose quota is used up now, also while others of the provider run. */
+  usedUpModels?: Array<{ providerId: string; model: string }>;
+  /** Every model that may work stands at its highest effort. */
+  modelsAtFullEffort?: boolean;
   allProjectsGmDefault?: AllProjectsGmDefaultConfig;
+  chosenForAll?: ChoiceForAll;
   providerTelemetryUpdatedAt?: number | null;
-  executiveBriefs: ExecutiveBrief[];
   escalations: EscalationItem[];
-  lastWatchdogRunAt: number | null;
   activity: ActivityEntry[];
+  /** On the way to a window only: older finished tasks in short form. `openBoard` turns them into tasks. */
+  finishedTasks?: FinishedTaskRow[];
+  /** Sections that the answer to a click does not carry; the window keeps its own copy of them. */
+  leftOut?: string[];
+  /** Which state of the board this is: "<start of the plugin>.<number of the change>". */
+  version?: string;
   updatedAt: number;
 };
 
@@ -1834,8 +2434,6 @@ export function emptyBoardSnapshot(now = Date.now()): BoardSnapshot {
     locale: "ar",
     gmThreadId: null,
     executiveOpsThreadId: null,
-    executiveCustomFollowUps: [],
-    gmToolsUpgradePending: false,
     focusedProjectId: null,
     publishedSite: null,
     projects: [],
@@ -1863,6 +2461,10 @@ export function emptyBoardSnapshot(now = Date.now()): BoardSnapshot {
     capabilities: null,
     pendingInteractions: [],
     takeoverSessions: [],
+    heldActions: [],
+    orders: [],
+    postponed: [],
+    signIns: [],
     phonePushSettings: { ...DEFAULT_PHONE_PUSH_SETTINGS },
     overnightMission: null,
     morningHandover: null,
@@ -1881,9 +2483,7 @@ export function emptyBoardSnapshot(now = Date.now()): BoardSnapshot {
       activeCloudroomProviderIds: [],
       hiddenCloudroomProviderIds: [],
     },
-    executiveBriefs: [],
     escalations: [],
-    lastWatchdogRunAt: null,
     activity: [],
     updatedAt: now,
   };
@@ -1994,17 +2594,6 @@ function computeRollupForTasks(
   };
 }
 
-export function computeMilestoneProgress(
-  milestoneId: string,
-  tasks: readonly TaskItem[],
-  subtasks: readonly SubtaskItem[],
-): ProgressRollup {
-  return computeRollupForTasks(
-    tasks.filter((t) => t.milestoneId === milestoneId),
-    subtasks,
-  );
-}
-
 export function computeProjectProgress(
   projectId: string,
   tasks: readonly TaskItem[],
@@ -2016,165 +2605,99 @@ export function computeProjectProgress(
   );
 }
 
-export type ThreadRuntimeHint = {
-  id: string;
-  status?: string | null;
-  hasPendingInteraction?: boolean;
+const BUILT_IN_NAMES_AR: Record<string, string> = {
+  Plan: arabic`تخطيط`,
+  Implement: arabic`تنفيذ`,
+  Verify: arabic`فحص`,
+  "Owner Review": arabic`مراجعة المالك`,
+  "Executive GM": arabic`المدير التنفيذي`,
+  Architect: arabic`المخطّط`,
+  Builder: arabic`المنفّذ`,
+  "QA Verifier": arabic`مدقّق الجودة`,
+  Reviewer: arabic`المراجع`,
+  Researcher: arabic`الباحث`,
+  "مصمم UI/UX": arabic`مصمم الواجهات`,
+  "مهندس DevOps": arabic`مهندس التشغيل`,
 };
 
-export type SeatLiveState = {
-  status: SeatLiveStatus;
-  activeTask: TaskItem | null;
-  progressPct: number;
-  openTasksCount: number;
+/** The names that steps and agents come with, in the owner's language. A name somebody gave stays as it is. */
+export function ownName(name: string, ar: boolean): string {
+  return (ar && BUILT_IN_NAMES_AR[name]) || name;
+}
+
+/** What the plugin itself writes about an agent. The agents read these texts as they stand here on the left. */
+const BUILT_IN_WORK: Record<string, { ar: string; en: string }> = {
+  "Plan & System Design": { ar: arabic`يخطّط العمل`, en: "Plans the work" },
+  "Produces minimal, concrete plans, identifies risks, and splits tasks into testable subtasks.": {
+    ar: arabic`يضع خططاً قصيرة، وينبّه إلى الأخطار، ويقسّم العمل إلى خطوات يمكن تجربتها.`,
+    en: "Makes short plans, points out what could go wrong, and splits the work into steps that can be tried.",
+  },
+  "Implementation Engineer": { ar: arabic`يبني المطلوب`, en: "Builds what is asked for" },
+  "Implements scoped changes cleanly in isolated git worktrees without touching unrelated code.": {
+    ar: arabic`يغيّر المطلوب وحده في نسخة منفصلة، ولا يمسّ غيره.`,
+    en: "Changes only what is asked for, in a copy of its own, and touches nothing else.",
+  },
+  "Tests & Evidence": { ar: arabic`يجرّب العمل`, en: "Tries out the work" },
+  "Runs builds, tests, and checks; collects factual evidence and reports blockers honestly.": {
+    ar: arabic`يشغّل العمل ويجرّبه، ويقول بصدق ما نجح وما لم ينجح.`,
+    en: "Runs the work, tries it, and says honestly what works and what does not.",
+  },
+  "Code & Quality Reviewer": { ar: arabic`يراجع العمل قبل أن يصلك`, en: "Looks through the work before it reaches you" },
+  "Audits diffs for correctness, regressions, security boundaries, and maintainability before owner approval.": {
+    ar: arabic`يبحث في كل تغيير عن الأخطاء وعمّا يضرّ الأمان أو يعطّل ما كان يعمل.`,
+    en: "Looks in every change for mistakes, for risks, and for things that worked before.",
+  },
+  "Discovery & Specs": { ar: arabic`يجمع المعلومات`, en: "Gathers what the team needs to know" },
+  "Reads docs and repositories, summarizes findings concisely, and maps dependencies accurately.": {
+    ar: arabic`يقرأ الشروح وملفات المشروع، ويلخّص ما يحتاجه الفريق.`,
+    en: "Reads guides and the files of the project, and sums up what the team needs.",
+  },
+  "UI/UX Designer": { ar: arabic`يصمم الشاشات`, en: "Designs the screens" },
+  "Interfaces, design systems, RTL/LTR layout, accessibility": {
+    ar: arabic`شاشات واضحة بالعربية والإنجليزية، سهلة على كل الناس`,
+    en: "Clear screens in Arabic and English that everybody can use",
+  },
+  "Mobile & Game Engineer": { ar: arabic`يبني تطبيقات الهاتف والألعاب`, en: "Builds phone apps and games" },
+  "Android, iOS, Flutter, Unity, packaging, device verification": {
+    ar: arabic`تطبيقات Android وiPhone والألعاب، وتجربتها على الأجهزة`,
+    en: "Apps for Android and iPhone, games, and trying them on devices",
+  },
+  "Security Auditor": { ar: arabic`يفحص الأمان`, en: "Checks that it is safe" },
+  "Auth isolation, IAM/OIDC, vulnerability audits, secret hygiene": {
+    ar: arabic`تسجيل الدخول، وحماية البيانات وكلمات السر، والبحث عن الثغرات`,
+    en: "Signing in, keeping data and passwords safe, and looking for weak spots",
+  },
+  "DevOps Engineer": { ar: arabic`يشغّل نسخ التجربة`, en: "Runs the versions for testing" },
+  "Staging/preview deploys, CI/CD pipelines, reliability & ops": {
+    ar: arabic`نسخ للتجربة، وفحص تلقائي، وتشغيل لا ينقطع`,
+    en: "Versions for testing, automatic checks, and keeping things running",
+  },
+  "Idle after completing all assigned tasks.": { ar: arabic`أنهى كل أعماله.`, en: "It finished all its work." },
+  "أنهى كل أعماله.": { ar: arabic`أنهى كل أعماله.`, en: "It finished all its work." },
 };
 
-export function computeSeatLiveState(
-  seat: Pick<AgentSeat, "id" | "isGm">,
-  tasks: readonly TaskItem[],
-  subtasks: readonly SubtaskItem[],
-  threadsById: ReadonlyMap<string, ThreadRuntimeHint>,
-): SeatLiveState {
-  const assignedOpen = tasks.filter(
-    (t) => t.assignedSeatId === seat.id && t.stage !== "done",
-  );
-  const priorityOrder: TaskStage[] = ["blocked", "doing", "review", "backlog"];
-
-  for (const task of assignedOpen) {
-    if (task.activeThreadId) {
-      const th = threadsById.get(task.activeThreadId);
-      if (th?.hasPendingInteraction) {
-        return {
-          status: "WAITING_INPUT",
-          activeTask: task,
-          progressPct: computeTaskProgress(
-            task,
-            subtasks.filter((s) => s.taskId === task.id),
-          ).activePct,
-          openTasksCount: assignedOpen.length,
-        };
-      }
-    }
-  }
-
-  let primary: TaskItem | null = null;
-  for (const stage of priorityOrder) {
-    const match = assignedOpen.find((t) => t.stage === stage);
-    if (match) {
-      primary = match;
-      break;
-    }
-  }
-
-  if (!primary) {
-    return {
-      status: "IDLE",
-      activeTask: null,
-      progressPct: 0,
-      openTasksCount: 0,
-    };
-  }
-
-  const pct = computeTaskProgress(
-    primary,
-    subtasks.filter((s) => s.taskId === primary.id),
-  ).activePct;
-
-  let status: SeatLiveStatus = "THINKING";
-  if (primary.stage === "blocked") {
-    status = "BLOCKED";
-  } else if (primary.stage === "review") {
-    status = "REVIEW";
-  } else if (primary.stage === "doing") {
-    const thread = primary.activeThreadId
-      ? threadsById.get(primary.activeThreadId)
-      : undefined;
-    status =
-      thread && (thread.status === "active" || thread.status === "starting")
-        ? "WORKING"
-        : "WORKING";
-  }
-
-  return {
-    status,
-    activeTask: primary,
-    progressPct: pct,
-    openTasksCount: assignedOpen.length,
-  };
+/** The job of an agent, what it is good at or why it has left, in everyday words. What somebody else wrote stays as it is. */
+export function ownWork(text: string, ar: boolean): string {
+  const lane = /^Parallel .+ lane #(\d+) \(non-overlapping ownedPaths\)$/.exec(text)?.[1];
+  if (lane) return ar ? arabic`رقم ${lane} في هذا العمل، وله ملفات غير ملفات زملائه` : `Number ${lane} for this job, with other files than the others`;
+  return BUILT_IN_WORK[text]?.[ar ? "ar" : "en"] ?? text;
 }
 
-const RTL_STRONG_CHAR_RE = /[\u0590-\u065F\u066E-\u06EF\u06FA-\u08FF\uFB50-\uFDFF\uFE70-\uFEFC]/;
-const LTR_STRONG_CHAR_RE = /[A-Za-z\u00C0-\u024F\u0370-\u052F]/;
-const LEADING_TASK_CODE_RE = /^(?:[A-Z]{1,3}\d+(?:\.\d+)*)\s*[·•—–:\-]\s*/;
+export { detectFirstWordDir };
 
-/**
- * Detects paragraph/input direction from the FIRST strong directional word/character,
- * skipping leading whitespace, BOM, Markdown markers, checkboxes, list numbers, emojis,
- * punctuation, Arabic-Indic digits, and short task-code prefixes such as `A3.2 · `.
- */
-export function detectFirstWordDir(
-  text: string,
-  fallback: "rtl" | "ltr" = "rtl",
-): "rtl" | "ltr" {
-  if (!text) return fallback;
-  let s = text.replace(/^\uFEFF+/, "").trimStart();
-  // Strip repeated Markdown block markers, emphasis wrappers, list bullets/numbers, quotes, and checkboxes.
-  for (let i = 0; i < 8; i += 1) {
-    const next = s
-      .replace(/^(?:#{1,6}\s+|>\s*|[-*+•]\s+|\d+[.)]\s+|\[[ xX]\]\s*|(?:\*\*|__|~~)+|["'`*_~«»“”‘’(\[]+)/, "")
-      .trimStart();
-    if (next === s) break;
-    s = next;
-  }
-  s = s.replace(LEADING_TASK_CODE_RE, "").trimStart();
-  for (const ch of s) {
-    if (RTL_STRONG_CHAR_RE.test(ch)) return "rtl";
-    if (LTR_STRONG_CHAR_RE.test(ch)) return "ltr";
-  }
-  return fallback;
-}
+/** How a text that the board shows runs. */
+export const resolveTextDir = (text: string, locale: BoardLocale): "rtl" | "ltr" => shownTextDir(text, locale === "ar" ? "rtl" : "ltr");
 
-export function resolveTextDir(
-  text: string,
-  locale: BoardLocale,
-): "rtl" | "ltr" {
-  return detectFirstWordDir(text, locale === "ar" ? "rtl" : "ltr");
-}
+/** How the words that he types run, and what is said in a chat: like the first of them. */
+export const typedTextDir = (text: string, locale: BoardLocale): "rtl" | "ltr" => detectFirstWordDir(text, locale === "ar" ? "rtl" : "ltr");
 
-function readActivityTs(
-  project: ProjectProfile,
-  activityByProjectId?: ReadonlyMap<string, number> | Record<string, number>,
-): number {
-  const mapVal = !activityByProjectId
-    ? 0
-    : typeof (activityByProjectId as ReadonlyMap<string, number>).get === "function"
-      ? (activityByProjectId as ReadonlyMap<string, number>).get(project.projectId) ?? 0
-      : (activityByProjectId as Record<string, number>)[project.projectId] ?? 0;
-  return Math.max(project.lastActivityAt ?? 0, project.updatedAt ?? 0, mapVal);
-}
-
-/**
- * Sorts projects with Pinned rows first (by ascending `pinOrder`), followed by
- * Unpinned rows ordered by newest activity timestamp descending (like chat lists).
- */
-export function sortProjectsByPinAndActivity(
+/** The projects he works on: pinned, with a goal or with tasks. The first page keeps the others apart. */
+export function startedProjects(
   projects: readonly ProjectProfile[],
-  activityByProjectId?: ReadonlyMap<string, number> | Record<string, number>,
+  tasks: readonly { projectId: string | null }[],
 ): ProjectProfile[] {
-  return [...projects].sort((a, b) => {
-    const ap = Boolean(a.pinned);
-    const bp = Boolean(b.pinned);
-    if (ap !== bp) return ap ? -1 : 1;
-    if (ap && bp) {
-      const ao = typeof a.pinOrder === "number" ? a.pinOrder : Number.MAX_SAFE_INTEGER;
-      const bo = typeof b.pinOrder === "number" ? b.pinOrder : Number.MAX_SAFE_INTEGER;
-      if (ao !== bo) return ao - bo;
-    }
-    const ta = readActivityTs(a, activityByProjectId);
-    const tb = readActivityTs(b, activityByProjectId);
-    if (ta !== tb) return tb - ta;
-    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-  });
+  const withTasks = new Set(tasks.map((t) => t.projectId));
+  return projects.filter((p) => p.pinned || p.ultimateGoal.trim() || withTasks.has(p.projectId));
 }
 
 /**
@@ -2187,15 +2710,15 @@ export function formatCompactRelativeActivity(
 ): string {
   if (!Number.isFinite(ts) || ts <= 0) return "";
   const diffSec = Math.max(0, Math.floor((now - ts) / 1000));
-  if (diffSec < 60) return locale === "ar" ? "الآن" : "now";
+  if (diffSec < 60) return locale === "ar" ? arabic`الآن` : "now";
   const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return locale === "ar" ? `${mins}د` : `${mins}m`;
+  if (mins < 60) return locale === "ar" ? arabic`${mins}د` : `${mins}m`;
   const hours = Math.floor(mins / 60);
-  if (hours < 24) return locale === "ar" ? `${hours}س` : `${hours}h`;
+  if (hours < 24) return locale === "ar" ? arabic`${hours}س` : `${hours}h`;
   const days = Math.floor(hours / 24);
-  if (days < 30) return locale === "ar" ? `${days}ي` : `${days}d`;
+  if (days < 30) return locale === "ar" ? arabic`${days}ي` : `${days}d`;
   const months = Math.floor(days / 30);
-  return locale === "ar" ? `${months}ش` : `${months}mo`;
+  return locale === "ar" ? arabic`${months}ش` : `${months}mo`;
 }
 
 export function clampPct(value: number): number {
@@ -2299,13 +2822,48 @@ export function doOwnedPathsOverlap(
   pathsA: readonly string[],
   pathsB: readonly string[],
 ): boolean {
-  if (pathsA.length === 0 || pathsB.length === 0) return false;
+  return firstOverlappingPath(pathsA, pathsB) !== null;
+}
+
+function firstOverlappingPath(
+  pathsA: readonly string[],
+  pathsB: readonly string[],
+): string | null {
   for (const a of pathsA) {
     for (const b of pathsB) {
-      if (pathCovers(a, b)) return true;
+      if (pathCovers(a, b)) return a;
     }
   }
-  return false;
+  return null;
+}
+
+const WRITING_STEP_RE =
+  /\b(?:implement|build|code|coding|fix|develop|write|writing|refactor)|تنفيذ|بناء|برمجة|إصلاح|تطوير|كتابة/i;
+const READING_STEP_RE =
+  /\b(?:plan|verif|review|audit|test|qa\b|research|inspect)|تخطيط|خطة|تحقق|مراجعة|تدقيق|فحص|اختبار|بحث/i;
+
+/** Planning and checking only read the project; any other step may change files. */
+export function isWritingStep(step: Pick<PipelineStep, "name"> | null | undefined): boolean {
+  const name = step?.name ?? "";
+  return WRITING_STEP_RE.test(name) || !READING_STEP_RE.test(name);
+}
+
+export type PathClaim = { ownedPaths: readonly string[]; writes: boolean };
+
+/**
+ * Whether two tasks would touch the same files. `sharedFolder` = the project has no Git worktrees, so
+ * all its agents work in one folder: a writing step that names no files then owns the whole folder
+ * (`path` is null in that case).
+ */
+export function findPathClaimConflict(
+  a: PathClaim,
+  b: PathClaim,
+  sharedFolder: boolean,
+): { path: string | null } | null {
+  const path = firstOverlappingPath(a.ownedPaths, b.ownedPaths);
+  if (path !== null) return { path };
+  const undeclared = a.ownedPaths.length === 0 || b.ownedPaths.length === 0;
+  return sharedFolder && a.writes && b.writes && undeclared ? { path: null } : null;
 }
 
 /**
@@ -2344,16 +2902,23 @@ export function detectDependencyCycle(
   return null;
 }
 
+type DependencyState = Pick<TaskItem, "id" | "stage" | "mergeStatus">;
+
+/** Finished, and its work is where the next task starts from, or will not get there by itself. */
+function isDependencyMet(dep: DependencyState): boolean {
+  return dep.stage === "done" && !isMergeUnderWay(dep.mergeStatus);
+}
+
 export function getUnmetDependencies(
   task: Pick<TaskItem, "dependsOn">,
-  taskById: ReadonlyMap<string, Pick<TaskItem, "id" | "stage">>,
+  taskById: ReadonlyMap<string, DependencyState>,
 ): string[] {
   const deps = task.dependsOn ?? [];
   if (deps.length === 0) return [];
   const unmet: string[] = [];
   for (const depId of deps) {
     const depTask = taskById.get(depId);
-    if (depTask && depTask.stage !== "done") {
+    if (depTask && !isDependencyMet(depTask)) {
       unmet.push(depId);
     }
   }
@@ -2362,110 +2927,14 @@ export function getUnmetDependencies(
 
 export function isTaskWaitingOnDependencies(
   task: Pick<TaskItem, "stage" | "dependsOn">,
-  allTasks: readonly Pick<TaskItem, "id" | "stage">[],
+  allTasks: readonly DependencyState[],
 ): boolean {
   if (task.stage !== "backlog") return false;
   const deps = task.dependsOn ?? [];
   if (deps.length === 0) return false;
-  const map = new Map<string, Pick<TaskItem, "id" | "stage">>();
+  const map = new Map<string, DependencyState>();
   for (const t of allTasks) map.set(t.id, t);
   return getUnmetDependencies(task, map).length > 0;
-}
-
-export type DagLayerResult = {
-  layers: TaskItem[][];
-  criticalPathIds: Set<string>;
-  edges: Array<{ from: string; to: string; satisfied: boolean }>;
-};
-
-export function computeDagLayers(tasks: readonly TaskItem[]): DagLayerResult {
-  const byId = new Map<string, TaskItem>();
-  for (const t of tasks) byId.set(t.id, t);
-
-  const inDegree = new Map<string, number>();
-  const children = new Map<string, string[]>();
-  const edges: Array<{ from: string; to: string; satisfied: boolean }> = [];
-
-  for (const t of tasks) {
-    inDegree.set(t.id, 0);
-    children.set(t.id, []);
-  }
-
-  for (const t of tasks) {
-    const deps = (t.dependsOn ?? []).filter((d) => byId.has(d) && d !== t.id);
-    const uniqueDeps = [...new Set(deps)];
-    inDegree.set(t.id, uniqueDeps.length);
-    for (const depId of uniqueDeps) {
-      children.get(depId)!.push(t.id);
-      edges.push({
-        from: depId,
-        to: t.id,
-        satisfied: byId.get(depId)!.stage === "done",
-      });
-    }
-  }
-
-  const layers: TaskItem[][] = [];
-  const depth = new Map<string, number>();
-  const parentOnLongest = new Map<string, string | null>();
-  const placed = new Set<string>();
-
-  let current = tasks
-    .filter((t) => (inDegree.get(t.id) ?? 0) === 0)
-    .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
-
-  for (const t of current) {
-    depth.set(t.id, 1);
-    parentOnLongest.set(t.id, null);
-  }
-
-  while (current.length > 0) {
-    layers.push(current);
-    for (const t of current) placed.add(t.id);
-    const nextIds = new Set<string>();
-    for (const t of current) {
-      const dHere = depth.get(t.id) ?? 1;
-      for (const chId of children.get(t.id) ?? []) {
-        const nextDeg = (inDegree.get(chId) ?? 1) - 1;
-        inDegree.set(chId, nextDeg);
-        if (dHere + 1 > (depth.get(chId) ?? 0)) {
-          depth.set(chId, dHere + 1);
-          parentOnLongest.set(chId, t.id);
-        }
-        if (nextDeg === 0 && !placed.has(chId)) {
-          nextIds.add(chId);
-        }
-      }
-    }
-    current = [...nextIds]
-      .map((id) => byId.get(id)!)
-      .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
-  }
-
-  const remaining = tasks.filter((t) => !placed.has(t.id));
-  if (remaining.length > 0) {
-    layers.push(remaining);
-    for (const t of remaining) {
-      if (!depth.has(t.id)) depth.set(t.id, layers.length);
-    }
-  }
-
-  const criticalPathIds = new Set<string>();
-  let endNode: string | null = null;
-  let bestDepth = 0;
-  for (const t of tasks) {
-    const d = depth.get(t.id) ?? 0;
-    if (d > bestDepth) {
-      bestDepth = d;
-      endNode = t.id;
-    }
-  }
-  while (endNode) {
-    criticalPathIds.add(endNode);
-    endNode = parentOnLongest.get(endNode) ?? null;
-  }
-
-  return { layers, criticalPathIds, edges };
 }
 
 export function computeOrchestrationScorecard(
@@ -2517,7 +2986,8 @@ export function computeOrchestrationScorecard(
         m.status === "merging" ||
         m.status === "resolving_conflict",
     ).length,
-    mergedCount: merges.filter((m) => m.status === "merged").length,
+    // The queue on the board holds only the latest merges.
+    mergedCount: tasks.filter((t) => t.mergeStatus === "merged").length,
     conflictCount: merges.filter((m) => m.status === "conflict").length,
     doomLoopsCaught: activity.filter((a) => a.kind === "doom_loop_caught").length,
     contextCompactions: activity.filter((a) => a.kind === "context_compacted").length,
@@ -2554,6 +3024,13 @@ export type ExecutionCapabilityPolicy = {
   allowStagingDeploys?: boolean;
 };
 
+/** What he has chosen for all projects at once. A project that comes later begins with it. */
+export type ChoiceForAll = {
+  autonomyMode?: AutonomyMode;
+  designAutopilot?: boolean;
+  policy?: Partial<ExecutionCapabilityPolicy>;
+};
+
 export function defaultCapabilityPolicyForMode(
   autonomyMode: AutonomyMode,
 ): ExecutionCapabilityPolicy {
@@ -2569,11 +3046,50 @@ export function defaultCapabilityPolicyForMode(
     autoUnhideOnTakeover: true,
     allowLocalModelFallback: true,
     autoApproveSafeInteractions: isFull,
-    autoAnswerRoutineQuestions: isFull,
+    autoAnswerRoutineQuestions: true,
     autoContinuePrematureIdle: isFull,
-    neverEscalateCodeBugsToHuman: isFull,
+    neverEscalateCodeBugsToHuman: true,
     allowStagingDeploys: isFull,
   };
+}
+
+/**
+ * Who settles what is none of the owner's own decisions: the team, in every mode, unless he has said that
+ * he wants to be asked about everything.
+ */
+export function teamDecides(project: Pick<ProjectProfile, "capabilityPolicy"> | null | undefined): boolean {
+  return project?.capabilityPolicy?.autoAnswerRoutineQuestions !== false;
+}
+
+/** In full autonomy nobody asks him for his computer, unless he has said that he wants to see every permission. */
+export function goesOnWithoutComputer(
+  project: Pick<ProjectProfile, "autonomyMode" | "capabilityPolicy"> | null | undefined,
+): boolean {
+  return project?.autonomyMode === "full_autonomous" && project.capabilityPolicy?.autoApproveSafeInteractions !== false;
+}
+
+const STRICTEST_FIRST = ["accept-edits", "auto", "full"] as const;
+
+export type GrantedPermission = (typeof STRICTEST_FIRST)[number];
+
+/** The strictest of these permissions. Empty values and "inherit" say nothing. */
+export function strictestPermission(
+  ...modes: ReadonlyArray<string | null | undefined>
+): GrantedPermission | undefined {
+  return STRICTEST_FIRST.find((mode) => modes.includes(mode));
+}
+
+/** What an agent may really do without asking: the strictest of its seat, the project's own setting and the computer. */
+export function permissionInUse(
+  seat: string | null | undefined,
+  project: Pick<ProjectProfile, "autonomyMode" | "capabilityPolicy" | "ownPermissionMode"> | null | undefined,
+  computer: string | null | undefined,
+): GrantedPermission | undefined {
+  const policy = project && (project.capabilityPolicy ?? defaultCapabilityPolicyForMode(project.autonomyMode));
+  // A name that is not known here, such as the older "workspace-write", counts as the strictest.
+  const own = seat && seat !== "inherit" ? (strictestPermission(seat) ?? "accept-edits") : undefined;
+  const asked = own ?? strictestPermission(policy?.defaultPermissionMode);
+  return asked && strictestPermission(asked, project?.ownPermissionMode, computer);
 }
 
 export type McpConnectorSummary = {
@@ -2633,26 +3149,6 @@ export const TAKEOVER_STATUSES = [
 ] as const;
 export type TakeoverStatus = (typeof TAKEOVER_STATUSES)[number];
 
-export const TAKEOVER_KIND_LABELS_AR: Record<TakeoverKind, string> = {
-  browser_auth: "تسجيل دخول متصفح",
-  captcha_or_2fa: "تحقق / 2FA / CAPTCHA",
-  computer_use_grant: "إذن التحكم بسطح المكتب",
-  desktop_app_uac: "صلاحية مسؤول (UAC)",
-  secret_or_key: "مفتاح أو سر آمن",
-  payment_or_store: "دفع أو متجر تطبيقات",
-  manual_override: "تولّي مباشر",
-};
-
-export const TAKEOVER_KIND_LABELS_EN: Record<TakeoverKind, string> = {
-  browser_auth: "Browser Login",
-  captcha_or_2fa: "2FA / CAPTCHA",
-  computer_use_grant: "Computer Use Grant",
-  desktop_app_uac: "Admin / UAC Prompt",
-  secret_or_key: "Secret / API Key",
-  payment_or_store: "Payment / Store Gate",
-  manual_override: "Live Manual Takeover",
-};
-
 export type TakeoverSession = {
   id: string;
   taskId: string;
@@ -2670,9 +3166,26 @@ export type TakeoverSession = {
   interactionId: string | null;
   originalVisibility: ThreadVisibility;
   ownerNote: string;
+  /** Error that ended the agent's turn while this card was open. */
+  agentError?: string | null;
   createdAt: number;
   updatedAt: number;
   resolvedAt: number | null;
+};
+
+/** A sign-in that only the owner can do, because a provider or service that his teams use has signed him out. */
+export type SignInNeeded = {
+  /** The same as long as he is signed out. */
+  id: string;
+  kind: "provider" | "service";
+  /** What the sign-in is asked for with: the id of the provider, or the name of the service in Cloudroom. */
+  ref: string;
+  name: string;
+  since: number;
+  /** For a provider: no other model of his can work now, so everything that needs one waits for this. */
+  stopsAll: boolean;
+  /** For a service: the tasks that wait for it. */
+  taskIds: string[];
 };
 
 export const PENDING_INTERACTION_CATEGORIES = [
@@ -2710,6 +3223,8 @@ export type PendingInteractionSummary = {
   title: string;
   detail: string;
   commandTruncated?: boolean;
+  /** Only he may allow this, so his yes is asked for twice. */
+  ownerGate?: ConfirmedMatter;
   availableDecisions: string[];
   questions: PendingInteractionQuestion[];
   createdAt: number;
@@ -2757,7 +3272,7 @@ export const DEFAULT_PHONE_PUSH_SETTINGS: PhonePushSettings = {
   onTakeover: true,
   onInteraction: true,
   onEscalation: true,
-  onMergeConflict: true,
+  onMergeConflict: false,
   onMilestone: false,
   quietHoursEnabled: false,
   quietStartHour: 23,
@@ -2778,12 +3293,50 @@ export type OvernightProjectCheckpoint = {
   startedTotalCount: number;
 };
 
+/** The settings of a project that a night may change. */
+export type NightProjectSettings = Partial<
+  Pick<
+    ProjectProfile,
+    | "autonomyMode"
+    | "status"
+    | "autoAdvancePipeline"
+    | "autopilotEnabled"
+    | "autoResearchBeforeHuman"
+    | "verifyCommands"
+    | "scheduledQaIntervalHours"
+  >
+>;
+
+export type NightQuietHours = {
+  quietHoursEnabled: boolean;
+  quietStartHour: number;
+  quietEndHour: number;
+};
+
+/** What a night changed and has not put back yet. A value comes back only while it is still the night's. */
+export type NightChanges = {
+  phone: { before: NightQuietHours; night: NightQuietHours } | null;
+  projects: { projectId: string; before: NightProjectSettings; night: NightProjectSettings }[];
+  /** True for a setting of Cloudroom itself that was off and that the night turned on. */
+  autoCompact: boolean;
+  keepAwake: boolean;
+};
+
 export type OvernightMissionState = {
   active: boolean;
+  /** Only on the board: the owner has stopped the work, and the night goes on when he resumes it. */
+  stopped?: boolean;
+  /** Also tells one night from another. */
   startedAt: number | null;
   endedAt: number | null;
+  /** When the night ends by itself. */
+  wakeAt?: number;
+  changed?: NightChanges | null;
+  /** What the owner should know about the start or the end; shown until he has read it. */
+  warnings?: string[];
   wakeUpHour: number;
   keepAwakeStatus: string;
+  /** Whether the owner wanted it for this night. `warnings` says when it could not be turned on. */
   autoCompactEnabled: boolean;
   quietHoursEnabled: boolean;
   quietStartHour: number;
@@ -2803,6 +3356,10 @@ export type MorningHandoverIssueItem = {
   hasSolutions: boolean;
 };
 
+/** The final checks of a project: it has none, they wait for their turn, they run, or they are over. */
+export const MORNING_CHECK_STATES = ["none", "waiting", "running", "done"] as const;
+export type MorningCheckState = (typeof MORNING_CHECK_STATES)[number];
+
 export type MorningHandoverProjectSummary = {
   projectId: string;
   projectName: string;
@@ -2814,6 +3371,7 @@ export type MorningHandoverProjectSummary = {
   rolledBackAndReopened: number;
   verificationPassed: boolean | null;
   verificationSummary: string;
+  checks?: MorningCheckState;
   checkpointSha: string | null;
   checkpointRef: string | null;
   canRollback: boolean;
@@ -2821,10 +3379,14 @@ export type MorningHandoverProjectSummary = {
   estimatedCreditsToday: number;
   quarantinedTasks: MorningHandoverIssueItem[];
   humanWalls: MorningHandoverIssueItem[];
+  /** All open issues; the two lists hold at most 40 each. */
+  openIssueCount?: number;
 };
 
 export type MorningHandoverReport = {
   generatedAt: number;
+  /** When the owner opened it. Empty again as soon as there is something new in it. */
+  readAt?: number | null;
   missionStartedAt: number | null;
   missionActive: boolean;
   totalCompletedOvernight: number;
@@ -2839,6 +3401,8 @@ export type ProjectBudgetPolicy = {
   dailyTokenLimit: number | null;
   softAlertPct: number;
   hardPauseOnCap: boolean;
+  /** The day on which the owner resumed the project although its budget was used up. */
+  resumedOn?: string;
 };
 
 export const DEFAULT_PROJECT_BUDGET_POLICY: ProjectBudgetPolicy = {
@@ -2853,12 +3417,18 @@ export type CostByModelEntry = {
   estimatedCredits: number;
 };
 
+/** Tokens here are new ones: without what a model read again from its cache. The day is the owner's (local-day.ts). */
 export type CostSummary = {
   todayTokens: number;
+  todayCredits?: number;
   totalTokens: number;
+  /** With what the models read again from their cache. Information only: neither budget nor cost use it. */
+  allTokens?: number;
   estimatedCredits: number;
   dailyLimit: number | null;
   budgetUsedPct: number | null;
+  /** A day of work here at the median. Absent until there are 2 earlier ones. */
+  usualDayTokens?: number;
   byModel: CostByModelEntry[];
 };
 
@@ -2876,44 +3446,32 @@ export type SwarmChildThread = {
   elapsedSec: number;
 };
 
-export type PreFlightConflict = {
-  projectId: string;
-  projectName: string;
-  taskAId: string;
-  taskATitle: string;
-  taskBId: string;
-  taskBTitle: string;
-  overlappingPaths: string[];
-};
-
-export type PreFlightReport = {
-  checkedAt: number;
-  overall: "ready" | "warn" | "blocked";
-  providers: Array<{
-    providerId: string;
-    status: "allowed" | "warning" | "blocked" | "unknown";
-    reason: string;
-  }>;
-  gitSummary: {
-    totalActiveProjects: number;
-    gitReadyCount: number;
-    nonGitFastCount: number;
-  };
-  waveForecast: {
-    queuedTaskCount: number;
-    waveCount: number;
-    parallelizableCount: number;
-    blockedByDepsCount: number;
-    estimatedTokensLow: number;
-    estimatedTokensHigh: number;
-    conflicts: PreFlightConflict[];
-  };
-  storage: {
-    journalMode: string;
-    dbSizeMb: number;
-    cacheSizeMb: number;
-    orphanTmpCount: number;
-  };
-  warnings: string[];
-  healedSummary?: string[];
-};
+/**
+ * Display-only: turns a Markdown goal into one line of plain text for compact
+ * cards. Strips headings, quotes, list markers, links, inline code and
+ * emphasis markers. Leaves `#` and `*` inside words alone (C#, 5*3).
+ * Never use it to rewrite the stored goal.
+ */
+export function markdownToPlainText(text: string): string {
+  const L = "\\p{L}\\p{N}";
+  return text
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .trim()
+        .replace(/^(?:>\s?)+/, "")
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/\s+#+\s*$/, "")
+        .replace(/^(?:[-*+]|\d+[.)])\s+/, ""),
+    )
+    .filter((line) => line && !/^(?:[-*_]\s*){3,}$/.test(line))
+    .join(" ")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/`+([^`]+?)`+/g, "$1")
+    .replace(/\*\*(?=\S)([^*]*?\S)\*\*/g, "$1")
+    .replace(new RegExp(`(^|[^${L}_])__(?=\\S)(.*?\\S)__(?![${L}_])`, "gu"), "$1$2")
+    .replace(new RegExp(`(^|[^${L}*])\\*(?=\\S)([^*]*?\\S)\\*(?![${L}*])`, "gu"), "$1$2")
+    .replace(new RegExp(`(^|[^${L}_])_(?=\\S)([^_]*?\\S)_(?![${L}_])`, "gu"), "$1$2")
+    .replace(/\s+/g, " ")
+    .trim();
+}

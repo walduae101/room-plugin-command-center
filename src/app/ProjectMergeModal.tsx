@@ -1,521 +1,272 @@
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import { useRpc } from "@cloudroom-dev/plugin-sdk/app";
-import { toast } from "sonner";
+import { toast } from "./toast";
 import type { rpcContract } from "../../server";
-import type { ProjectProfile } from "../shared/ui-model";
-import { applySnapshot } from "./store";
+import { resolveTextDir, type BoardLocale, type BoardSnapshot, type ProjectProfile } from "../shared/ui-model";
+import { ChoiceRows } from "./Choice";
+import { ProjectAvatar } from "./ProjectAvatar";
+import { NamedField, Problem, ProjectWindow, useRun } from "./ProjectWindow";
+import { Fold, isolated } from "./ui";
+import { arabic } from "../shared/arabic";
 
-type MergeFileMode = "subfolder" | "root";
-type MergeAfterAction = "hide" | "delete" | "keep";
-
-type MergePreview = {
+type FileMode = "subfolder" | "root";
+type After = "hide" | "delete" | "keep";
+type Preview = {
   targetProjectId: string;
-  targetName: string;
-  targetPath: string | null;
-  fileMode: MergeFileMode;
-  subfolderPrefix: string;
-  excludeHeavyDirs: boolean;
-  sources: Array<{
-    projectId: string;
-    name: string;
-    sourcePath: string | null;
-    destinationPath: string | null;
-    threadCount: number;
-    archivedThreadCount: number;
-    activeThreadCount: number;
-    opsGmThreadCount: number;
-    fileCount: number;
-    totalBytes: number;
-    conflictCount: number;
-    milestoneCount: number;
-    taskCount: number;
-    referenceCount: number;
-    decisionCount: number;
-  }>;
-  totals: {
-    threads: number;
-    archivedThreads: number;
-    activeThreads: number;
-    files: number;
-    totalBytes: number;
-    conflicts: number;
-    milestones: number;
-    tasks: number;
-    references: number;
-    decisions: number;
-  };
+  fileMode: FileMode;
+  sources: { destinationPath: string | null; activeThreadCount: number; canBeDeleted: boolean }[];
   warnings: string[];
 };
-
-type MergeResult = {
-  targetProjectId: string;
+type Result = {
+  sourceOutcomes: { outcome: "hidden" | "deleted" | "kept" }[];
   movedThreads: number;
-  archivedOpsThreads: number;
-  copiedFiles: number;
-  copiedBytes: number;
-  renamedConflicts: string[];
-  movedMilestones: number;
   movedTasks: number;
-  movedDecisions: number;
-  movedEscalations: number;
-  movedReferences: number;
-  movedSeats: number;
-  mergedOverrides: number;
-  destinationDirs: Array<{ sourceProjectId: string; sourceName: string; destDir: string }>;
+  copiedFiles: number;
+  renamedConflicts: string[];
   warnings: string[];
 };
 
-type ProjectMergeModalProps = {
-  projects: readonly ProjectProfile[];
-  initialSourceProjectId?: string | null;
-  locale: "ar" | "en";
-  onClose: () => void;
-  onMerged?: (targetProjectId: string) => void;
-};
+/** Where the files go and what a merge leaves out. He is asked for the rest. */
+const FILES = { subfolderPrefix: "merged", excludeHeavyDirs: true };
 
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
+/** Puts one project into another. It asks with which one, says what happens, and does it after his yes. */
 export function ProjectMergeModal({
   projects,
   initialSourceProjectId,
   locale,
   onClose,
   onMerged,
-}: ProjectMergeModalProps) {
-  const rpc = useRpc<typeof rpcContract>();
+}: {
+  projects: readonly ProjectProfile[];
+  initialSourceProjectId?: string | null;
+  locale: BoardLocale;
+  onClose: () => void;
+  onMerged?: (targetProjectId: string) => void;
+}) {
   const ar = locale === "ar";
-  const dir = ar ? "rtl" : "ltr";
+  const rpc = useRpc<typeof rpcContract>();
+  const looking = useRun(ar);
+  const merging = useRun(ar);
+  // Once it is merged it leaves the list, and this window still speaks of it.
+  const [source] = useState(() => projects.find((p) => p.projectId === initialSourceProjectId));
+  const [target, setTarget] = useState<ProjectProfile | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  /** Only the answer to his last press counts. */
+  const asked = useRef(0);
+  const [fileMode, setFileMode] = useState<FileMode>("subfolder");
+  const [wanted, setWanted] = useState<After>("hide");
+  const [typed, setTyped] = useState("");
+  const [result, setResult] = useState<Result | null>(null);
+  if (!source) return null;
 
-  const available = projects.filter((p) => !p.hidden);
-  const defaultTarget =
-    available.find((p) => p.projectId !== initialSourceProjectId)?.projectId ??
-    available[0]?.projectId ??
-    "";
+  const others = projects.filter((p) => !p.hidden && p.projectId !== source.projectId);
+  const [from, into] = [isolated(source.name), isolated(target?.name ?? "")];
+  const found = target && preview?.targetProjectId === target.projectId ? preview : null;
+  const [facts] = found?.sources ?? [];
+  const after = wanted === "delete" && !facts?.canBeDeleted ? "hide" : wanted;
+  const isSure = after !== "delete" || typed.trim() === source.name.trim();
+  const isReady = facts !== undefined && found?.fileMode === fileMode && isSure;
+  const notes = found?.warnings ?? [];
 
-  const [targetProjectId, setTargetProjectId] = useState(defaultTarget);
-  const [sourceIds, setSourceIds] = useState<string[]>(
-    initialSourceProjectId && initialSourceProjectId !== defaultTarget
-      ? [initialSourceProjectId]
-      : [],
-  );
-  const [fileMode, setFileMode] = useState<MergeFileMode>("subfolder");
-  const [excludeHeavyDirs, setExcludeHeavyDirs] = useState(true);
-  const [mergeGoals, setMergeGoals] = useState(true);
-  const [afterAction, setAfterAction] = useState<MergeAfterAction>("hide");
-  const [preview, setPreview] = useState<MergePreview | null>(null);
-  const [result, setResult] = useState<MergeResult | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  const toggleSource = (pid: string) => {
-    setPreview(null);
-    setSourceIds((prev) =>
-      prev.includes(pid) ? prev.filter((id) => id !== pid) : [...prev, pid],
+  const look = async (at: ProjectProfile, mode: FileMode) => {
+    setTarget(at);
+    setFileMode(mode);
+    const mine = ++asked.current;
+    const res = await looking.run((): Promise<{ snapshot?: BoardSnapshot; preview: Preview }> =>
+      rpc.call("previewMergeProjects", { targetProjectId: at.projectId, sourceProjectIds: [source.projectId], fileMode: mode, ...FILES }),
     );
+    if (res && mine === asked.current) setPreview(res.preview);
   };
-
-  const handleTargetChange = (nextTarget: string) => {
-    setTargetProjectId(nextTarget);
-    setPreview(null);
-    setSourceIds((prev) => prev.filter((id) => id !== nextTarget));
+  const back = () => {
+    setTarget(null);
+    merging.tell(null);
   };
-
-  const handlePreview = async () => {
-    if (!targetProjectId || sourceIds.length === 0) return;
-    setBusy(true);
-    try {
-      const res = await rpc.call("previewMergeProjects", {
-        targetProjectId,
-        sourceProjectIds: sourceIds,
-        fileMode,
-        subfolderPrefix: "merged",
-        excludeHeavyDirs,
-      });
-      setPreview(res.preview);
-    } catch (err) {
-      toast.error(String(err).slice(0, 160));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleExecute = async () => {
-    if (!targetProjectId || sourceIds.length === 0) return;
-    setBusy(true);
-    try {
-      const res = await rpc.call("mergeCloudroomProjects", {
-        targetProjectId,
-        sourceProjectIds: sourceIds,
-        fileMode,
-        subfolderPrefix: "merged",
-        excludeHeavyDirs,
-        mergeGoals,
-        afterMergeSourceAction: afterAction,
-      });
-      applySnapshot(res.snapshot);
+  const merge = async () => {
+    if (!target || !isReady || merging.busy) return;
+    let answered = true;
+    const res = await merging.run(async () => {
+      try {
+        return await rpc.call("mergeCloudroomProjects", {
+          targetProjectId: target.projectId,
+          sourceProjectIds: [source.projectId],
+          fileMode,
+          ...FILES,
+          mergeGoals: true,
+          afterMergeSourceAction: after,
+          ...(after === "delete" ? { confirmSourceNames: { [source.projectId]: typed } } : {}),
+        });
+      } catch (err) {
+        answered = err instanceof Error && "code" in err;
+        throw err;
+      }
+    });
+    if (res) {
       setResult(res.result);
-      toast.success(
+      if (merging.isOpen.current) onMerged?.(target.projectId);
+      else toast.success(ar ? arabic`صار ${from} جزءاً من ${into}.` : `${from} is part of ${into} now.`);
+    } else if (!answered) {
+      // A merge can take minutes and goes on without this window.
+      merging.tell(
         ar
-          ? `تم دمج المشاريع: ${res.result.movedThreads} محادثة و${res.result.copiedFiles} ملفاً`
-          : `Merged: ${res.result.movedThreads} chats and ${res.result.copiedFiles} files`,
+          ? arabic`انقطع الاتصال قبل وصول النتيجة، وقد يكون الدمج مستمراً. انظر إلى المشاريع بعد دقائق قبل أن تعيده.`
+          : "The connection dropped before the result arrived, and the merge may still be running. Look at your projects in a few minutes before you merge again.",
       );
-      onMerged?.(targetProjectId);
-    } catch (err) {
-      toast.error(String(err).slice(0, 160));
-    } finally {
-      setBusy(false);
     }
   };
 
-  const candidateSources = available.filter((p) => p.projectId !== targetProjectId);
+  const folderStays = source.sourcePath ? (ar ? arabic`، ويبقى مجلده على الكمبيوتر كما هو` : ", and its folder on the computer stays as it is") : "";
+  const says = (texts: readonly string[]) =>
+    texts.map((text) => (
+      <p key={text} className="cc-owner-card-note" dir={resolveTextDir(text, locale)}>
+        {text}
+      </p>
+    ));
 
-  return (
-    <div
-      className="cc-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={ar ? "دمج المشاريع" : "Merge projects"}
-      dir={dir}
-      onClick={onClose}
-    >
-      <div className="cc-modal-dialog cc-modal-dialog-wide" onClick={(e) => e.stopPropagation()}>
-        <div className="cc-row-between">
-          <h3 className="cc-section-title">
-            {ar ? "دمج المشاريع (المحادثات والملفات والمهام)" : "Merge projects (chats, files & tasks)"}
-          </h3>
-          <button
-            type="button"
-            className="cc-btn cc-btn-sm cc-lightbox-close"
-            onClick={onClose}
-          >
-            {ar ? "إغلاق" : "Close"}
-          </button>
-        </div>
-
-        {result ? (
-          <div className="cc-modal-form">
-            <div className="cc-merge-summary-grid">
-              <div className="cc-merge-stat">
-                <span className="cc-item-notes">{ar ? "المحادثات المنقولة" : "Moved chats"}</span>
-                <strong className="cc-card-title cc-ltr-num">{result.movedThreads}</strong>
-              </div>
-              <div className="cc-merge-stat">
-                <span className="cc-item-notes">{ar ? "الملفات المنسوخة" : "Copied files"}</span>
-                <strong className="cc-card-title cc-ltr-num">{result.copiedFiles}</strong>
-              </div>
-              <div className="cc-merge-stat">
-                <span className="cc-item-notes">{ar ? "الحجم المنسوخ" : "Copied size"}</span>
-                <strong className="cc-card-title cc-ltr-num">{formatBytes(result.copiedBytes)}</strong>
-              </div>
-              <div className="cc-merge-stat">
-                <span className="cc-item-notes">{ar ? "المهام المنقولة" : "Moved tasks"}</span>
-                <strong className="cc-card-title cc-ltr-num">{result.movedTasks}</strong>
-              </div>
-            </div>
-            {result.renamedConflicts.length > 0 ? (
-              <div className="cc-field-group">
-                <span className="cc-label">
-                  {ar
-                    ? `ملفات حُفظت بأسماء منفصلة لتجنب الكتابة الفوقية (${result.renamedConflicts.length}):`
-                    : `Renamed conflict files (${result.renamedConflicts.length}):`}
-                </span>
-                <p className="cc-item-notes" dir="ltr">
-                  {result.renamedConflicts.slice(0, 8).join(", ")}
-                  {result.renamedConflicts.length > 8 ? "..." : ""}
-                </p>
-              </div>
-            ) : null}
-            {result.warnings.length > 0 ? (
-              <div className="cc-merge-warnings">
-                {result.warnings.map((w, i) => (
-                  <p key={i} className="cc-item-notes" dir="auto">{w}</p>
-                ))}
-              </div>
-            ) : null}
-            <p className="cc-item-notes">
-              {ar
-                ? "ملاحظة أمان: تم الإبقاء على مجلدات المشاريع المصدر الأصلية على القرص دون حذف."
-                : "Safety note: Original source directories on disk were kept untouched."}
-            </p>
-            <div className="cc-modal-actions">
-              <button type="button" className="cc-btn cc-btn-primary" onClick={onClose}>
-                {ar ? "تم" : "Done"}
-              </button>
-            </div>
+  if (result) {
+    const outcome = result.sourceOutcomes[0]?.outcome;
+    return (
+      <ProjectWindow heading={ar ? arabic`صار ${from} جزءاً من ${into}` : `${from} is part of ${into} now`} locale={locale} onClose={onClose} onSubmit={onClose}>
+        <p className="cc-work-text">
+          {outcome === "deleted"
+            ? ar ? arabic`حُذف ${from}${folderStays}.` : `${from} is deleted${folderStays}.`
+            : outcome === "hidden"
+              ? ar ? arabic`خرج ${from} من قائمتك وتوقف عمله، وتجده في المشاريع المخفية.` : `${from} has left your list and its work is paused. You find it among the hidden projects.`
+              : ar ? arabic`بقي ${from} في قائمتك.` : `${from} is still in your list.`}
+        </p>
+        <p className="cc-owner-card-note">
+          {ar
+            ? arabic`المحادثات التي انتقلت: ${result.movedThreads}. الأعمال: ${result.movedTasks}. الملفات التي نُسخت: ${result.copiedFiles}.`
+            : `Chats moved: ${result.movedThreads}. Work moved: ${result.movedTasks}. Files copied: ${result.copiedFiles}.`}
+        </p>
+        {result.renamedConflicts.length > 0 ? (
+          <div className="cc-field-group">
+            <span className="cc-form-label">{ar ? arabic`حُفظت بأسماء جديدة، ولم يُستبدل شيء` : "Saved under new names, and nothing was replaced"}</span>
+            <bdi dir="ltr" className="cc-owner-card-note">
+              {result.renamedConflicts.slice(0, 8).join(", ")}
+              {result.renamedConflicts.length > 8 ? "…" : ""}
+            </bdi>
           </div>
-        ) : !preview ? (
-          <div className="cc-modal-form">
-            <div className="cc-field-group">
-              <label htmlFor="cc-merge-target" className="cc-label">
-                {ar ? "المشروع الهدف (الذي سيبقى ويستقبل الدمج)" : "Target project (receives everything)"}
-              </label>
-              <select
-                id="cc-merge-target"
-                className="cc-select"
-                value={targetProjectId}
-                onChange={(e) => handleTargetChange(e.target.value)}
-              >
-                {available.map((p) => (
-                  <option key={p.projectId} value={p.projectId}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+        ) : null}
+        {says(result.warnings)}
+        <button type="submit" className="cc-answer-btn cc-answer-main">
+          {ar ? arabic`تم` : "Done"}
+        </button>
+      </ProjectWindow>
+    );
+  }
 
-            <div className="cc-field-group">
-              <span className="cc-label">
-                {ar
-                  ? `المشاريع المصدر (المراد دمجها داخل الهدف — ${sourceIds.length} محدد)`
-                  : `Source projects to merge in (${sourceIds.length} selected)`}
-              </span>
-              {candidateSources.length === 0 ? (
-                <p className="cc-item-notes">
-                  {ar ? "تحتاج إلى مشروعين على الأقل لتنفيذ الدمج." : "You need at least two projects to merge."}
-                </p>
-              ) : (
-                <div className="cc-merge-source-list">
-                  {candidateSources.map((p) => {
-                    const checked = sourceIds.includes(p.projectId);
-                    return (
-                      <label key={p.projectId} className="cc-checkbox-row cc-merge-source-row">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleSource(p.projectId)}
-                        />
-                        <span className="cc-ref-file-text">
-                          <span className="cc-card-title" dir="auto">{p.name}</span>
-                          {p.sourcePath ? (
-                            <span className="cc-item-notes cc-ltr-num" dir="ltr">
-                              {p.sourcePath}
-                            </span>
-                          ) : null}
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div className="cc-field-group">
-              <span className="cc-label">{ar ? "طريقة دمج المجلدات والملفات" : "Folder & file merge mode"}</span>
-              <label className="cc-checkbox-row">
-                <input
-                  type="radio"
-                  name="cc-merge-file-mode"
-                  checked={fileMode === "subfolder"}
-                  onChange={() => {
-                    setFileMode("subfolder");
-                    setPreview(null);
-                  }}
-                />
-                <span>
-                  {ar ? (
-                    <>
-                      مجلد فرعي آمن: <code className="cc-ltr-num">merged/&lt;name&gt;</code> (موصى به)
-                    </>
-                  ) : (
-                    <>
-                      Safe subfolder: <code className="cc-ltr-num">merged/&lt;name&gt;</code> (Recommended)
-                    </>
-                  )}
-                </span>
-              </label>
-              <label className="cc-checkbox-row">
-                <input
-                  type="radio"
-                  name="cc-merge-file-mode"
-                  checked={fileMode === "root"}
-                  onChange={() => {
-                    setFileMode("root");
-                    setPreview(null);
-                  }}
-                />
-                <span>
-                  {ar
-                    ? "دمج في جذر المشروع الهدف مع حفظ الملفات المتعارضة بأسماء منفصلة"
-                    : "Merge into target root (renaming conflicting files without overwriting)"}
-                </span>
-              </label>
-            </div>
-
-            <div className="cc-field-group">
-              <label className="cc-checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={excludeHeavyDirs}
-                  onChange={(e) => {
-                    setExcludeHeavyDirs(e.target.checked);
-                    setPreview(null);
-                  }}
-                />
-                <span>
-                  {ar
-                    ? "استبعاد مجلدات الكاش الثقيلة (node_modules, dist, build, .venv...) مع استبعاد .git دائماً"
-                    : "Exclude heavy build/cache folders (node_modules, dist, build, .venv...) — .git always excluded"}
-                </span>
-              </label>
-              <label className="cc-checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={mergeGoals}
-                  onChange={(e) => setMergeGoals(e.target.checked)}
-                />
-                <span>
-                  {ar ? "دمج الأهداف النهائية للمشاريع المصدر داخل الهدف" : "Append source ultimate goals into target goal"}
-                </span>
-              </label>
-            </div>
-
-            <div className="cc-field-group">
-              <label htmlFor="cc-merge-after-action" className="cc-label">
-                {ar ? "إجراء بعد الدمج للمشاريع المصدر" : "After merge, for source projects"}
-              </label>
-              <select
-                id="cc-merge-after-action"
-                className="cc-select"
-                value={afterAction}
-                onChange={(e) => setAfterAction(e.target.value as MergeAfterAction)}
-              >
-                <option value="hide">
-                  {ar ? "إخفاء المشروع المصدر بأمان (موصى به)" : "Hide source project safely (Recommended)"}
-                </option>
-                <option value="delete">
-                  {ar ? "حذف سجل المشروع المصدر من Cloudroom (الملفات تبقى على القرص)" : "Delete source project record (disk folder kept)"}
-                </option>
-                <option value="keep">
-                  {ar ? "إبقاؤه ظاهراً كما هو" : "Keep source project visible"}
-                </option>
-              </select>
-            </div>
-
-            <div className="cc-modal-actions">
-              <button type="button" className="cc-btn" onClick={onClose}>
-                {ar ? "إلغاء" : "Cancel"}
+  if (!target) {
+    return (
+      <ProjectWindow heading={ar ? arabic`مع أي مشروع تدمج ${from}؟` : `Which project do you merge ${from} with?`} locale={locale} onClose={onClose} onSubmit={() => undefined}>
+        {others.length > 0 ? (
+          <div className="cc-answers">
+            {others.map((project) => (
+              <button key={project.projectId} type="button" className="cc-answer-btn cc-tick-btn" onClick={() => void look(project, "subfolder")}>
+                <ProjectAvatar projectId={project.projectId} name={project.name} size="sm" />
+                <bdi>{project.name}</bdi>
               </button>
-              <button
-                type="button"
-                className="cc-btn cc-btn-primary"
-                disabled={busy || !targetProjectId || sourceIds.length === 0}
-                onClick={() => void handlePreview()}
-              >
-                {busy
-                  ? ar ? "جاري الفحص..." : "Scanning..."
-                  : ar ? "معاينة الدمج" : "Preview merge"}
-              </button>
-            </div>
+            ))}
           </div>
         ) : (
-          <div className="cc-modal-form">
-            <p className="cc-item-notes" dir={dir}>
-              {ar ? (
-                <>
-                  سيتم دمج <span className="cc-ltr-num">{preview.sources.length}</span> مشروع في{" "}
-                  <strong dir="auto">{preview.targetName}</strong> بأمان دون حذف مجلدات المصدر الأصلية من القرص.
-                </>
-              ) : (
-                `Merging ${preview.sources.length} project(s) into ${preview.targetName} safely without deleting original source folders.`
-              )}
-            </p>
+          <p className="cc-work-text">{ar ? arabic`ليس عندك مشروع آخر تدمجه معه.` : "You have no other project to merge it with."}</p>
+        )}
+      </ProjectWindow>
+    );
+  }
 
-            <div className="cc-merge-summary-grid">
-              <div className="cc-merge-stat">
-                <span className="cc-item-notes">{ar ? "محادثات ستُنقل" : "Chats to move"}</span>
-                <strong className="cc-card-title cc-ltr-num">{preview.totals.threads}</strong>
-              </div>
-              <div className="cc-merge-stat">
-                <span className="cc-item-notes">{ar ? "ملفات ستُنسخ" : "Files to copy"}</span>
-                <strong className="cc-card-title cc-ltr-num">{preview.totals.files}</strong>
-              </div>
-              <div className="cc-merge-stat">
-                <span className="cc-item-notes">{ar ? "الحجم التقريبي" : "Total size"}</span>
-                <strong className="cc-card-title cc-ltr-num">{formatBytes(preview.totals.totalBytes)}</strong>
-              </div>
-              <div className="cc-merge-stat">
-                <span className="cc-item-notes">{ar ? "مهام / معالم" : "Tasks / milestones"}</span>
-                <strong className="cc-card-title cc-ltr-num">
-                  {preview.totals.tasks}/{preview.totals.milestones}
-                </strong>
-              </div>
+  return (
+    <ProjectWindow
+      heading={ar ? arabic`هل تدمج ${from} مع ${into}؟` : `Merge ${from} with ${into}?`}
+      locale={locale}
+      onClose={onClose}
+      closeDisabled={merging.busy}
+      onSubmit={() => void merge()}
+    >
+      {facts ? (
+        <>
+          <p className="cc-work-text">
+            {ar
+              ? arabic`تنتقل محادثات ${from} وأعماله وهدفه إلى ${into}${facts.destinationPath ? arabic`، وتُنسخ ملفاته إلى مجلد ${into}` : ""}. `
+              : `The chats, the work and the goal of ${from} move to ${into}${facts.destinationPath ? `, and its files are copied into the folder of ${into}` : ""}. `}
+            {after === "delete"
+              ? ar ? arabic`بعدها يُحذف ${from} من Cloudroom ولا يعود${folderStays}.` : `After that ${from} is deleted from Cloudroom for good${folderStays}.`
+              : after === "keep"
+                ? ar ? arabic`ويبقى ${from} في قائمتك${folderStays}.` : `${from} stays in your list${folderStays}.`
+                : ar ? arabic`بعدها يختفي ${from} من قائمتك${folderStays}.` : `After that ${from} leaves your list${folderStays}.`}
+            {facts.activeThreadCount > 0
+              ? ar ? arabic` ما يعمل فيه الآن يتوقف، ثم يبدأ من جديد في ${into}.` : ` What is running in it now stops, and starts again in ${into}.`
+              : null}
+          </p>
+          <Fold label={(ar ? arabic`خيارات أخرى وملاحظات` : "More choices and notes") + (notes.length > 0 ? ` (${notes.length})` : "")}>
+            {says(notes)}
+            <div className="cc-field-group">
+              <span className="cc-form-label">{ar ? arabic`ماذا يحدث لـ${from} بعدها` : `What happens to ${from} after that`}</span>
+              <ChoiceRows
+                label={ar ? arabic`ماذا يحدث لـ${from} بعدها` : `What happens to ${from} after that`}
+                value={after}
+                save={async (next) => setWanted(next)}
+                options={[
+                  { value: "hide", title: ar ? arabic`يختفي من قائمتك` : "It leaves your list", note: ar ? arabic`تجده في المشاريع المخفية متى أردته.` : "You find it among the hidden projects whenever you want it." },
+                  { value: "keep", title: ar ? arabic`يبقى في قائمتك` : "It stays in your list", note: ar ? arabic`دون محادثاته وأعماله.` : "Without its chats and its work." },
+                  {
+                    value: "delete",
+                    title: ar ? arabic`يُحذف ولا يعود` : "It is deleted for good",
+                    note: facts.canBeDeleted
+                      ? ar ? arabic`بعد أن تنتقل محادثاته كلها. إن بقي شيء منها، يختفي ولا يُحذف.` : "Once all its chats have moved. If any is left, it is hidden and not deleted."
+                      : ar ? arabic`لا يمكن الآن، والسبب في الملاحظات.` : "Not possible now. The notes say why.",
+                    disabled: !facts.canBeDeleted,
+                  },
+                ]}
+              />
             </div>
-
-            <div className="cc-ref-file-list">
-              {preview.sources.map((s) => (
-                <div key={s.projectId} className="cc-ref-file-card">
-                  <div className="cc-ref-file-text">
-                    <strong className="cc-card-title" dir="auto">{s.name}</strong>
-                    <span className="cc-item-notes">
-                      {ar ? (
-                        <>
-                          محادثات: <span className="cc-ltr-num">{s.threadCount}</span> · ملفات:{" "}
-                          <span className="cc-ltr-num">{s.fileCount}</span> · مهام:{" "}
-                          <span className="cc-ltr-num">{s.taskCount}</span>
-                          {s.conflictCount > 0 ? (
-                            <>
-                              {" "}· تعارضات أسماء: <span className="cc-ltr-num">{s.conflictCount}</span>
-                            </>
-                          ) : null}
-                        </>
-                      ) : (
-                        `Chats: ${s.threadCount} · Files: ${s.fileCount} · Tasks: ${s.taskCount}${s.conflictCount > 0 ? ` · Conflicts: ${s.conflictCount}` : ""}`
-                      )}
-                    </span>
-                    {s.destinationPath ? (
-                      <span className="cc-item-notes cc-ltr-num" dir="ltr">
-                        {s.destinationPath}
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {preview.warnings.length > 0 ? (
-              <div className="cc-merge-warnings">
-                {preview.warnings.map((w, i) => (
-                  <p key={i} className="cc-item-notes" dir="auto">{w}</p>
-                ))}
+            {facts.destinationPath ? (
+              <div className="cc-field-group">
+                <span className="cc-form-label">{ar ? arabic`أين تُنسخ ملفاته` : "Where its files are copied to"}</span>
+                <ChoiceRows
+                  label={ar ? arabic`أين تُنسخ ملفاته` : "Where its files are copied to"}
+                  value={fileMode}
+                  save={(next) => look(target, next)}
+                  options={[
+                    { value: "subfolder", title: ar ? arabic`في مجلد وحدها` : "Into a folder of their own", note: ar ? arabic`داخل مجلد ${into}.` : `Inside the folder of ${into}.` },
+                    { value: "root", title: ar ? arabic`بين ملفات ${into}` : `Among the files of ${into}`, note: ar ? arabic`إن تكرر اسم، يُحفظ الملف باسم جديد ولا يُستبدل شيء.` : "A name that is there already gets a new one, and nothing is replaced." },
+                  ]}
+                />
               </div>
             ) : null}
-
-            <div className="cc-modal-actions">
-              <button
-                type="button"
-                className="cc-btn"
-                disabled={busy}
-                onClick={() => setPreview(null)}
-              >
-                {ar ? "رجوع" : "Back"}
-              </button>
-              <button
-                type="button"
-                className="cc-btn cc-btn-primary"
-                disabled={busy}
-                onClick={() => void handleExecute()}
-              >
-                {busy
-                  ? ar ? "جاري تنفيذ الدمج..." : "Merging..."
-                  : ar ? "تأكيد وتنفيذ الدمج" : "Confirm & merge"}
-              </button>
-            </div>
-          </div>
-        )}
+          </Fold>
+          {after === "delete" ? (
+            <NamedField
+              id="cc-merge-sure"
+              label={ar ? arabic`سيُحذف نهائياً. للتأكيد، اكتب اسمه: ${from}` : `It is deleted for good. To confirm, type its name: ${from}`}
+              value={typed}
+              max={160}
+              readOnly={merging.busy}
+              locale={locale}
+              onChange={setTyped}
+            />
+          ) : null}
+        </>
+      ) : found ? (
+        says(notes)
+      ) : looking.busy ? (
+        <p className="cc-work-text" role="status">
+          {ar ? arabic`ننظر ما في ${from}…` : `Looking at what is in ${from}…`}
+        </p>
+      ) : null}
+      <Problem text={merging.problem ?? looking.problem} />
+      {merging.busy ? (
+        <p className="cc-owner-card-note" role="status">
+          {ar ? arabic`قد يستغرق هذا دقائق. إن أغلقت النافذة فالدمج مستمر.` : "This can take minutes. It goes on if you close this window."}
+        </p>
+      ) : null}
+      <div className="cc-answers cc-answers-even">
+        <button type="submit" className={`cc-answer-btn ${after === "delete" ? "cc-answer-danger" : "cc-answer-main"}`} aria-busy={merging.busy} disabled={merging.busy || !isReady}>
+          {merging.busy ? (ar ? arabic`يُدمج الآن…` : "Merging…") : after === "delete" ? (ar ? arabic`ادمجه ثم احذفه` : "Merge, then delete") : ar ? arabic`نعم، ادمجه` : "Yes, merge"}
+        </button>
+        <button type="button" className="cc-answer-btn" disabled={merging.busy} onClick={back}>
+          {ar ? arabic`رجوع` : "Back"}
+        </button>
       </div>
-    </div>
+    </ProjectWindow>
   );
 }

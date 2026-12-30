@@ -1,45 +1,37 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState, type KeyboardEvent } from "react";
+import { UrlLink } from "@cloudroom-dev/plugin-sdk/app";
+import { FIELD_LIMITS } from "../shared/field-limits";
+import { webAddress } from "../shared/web-address";
+import { CardPicture } from "./CardMedia";
+import { buildPreviewImageUrl } from "./design-preview";
+import { LimitNote } from "./LimitNote";
+import { OwnDir } from "./ui";
 import {
   hasAnySecretFieldHint,
-  isSafeUiUrl,
   resolveTextDir,
+  typedTextDir,
   type InteractionResponsePayload,
-  type InteractionUiBlock,
   type InteractionUiSpec,
 } from "../shared/ui-model";
+import { arabic } from "../shared/arabic";
 
 type GenerativeInteractionRendererProps = {
+  /** Its options and quick replies are the buttons of the card, so they are not drawn here. */
   spec: InteractionUiSpec;
   locale: "ar" | "en";
-  /** Optionally skip block types already rendered by host card chrome (e.g., comparison_matrix when NeedsYouCard shows Top-3). */
-  hiddenBlockTypes?: readonly InteractionUiBlock["type"][];
-  compact?: boolean;
   disabled?: boolean;
+  /** Checklist, parameters and form values the owner changed. Untouched sections stay absent. */
+  payload?: InteractionResponsePayload;
   onChangePayload?: (payload: InteractionResponsePayload) => void;
-  onSelectOption?: (optionId: string, label: string) => void;
-  onQuickReply?: (value: string, label: string) => void;
-  onLaunchTakeover?: (targetUrl?: string) => void;
-};
-
-const RISK_LABELS_AR: Record<string, string> = {
-  low: "منخفضة",
-  medium: "متوسطة",
-  high: "مرتفعة",
-  critical: "حرجة",
-};
-
-const RISK_LABELS_EN: Record<string, string> = {
-  low: "Low risk",
-  medium: "Medium risk",
-  high: "High risk",
-  critical: "Critical risk",
+  /** Set where the card belongs to a task whose session the owner can take over. */
+  onLaunchTakeover?: () => void;
 };
 
 const OUTCOME_LABELS_AR: Record<string, string> = {
-  tried: "جُرّب",
-  failed: "تعذّر",
-  passed: "نجح",
-  escalated: "صُعّد",
+  tried: arabic`جُرّب`,
+  failed: arabic`تعذّر`,
+  passed: arabic`نجح`,
+  escalated: arabic`صُعّد`,
 };
 
 const OUTCOME_LABELS_EN: Record<string, string> = {
@@ -49,31 +41,113 @@ const OUTCOME_LABELS_EN: Record<string, string> = {
   escalated: "Escalated",
 };
 
-function toSafeMediaSrc(item: { imagePath?: string; previewUrl?: string }): string | null {
-  if (item.previewUrl && isSafeUiUrl(item.previewUrl)) {
-    return item.previewUrl;
-  }
-  if (item.imagePath && item.imagePath.trim()) {
-    return `/api/v1/plugins/command-center/preview-image?path=${encodeURIComponent(item.imagePath.trim())}`;
-  }
-  return null;
+function pictureSource(item: {
+  imagePath?: string;
+  previewUrl?: string;
+}): { src: string; outsideHost?: string } | null {
+  const file = item.imagePath?.trim();
+  if (file) return { src: buildPreviewImageUrl(file) };
+  const outside = webAddress(item.previewUrl);
+  return outside ? { src: outside.href, outsideHost: outside.host } : null;
 }
 
 /**
+ * Arrow keys inside one radio group or one row of tabs: the focus moves and takes the selection with it.
+ * Tabs stand side by side, so up and down still scroll the page there.
+ */
+export function moveInRadioGroup(e: KeyboardEvent<HTMLElement>, ar: boolean): void {
+  const tabs = e.currentTarget.getAttribute("role") === "tablist";
+  const forward = e.key === (ar ? "ArrowLeft" : "ArrowRight") || (!tabs && e.key === "ArrowDown");
+  const back = e.key === (ar ? "ArrowRight" : "ArrowLeft") || (!tabs && e.key === "ArrowUp");
+  if (!forward && !back) return;
+  const radios = [
+    ...e.currentTarget.querySelectorAll<HTMLButtonElement>(`[role="${tabs ? "tab" : "radio"}"]:not(:disabled)`),
+  ];
+  const at = radios.indexOf(e.target as HTMLButtonElement);
+  if (at < 0) return;
+  e.preventDefault();
+  const next = radios[(at + (forward ? 1 : radios.length - 1)) % radios.length]!;
+  next.focus();
+  next.click();
+}
+
+type Picture = { id: string; label: string; caption?: string; picture: { src: string; outsideHost?: string } };
+
+/** Two pictures in one place: he looks at one and then at the other. */
+function PicturePair({ items, locale }: { items: readonly Picture[]; locale: "ar" | "en" }) {
+  const ar = locale === "ar";
+  const id = useId();
+  const [shown, setShown] = useState(0);
+  return (
+    <div className="cc-genui-visual-wrap">
+      <div
+        className="cc-genui-seg-row"
+        role="tablist"
+        aria-label={ar ? arabic`صورتان للمقارنة` : "Two pictures to compare"}
+        onKeyDown={(e) => moveInRadioGroup(e, ar)}
+      >
+        {items.map((it, idx) => (
+          <button
+            key={it.id}
+            id={`${id}-tab-${idx}`}
+            type="button"
+            role="tab"
+            aria-selected={shown === idx}
+            aria-controls={`${id}-picture-${idx}`}
+            tabIndex={shown === idx ? 0 : -1}
+            className={`cc-btn cc-genui-touch-btn${shown === idx ? " cc-btn-primary" : ""}`}
+            onClick={() => setShown(idx)}
+          >
+            {it.label}
+          </button>
+        ))}
+      </div>
+      {items.map((it, idx) => (
+        <div
+          key={it.id}
+          id={`${id}-picture-${idx}`}
+          role="tabpanel"
+          aria-labelledby={`${id}-tab-${idx}`}
+          hidden={shown !== idx}
+        >
+          <figure className="cc-genui-visual-figure">
+            <CardPicture
+              key={it.picture.src}
+              {...it.picture}
+              label={it.label}
+              className="cc-genui-visual-img"
+              locale={locale}
+            />
+            {it.caption ? (
+              <figcaption className="cc-item-notes">{it.caption}</figcaption>
+            ) : null}
+          </figure>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** An agent can write in another language than the board has. */
+const BlockTitle = ({ text, locale }: { text: string; locale: "ar" | "en" }) => (
+  <strong className="cc-genui-block-title" dir={resolveTextDir(text, locale)}>
+    {text}
+  </strong>
+);
+
+/**
  * Safe Declarative Generative UI Renderer (zero-zod, zero dangerouslySetInnerHTML).
- * - Renders 12 composable domain-adaptive blocks using native Command Center theme tokens.
  * - Double-checks SECRET_FIELD_PATTERN client-side so credentials never enter board forms.
  * - Trusted Chrome invariant: NEVER renders irreversible Approve/Reject/Apply/Undo submit buttons.
+ * - Draws a control only when the surface receives its value, so nothing on screen is a dead end.
+ *   A checklist is a list of steps there: a box that nobody reads looks as if it were asked of him.
  */
 export function GenerativeInteractionRenderer({
   spec,
   locale,
-  hiddenBlockTypes,
-  compact = false,
   disabled = false,
+  payload = {},
   onChangePayload,
-  onSelectOption,
-  onQuickReply,
   onLaunchTakeover,
 }: GenerativeInteractionRendererProps) {
   const ar = locale === "ar";
@@ -84,7 +158,7 @@ export function GenerativeInteractionRenderer({
     for (const b of spec.blocks) {
       if (b.type === "checklist_gate") {
         for (const it of b.items) {
-          out[it.id] = Boolean(it.checkedByDefault);
+          out[it.id] = false;
         }
       }
     }
@@ -115,59 +189,23 @@ export function GenerativeInteractionRenderer({
     return out;
   }, [spec.blocks]);
 
-  const [selectedOptionId, setSelectedOptionId] = useState<string | undefined>(undefined);
-  const [checklist, setChecklist] = useState<Record<string, boolean>>(initialChecklist);
-  const [parameters, setParameters] = useState<Record<string, number | boolean | string>>(initialParams);
-  const [formValues, setFormValues] = useState<Record<string, string | string[]>>(initialForm);
-  const [compareIdx, setCompareIdx] = useState<number>(0);
+  const baseId = useId();
+  const checklist = { ...initialChecklist, ...payload.checklist };
+  const parameters = { ...initialParams, ...payload.parameters };
+  const formValues = { ...initialForm, ...payload.formValues };
 
-  const emit = (patch: Partial<InteractionResponsePayload>) => {
-    if (!onChangePayload) return;
-    onChangePayload({
-      selectedOptionId,
-      checklist,
-      parameters,
-      formValues,
-      ...patch,
-    });
-  };
+  const emit = (patch: InteractionResponsePayload) => onChangePayload?.({ ...payload, ...patch });
 
-  const hiddenSet = new Set(hiddenBlockTypes ?? []);
-  const visibleBlocks = spec.blocks.filter((b) => !hiddenSet.has(b.type));
-  if (visibleBlocks.length === 0) return null;
+  if (spec.blocks.length === 0) return null;
 
   return (
     <div
-      className={compact ? "cc-genui-root cc-genui-compact" : "cc-genui-root"}
+      className="cc-genui-root"
       dir={dir}
       data-archetype={spec.archetype}
       data-generated-by={spec.generatedBy}
     >
-      {visibleBlocks.map((block, bIdx) => {
-        if (block.type === "summary_header") {
-          const sevCls =
-            block.severity === "critical"
-              ? "cc-genui-sev-critical"
-              : block.severity === "warn"
-                ? "cc-genui-sev-warn"
-                : "cc-genui-sev-info";
-          return (
-            <div key={`b_${bIdx}`} className={`cc-genui-header ${sevCls}`}>
-              <div className="cc-chip-row">
-                {block.badge ? <span className="cc-meta-chip">{block.badge}</span> : null}
-              </div>
-              <h4 className="cc-genui-title" dir={resolveTextDir(block.title, locale)}>
-                {block.title}
-              </h4>
-              {block.subtitle ? (
-                <p className="cc-genui-subtitle" dir={resolveTextDir(block.subtitle, locale)}>
-                  {block.subtitle}
-                </p>
-              ) : null}
-            </div>
-          );
-        }
-
+      {spec.blocks.map((block, bIdx) => {
         if (block.type === "callout_banner") {
           return (
             <div
@@ -193,121 +231,41 @@ export function GenerativeInteractionRenderer({
                   key={mIdx}
                   className={`cc-genui-metric cc-genui-metric-${m.tone ?? "neutral"}`}
                 >
-                  <span className="cc-genui-metric-label">{m.label}</span>
-                  <strong className="cc-genui-metric-value cc-ltr-num">{m.value}</strong>
-                  {m.hint ? <span className="cc-genui-metric-hint">{m.hint}</span> : null}
+                  <span className="cc-genui-metric-label" dir={resolveTextDir(m.label, locale)}>{m.label}</span>
+                  <strong className="cc-genui-metric-value">
+                    <bdi>{m.value}</bdi>
+                  </strong>
+                  {m.hint ? <span className="cc-genui-metric-hint" dir={resolveTextDir(m.hint, locale)}>{m.hint}</span> : null}
                 </div>
               ))}
             </div>
           );
         }
 
-        if (block.type === "comparison_matrix") {
-          return (
-            <div key={`b_${bIdx}`} className="cc-genui-compare-grid" role="radiogroup">
-              {block.options.map((opt) => {
-                const isSelected = selectedOptionId === opt.id;
-                const riskText = opt.risk
-                  ? ar
-                    ? RISK_LABELS_AR[opt.risk] ?? opt.risk
-                    : RISK_LABELS_EN[opt.risk] ?? opt.risk
-                  : null;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={isSelected}
-                    disabled={disabled}
-                    className={`cc-genui-option-card${opt.recommended ? " cc-genui-option-rec" : ""}${isSelected ? " cc-genui-option-selected" : ""}`}
-                    onClick={() => {
-                      setSelectedOptionId(opt.id);
-                      emit({ selectedOptionId: opt.id });
-                      onSelectOption?.(opt.id, opt.title);
-                    }}
-                  >
-                    <div className="cc-row-between">
-                      <span className="cc-chip-row">
-                        {opt.rank ? (
-                          <span className="cc-meta-chip cc-ltr-num">#{opt.rank}</span>
-                        ) : null}
-                        {opt.recommended ? (
-                          <span className="cc-rec-badge">
-                            {ar ? "التوصية الأفضل" : "Recommended"}
-                          </span>
-                        ) : null}
-                      </span>
-                      {riskText ? <span className="cc-meta-chip">{riskText}</span> : null}
-                    </div>
-                    <strong className="cc-genui-option-title" dir={resolveTextDir(opt.title, locale)}>
-                      {opt.title}
-                    </strong>
-                    {opt.summary ? (
-                      <p className="cc-genui-option-summary" dir={resolveTextDir(opt.summary, locale)}>
-                        {opt.summary}
-                      </p>
-                    ) : null}
-                    {opt.pros && opt.pros.length > 0 ? (
-                      <div className="cc-genui-option-meta cc-genui-pro">
-                        {opt.pros.slice(0, 2).join(" · ")}
-                      </div>
-                    ) : null}
-                    {opt.cons && opt.cons.length > 0 ? (
-                      <div className="cc-genui-option-meta cc-genui-con">
-                        {opt.cons.slice(0, 2).join(" · ")}
-                      </div>
-                    ) : null}
-                    {opt.effort ? (
-                      <span className="cc-item-notes">{opt.effort}</span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-          );
-        }
-
         if (block.type === "visual_compare") {
-          const safeItems = block.items
-            .map((it) => ({ ...it, src: toSafeMediaSrc(it) }))
-            .filter((it): it is typeof it & { src: string } => Boolean(it.src));
+          const safeItems = block.items.flatMap((it) => {
+            const picture = pictureSource(it);
+            return picture ? [{ ...it, picture }] : [];
+          });
           if (safeItems.length === 0) return null;
           if (block.mode === "before_after" && safeItems.length === 2) {
-            const activeItem = safeItems[compareIdx === 1 ? 1 : 0]!;
-            return (
-              <div key={`b_${bIdx}`} className="cc-genui-visual-wrap">
-                <div className="cc-genui-seg-row" role="tablist">
-                  {safeItems.map((it, idx) => (
-                    <button
-                      key={it.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={compareIdx === idx}
-                      className={`cc-btn cc-genui-touch-btn${compareIdx === idx ? " cc-btn-primary" : ""}`}
-                      onClick={() => setCompareIdx(idx)}
-                    >
-                      {it.label}
-                    </button>
-                  ))}
-                </div>
-                <figure className="cc-genui-visual-figure">
-                  <img src={activeItem.src} alt={activeItem.label} className="cc-genui-visual-img" />
-                  {activeItem.caption ? (
-                    <figcaption className="cc-item-notes">{activeItem.caption}</figcaption>
-                  ) : null}
-                </figure>
-              </div>
-            );
+            return <PicturePair key={`b_${bIdx}`} items={safeItems} locale={locale} />;
           }
           return (
             <div key={`b_${bIdx}`} className="cc-genui-visual-grid">
               {safeItems.map((it) => (
                 <figure key={it.id} className="cc-genui-visual-figure">
-                  <img src={it.src} alt={it.label} className="cc-genui-visual-img" />
+                  <CardPicture
+                    key={it.picture.src}
+                    {...it.picture}
+                    label={it.label}
+                    className="cc-genui-visual-img"
+                    locale={locale}
+                  />
                   <figcaption className="cc-genui-visual-cap">
                     <span>{it.label}</span>
                     {it.recommended ? (
-                      <span className="cc-rec-badge">{ar ? "موصى به" : "Best"}</span>
+                      <span className="cc-rec-badge">{ar ? arabic`اقتراحنا` : "Our suggestion"}</span>
                     ) : null}
                   </figcaption>
                 </figure>
@@ -316,12 +274,32 @@ export function GenerativeInteractionRenderer({
           );
         }
 
+        if (block.type === "checklist_gate" && !onChangePayload) {
+          return (
+            <div key={`b_${bIdx}`} className="cc-genui-checklist">
+              <BlockTitle text={block.title} locale={locale} />
+              <ol className="cc-genui-handoff-steps" dir={resolveTextDir(block.items[0]?.label ?? "", locale)}>
+                {block.items.map((it) => (
+                  <li key={it.id}>
+                    <OwnDir>{it.label}</OwnDir>
+                    {it.detail ? (
+                      <p className="cc-item-notes" dir={resolveTextDir(it.detail, locale)}>
+                        {it.detail}
+                      </p>
+                    ) : null}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          );
+        }
+
         if (block.type === "checklist_gate") {
           const doneCount = block.items.filter((it) => Boolean(checklist[it.id])).length;
           return (
-            <div key={`b_${bIdx}`} className="cc-genui-checklist" role="group" aria-label={block.title}>
+            <div key={`b_${bIdx}`} className="cc-genui-checklist" role="group" aria-label={block.title} dir={resolveTextDir(block.title, locale)}>
               <div className="cc-genui-block-head">
-                <strong className="cc-genui-block-title">{block.title}</strong>
+                <BlockTitle text={block.title} locale={locale} />
                 <span className="cc-meta-chip cc-ltr-num">
                   {doneCount}/{block.items.length}
                 </span>
@@ -332,6 +310,7 @@ export function GenerativeInteractionRenderer({
                   return (
                     <label
                       key={it.id}
+                      dir={resolveTextDir(it.label, locale)}
                       className={`cc-genui-check-row${checked ? " cc-genui-check-done" : ""}`}
                     >
                       <input
@@ -339,13 +318,11 @@ export function GenerativeInteractionRenderer({
                         checked={checked}
                         disabled={disabled}
                         onChange={(e) => {
-                          const next = { ...checklist, [it.id]: e.target.checked };
-                          setChecklist(next);
-                          emit({ checklist: next });
+                          emit({ checklist: { ...checklist, [it.id]: e.target.checked } });
                         }}
                       />
                       <span className="cc-genui-check-copy">
-                        <strong dir={resolveTextDir(it.label, locale)}>{it.label}</strong>
+                        <strong>{it.label}</strong>
                         {it.detail ? (
                           <span className="cc-item-notes" dir={resolveTextDir(it.detail, locale)}>
                             {it.detail}
@@ -361,14 +338,16 @@ export function GenerativeInteractionRenderer({
         }
 
         if (block.type === "parameter_controls") {
+          if (!onChangePayload) return null;
           return (
             <div key={`b_${bIdx}`} className="cc-genui-params">
-              {block.title ? <strong className="cc-genui-block-title">{block.title}</strong> : null}
+              {block.title ? <BlockTitle text={block.title} locale={locale} /> : null}
               <div className="cc-genui-params-list">
                 {block.controls.map((ctrl) => {
                   const val = parameters[ctrl.id] ?? ctrl.defaultValue;
                   if (ctrl.kind === "toggle") {
                     const checked = Boolean(val);
+                    const state = checked ? (ar ? arabic`مفعّل` : "On") : ar ? arabic`معطّل` : "Off";
                     return (
                       <div key={ctrl.id} className="cc-genui-param-row">
                         <span>{ctrl.label}</span>
@@ -376,15 +355,14 @@ export function GenerativeInteractionRenderer({
                           type="button"
                           role="switch"
                           aria-checked={checked}
+                          aria-label={`${ctrl.label}: ${state}`}
                           disabled={disabled}
                           className={`cc-btn cc-genui-touch-btn${checked ? " cc-btn-primary" : ""}`}
                           onClick={() => {
-                            const next = { ...parameters, [ctrl.id]: !checked };
-                            setParameters(next);
-                            emit({ parameters: next });
+                            emit({ parameters: { ...parameters, [ctrl.id]: !checked } });
                           }}
                         >
-                          {checked ? (ar ? "مفعّل" : "On") : ar ? "معطّل" : "Off"}
+                          {state}
                         </button>
                       </div>
                     );
@@ -392,23 +370,26 @@ export function GenerativeInteractionRenderer({
                   if (ctrl.kind === "segmented" && ctrl.options?.length) {
                     return (
                       <div key={ctrl.id} className="cc-genui-param-stack">
-                        <span className="cc-label">{ctrl.label}</span>
-                        <div className="cc-genui-seg-row" role="radiogroup">
-                          {ctrl.options.map((opt) => {
+                        <span className="cc-label"><bdi>{ctrl.label}</bdi></span>
+                        <div
+                          className="cc-genui-seg-row"
+                          role="radiogroup"
+                          aria-label={ctrl.label}
+                          onKeyDown={(e) => moveInRadioGroup(e, ar)}
+                        >
+                          {ctrl.options.map((opt, optIdx, all) => {
                             const active = String(val) === opt.value;
+                            const isStop = all.some((o) => String(val) === o.value) ? active : optIdx === 0;
                             return (
                               <button
                                 key={opt.value}
                                 type="button"
                                 role="radio"
                                 aria-checked={active}
+                                tabIndex={isStop ? 0 : -1}
                                 disabled={disabled}
                                 className={`cc-btn cc-genui-touch-btn${active ? " cc-btn-primary" : ""}`}
-                                onClick={() => {
-                                  const next = { ...parameters, [ctrl.id]: opt.value };
-                                  setParameters(next);
-                                  emit({ parameters: next });
-                                }}
+                                onClick={() => emit({ parameters: { ...parameters, [ctrl.id]: opt.value } })}
                               >
                                 {opt.label}
                               </button>
@@ -422,10 +403,13 @@ export function GenerativeInteractionRenderer({
                   return (
                     <label key={ctrl.id} className="cc-genui-param-stack">
                       <span className="cc-row-between">
-                        <span className="cc-label">{ctrl.label}</span>
-                        <strong className="cc-ltr-num">
-                          {numVal}
-                          {ctrl.unit ?? ""}
+                        <span className="cc-label"><bdi>{ctrl.label}</bdi></span>
+                        <strong>
+                          <bdi>
+                            {numVal}
+                            {/* "20 دولار", but "20%". */}
+                            {(ctrl.unit ?? "").trim().replace(/^(?=\p{L})/u, " ")}
+                          </bdi>
                         </strong>
                       </span>
                       <input
@@ -439,9 +423,7 @@ export function GenerativeInteractionRenderer({
                         onChange={(e) => {
                           const parsed = Number(e.target.value);
                           if (!Number.isFinite(parsed)) return;
-                          const next = { ...parameters, [ctrl.id]: parsed };
-                          setParameters(next);
-                          emit({ parameters: next });
+                          emit({ parameters: { ...parameters, [ctrl.id]: parsed } });
                         }}
                       />
                     </label>
@@ -454,10 +436,10 @@ export function GenerativeInteractionRenderer({
 
         if (block.type === "structured_form") {
           const safeFields = block.fields.filter((f) => !hasAnySecretFieldHint(f.label, f.id));
-          if (safeFields.length === 0) return null;
+          if (safeFields.length === 0 || !onChangePayload) return null;
           return (
             <div key={`b_${bIdx}`} className="cc-genui-form">
-              {block.title ? <strong className="cc-genui-block-title">{block.title}</strong> : null}
+              {block.title ? <BlockTitle text={block.title} locale={locale} /> : null}
               <div className="cc-genui-form-fields">
                 {safeFields.map((f) => {
                   const raw = formValues[f.id] ?? "";
@@ -465,38 +447,32 @@ export function GenerativeInteractionRenderer({
                   if (f.kind === "textarea") {
                     return (
                       <label key={f.id} className="cc-genui-field">
-                        <span className="cc-label">{f.label}</span>
+                        <span className="cc-label"><bdi>{f.label}</bdi></span>
                         <textarea
                           className="cc-input cc-genui-textarea"
-                          dir={resolveTextDir(strVal || f.label, locale)}
+                          dir={typedTextDir(strVal || f.label, locale)}
                           placeholder={f.placeholder}
                           disabled={disabled}
                           value={strVal}
                           rows={3}
-                          onChange={(e) => {
-                            const next = { ...formValues, [f.id]: e.target.value };
-                            setFormValues(next);
-                            emit({ formValues: next });
-                          }}
+                          maxLength={FIELD_LIMITS.cardField}
+                          onChange={(e) => emit({ formValues: { ...formValues, [f.id]: e.target.value } })}
                         />
+                        <LimitNote value={strVal} max={FIELD_LIMITS.cardField} ar={ar} />
                       </label>
                     );
                   }
                   if (f.kind === "select" && f.options?.length) {
                     return (
                       <label key={f.id} className="cc-genui-field">
-                        <span className="cc-label">{f.label}</span>
+                        <span className="cc-label"><bdi>{f.label}</bdi></span>
                         <select
                           className="cc-input cc-genui-touch-btn"
                           disabled={disabled}
                           value={strVal}
-                          onChange={(e) => {
-                            const next = { ...formValues, [f.id]: e.target.value };
-                            setFormValues(next);
-                            emit({ formValues: next });
-                          }}
+                          onChange={(e) => emit({ formValues: { ...formValues, [f.id]: e.target.value } })}
                         >
-                          <option value="">{ar ? "اختر..." : "Choose..."}</option>
+                          <option value="">{ar ? arabic`اختر...` : "Choose..."}</option>
                           {f.options.map((opt) => (
                             <option key={opt} value={opt}>
                               {opt}
@@ -510,8 +486,8 @@ export function GenerativeInteractionRenderer({
                     const arrVal = Array.isArray(raw) ? raw : [];
                     return (
                       <div key={f.id} className="cc-genui-field">
-                        <span className="cc-label">{f.label}</span>
-                        <div className="cc-chip-row">
+                        <span className="cc-label"><bdi>{f.label}</bdi></span>
+                        <div className="cc-chip-row" role="group" aria-label={f.label}>
                           {f.options.map((opt) => {
                             const active = arrVal.includes(opt);
                             return (
@@ -525,9 +501,7 @@ export function GenerativeInteractionRenderer({
                                   const nextArr = active
                                     ? arrVal.filter((v) => v !== opt)
                                     : [...arrVal, opt];
-                                  const next = { ...formValues, [f.id]: nextArr };
-                                  setFormValues(next);
-                                  emit({ formValues: next });
+                                  emit({ formValues: { ...formValues, [f.id]: nextArr } });
                                 }}
                               >
                                 {opt}
@@ -540,20 +514,18 @@ export function GenerativeInteractionRenderer({
                   }
                   return (
                     <label key={f.id} className="cc-genui-field">
-                      <span className="cc-label">{f.label}</span>
+                      <span className="cc-label"><bdi>{f.label}</bdi></span>
                       <input
                         type={f.kind === "date" ? "date" : "text"}
                         className="cc-input cc-genui-touch-btn"
-                        dir={f.kind === "date" ? "ltr" : resolveTextDir(strVal || f.label, locale)}
+                        dir={f.kind === "date" ? "ltr" : typedTextDir(strVal || f.label, locale)}
                         placeholder={f.placeholder}
                         disabled={disabled}
                         value={strVal}
-                        onChange={(e) => {
-                          const next = { ...formValues, [f.id]: e.target.value };
-                          setFormValues(next);
-                          emit({ formValues: next });
-                        }}
+                        maxLength={FIELD_LIMITS.cardField}
+                        onChange={(e) => emit({ formValues: { ...formValues, [f.id]: e.target.value } })}
                       />
+                      <LimitNote value={strVal} max={FIELD_LIMITS.cardField} ar={ar} />
                     </label>
                   );
                 })}
@@ -563,35 +535,42 @@ export function GenerativeInteractionRenderer({
         }
 
         if (block.type === "secure_handoff_action") {
+          const page = webAddress(block.targetUrl);
+          const hostId = `${baseId}-host-${bIdx}`;
           return (
             <div key={`b_${bIdx}`} className="cc-genui-handoff">
-              <strong className="cc-genui-block-title">{block.title}</strong>
-              <ol className="cc-genui-handoff-steps">
+              <BlockTitle text={block.title} locale={locale} />
+              <ol className="cc-genui-handoff-steps" dir={resolveTextDir(block.instructions[0] ?? "", locale)}>
                 {block.instructions.map((step, sIdx) => (
-                  <li key={sIdx} dir={resolveTextDir(step, locale)}>
-                    {step}
+                  <li key={sIdx}>
+                    <OwnDir>{step}</OwnDir>
                   </li>
                 ))}
               </ol>
               <div className="cc-row-actions">
-                {block.targetUrl && isSafeUiUrl(block.targetUrl) ? (
-                  <a
-                    href={block.targetUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="cc-btn cc-genui-touch-btn cc-wrap-url"
-                  >
-                    {ar ? "فتح الرابط الرسمي" : "Open official page"}
-                  </a>
+                {page ? (
+                  <>
+                    <UrlLink
+                      href={page.href}
+                      className="cc-btn cc-genui-touch-btn"
+                      aria-describedby={hostId}
+                    >
+                      {ar ? arabic`فتح الصفحة` : "Open page"}
+                    </UrlLink>
+                    <bdi id={hostId} dir="ltr" className="cc-item-notes cc-wrap-url">
+                      {page.host}
+                    </bdi>
+                  </>
                 ) : null}
                 {onLaunchTakeover ? (
                   <button
                     type="button"
                     disabled={disabled}
-                    className="cc-btn cc-btn-primary cc-genui-touch-btn"
-                    onClick={() => onLaunchTakeover(block.targetUrl)}
+                    // A card has one prominent button, and that is its answer.
+                    className="cc-btn cc-genui-touch-btn"
+                    onClick={onLaunchTakeover}
                   >
-                    {ar ? "فتح جلسة التحكم الآمن" : "Open Live Takeover"}
+                    {ar ? arabic`سأقوم بهذه الخطوة بنفسي` : "I'll do this step myself"}
                   </button>
                 ) : null}
               </div>
@@ -603,12 +582,13 @@ export function GenerativeInteractionRenderer({
           return (
             <div key={`b_${bIdx}`} className="cc-genui-code-wrap">
               <div className="cc-row-between">
-                <strong className="cc-genui-block-title">{block.title}</strong>
+                <BlockTitle text={block.title} locale={locale} />
                 {block.filePath ? (
                   <span className="cc-meta-chip cc-ltr-num cc-wrap-url">{block.filePath}</span>
                 ) : null}
               </div>
-              <pre className="cc-genui-code-pre" dir="ltr">
+              {/* The keys scroll it, as a finger does. */}
+              <pre className="cc-genui-code-pre" dir="ltr" role="group" aria-label={block.title} tabIndex={0}>
                 {block.snippet}
               </pre>
             </div>
@@ -618,7 +598,7 @@ export function GenerativeInteractionRenderer({
         if (block.type === "step_timeline") {
           return (
             <div key={`b_${bIdx}`} className="cc-genui-timeline">
-              {block.title ? <strong className="cc-genui-block-title">{block.title}</strong> : null}
+              {block.title ? <BlockTitle text={block.title} locale={locale} /> : null}
               <ol className="cc-genui-timeline-list">
                 {block.steps.map((st, sIdx) => (
                   <li key={sIdx} className={`cc-genui-timeline-item cc-genui-outcome-${st.outcome}`}>
@@ -637,30 +617,6 @@ export function GenerativeInteractionRenderer({
                   </li>
                 ))}
               </ol>
-            </div>
-          );
-        }
-
-        if (block.type === "quick_reply_chips") {
-          return (
-            <div key={`b_${bIdx}`} className="cc-genui-quick-wrap">
-              {block.prompt ? <span className="cc-label">{block.prompt}</span> : null}
-              <div className="cc-chip-row">
-                {block.chips.map((chip) => (
-                  <button
-                    key={chip.id}
-                    type="button"
-                    disabled={disabled}
-                    className={`cc-btn cc-genui-touch-btn${chip.tone === "primary" ? " cc-btn-primary" : ""}`}
-                    onClick={() => {
-                      emit({ quickReply: chip.value });
-                      onQuickReply?.(chip.value, chip.label);
-                    }}
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
             </div>
           );
         }

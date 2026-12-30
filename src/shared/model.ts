@@ -3,9 +3,13 @@ import {
   HUMAN_ONLY_REASONS,
   type HumanOnlyReason,
 } from "./human-policy";
+import { OWNER_GATE_CATEGORIES } from "./governance-policy";
+import { OWNER_ANSWER_INTENTS } from "./owner-answer-intent";
+import { OWNER_MEANINGS } from "./owner-meaning";
 import {
   AGENT_MESSAGE_KINDS,
   ALL_PROJECTS_GM_MODES,
+  AUTO_MODEL_PLAN_MODES,
   APPROVAL_SOURCES,
   AUTO_APPROVE_RISK_CAPS,
   AUTONOMY_MODES,
@@ -19,6 +23,7 @@ import {
   DEFAULT_ALL_PROJECTS_GM_DEFAULT,
   DEFAULT_MAX_CONCURRENT_SWARMS,
   DEFAULT_SMART_HARNESS_POLICY,
+  MAX_CATALOG_MODELS,
   MAX_CONCURRENT_SWARMS_CAP,
   ESCALATION_LEVELS,
   ESCALATION_RESOLVERS,
@@ -29,15 +34,23 @@ import {
   LESSON_TRIGGER_KINDS,
   MERGE_POLICIES,
   MERGE_QUEUE_STATUSES,
+  TASK_MERGE_STATUSES,
   MILESTONE_STATUSES,
+  MODEL_CHOICE_MAX,
+  MODEL_KEY_MAX,
+  MODEL_ORDERS,
+  MODEL_LIST_PROBLEMS,
   MODEL_MODES,
-  OWNER_DIRECTIVE_ACTION_KINDS,
+  MODEL_OFFERS,
+  MORNING_CHECK_STATES,
   OWNER_KINDS,
   PENDING_INTERACTION_CATEGORIES,
   POOL_STRATEGIES,
+  PRIORITY_ORDER_MAX,
   PROJECT_GM_MODES,
   PROJECT_REFERENCE_KINDS,
   PROJECT_SEAT_MODES,
+  PROJECT_PAUSE_REASONS,
   PROJECT_STATUSES,
   PROVIDER_HEALTH_STATUSES,
   PROVIDER_PACING_REGIMES,
@@ -51,9 +64,14 @@ import {
   SUBTASK_STATUSES,
   TAKEOVER_KINDS,
   TAKEOVER_STATUSES,
+  PAGE_PROBLEMS,
+  SAFETY_PROBLEMS,
+  SAFETY_STORES,
   TASK_STAGES,
+  TASK_START_WAIT_CODES,
   THREAD_VISIBILITIES,
   computeProjectProgress,
+  helperChatCommand,
   type AgentSeat,
   type BoardSnapshot,
   type EscalationItem,
@@ -80,6 +98,7 @@ export const researchSolutionSchema = z
     confidence: z.number().int().min(0).max(100).default(80),
     executionPlan: z.string().min(1).max(1200),
     recommended: z.boolean().default(false),
+    intent: z.enum(OWNER_ANSWER_INTENTS).optional(),
   })
   .strict();
 
@@ -92,55 +111,47 @@ export const escalationAttemptSchema = z
   })
   .strict();
 
-export const ownerDirectiveSchema = z
-  .object({
-    id: z.string().min(1).max(120),
-    projectId: z.string().max(160).nullable().default(null),
-    taskId: z.string().max(120).nullable().default(null),
-    sourceKind: z.string().min(1).max(60),
-    sourceId: z.string().max(160).nullable().default(null),
-    actionKind: z.enum(OWNER_DIRECTIVE_ACTION_KINDS),
-    summary: z.string().max(300),
-    details: z.string().max(1200).default(""),
-    supersedesPrior: z.boolean().default(true),
-    undone: z.boolean().default(false),
-    createdAt: z.number().finite(),
-  })
-  .strict();
-
 import {
   INTERACTION_ARCHETYPES,
   hasAnySecretFieldHint,
-  isSafeUiUrl,
-  type InteractionResponsePayload,
   type InteractionUiBlock,
   type InteractionUiSpec,
 } from "./generative-ui-model";
+import { PRESSED_SETTINGS } from "./common-choice";
+import { wholeEntries } from "./cut-text";
+import { AGENT_LIMITS, FIELD_LIMITS } from "./field-limits";
+import { HELD_ACTION_KINDS, HELD_ACTION_STATES } from "./held-action";
+import { MOST_ORDER_WORK } from "./owner-order";
+import { WHO_DECIDES_RULE } from "./owner-gates";
+import { webAddress } from "./web-address";
+
+/** A step, a control or a field in an answer: its words on the card, then its id. */
+const answeredControlSchema = z.string().max(300);
 
 export const interactionResponsePayloadSchema = z
   .object({
     selectedOptionId: z.string().max(120).optional(),
     checklist: z
-      .record(z.string().max(120), z.boolean())
-      .refine((o) => Object.keys(o).length <= 24, "Too many checklist entries")
+      .record(answeredControlSchema, z.boolean())
+      .refine((o) => Object.keys(o).length <= 24, "Too many checklist entries, at most 24")
       .optional(),
     parameters: z
-      .record(z.string().max(120), z.union([z.number().finite(), z.boolean(), z.string().max(240)]))
-      .refine((o) => Object.keys(o).length <= 16, "Too many parameter entries")
+      .record(answeredControlSchema, z.union([z.number().finite(), z.boolean(), z.string().max(240)]))
+      .refine((o) => Object.keys(o).length <= 16, "Too many parameter entries, at most 16")
       .optional(),
     formValues: z
-      .record(z.string().max(120), z.union([z.string().max(1000), z.array(z.string().max(200)).max(16)]))
-      .refine((o) => Object.keys(o).length <= 16, "Too many form entries")
+      .record(answeredControlSchema, z.union([z.string().max(FIELD_LIMITS.cardField), z.array(z.string().max(200)).max(16)]))
+      .refine((o) => Object.keys(o).length <= 16, "Too many form entries, at most 16")
       .optional(),
     quickReply: z.string().max(600).optional(),
     customNote: z.string().max(1200).optional(),
   })
   .strict();
 
-const safeUiUrlString = z
+const publicAddressString = z
   .string()
   .max(1000)
-  .refine((u) => isSafeUiUrl(u), { message: "Unsafe URL scheme" });
+  .refine((u) => webAddress(u) !== null, { message: "must be the https address of a public website" });
 
 const interactionUiBlockSchema = z.discriminatedUnion("type", [
   z
@@ -180,9 +191,10 @@ const interactionUiBlockSchema = z.discriminatedUnion("type", [
               id: z.string().min(1).max(80),
               rank: z.number().int().min(1).max(4).optional(),
               title: z.string().min(1).max(160),
-              summary: z.string().min(1).max(500),
-              pros: z.array(z.string().max(160)).max(4).optional(),
-              cons: z.array(z.string().max(160)).max(4).optional(),
+              // A plain choice has nothing to add to its title; the renderer hides an empty summary.
+              summary: z.string().max(500),
+              pros: z.array(z.string().max(320)).max(4).optional(),
+              cons: z.array(z.string().max(320)).max(4).optional(),
               risk: z.enum(["low", "medium", "high", "critical"]).optional(),
               effort: z.string().max(80).optional(),
               recommended: z.boolean().optional(),
@@ -205,7 +217,7 @@ const interactionUiBlockSchema = z.discriminatedUnion("type", [
               id: z.string().min(1).max(80),
               label: z.string().min(1).max(120),
               imagePath: z.string().max(600).optional(),
-              previewUrl: safeUiUrlString.optional(),
+              previewUrl: publicAddressString.optional(),
               caption: z.string().max(240).optional(),
               recommended: z.boolean().optional(),
             })
@@ -228,7 +240,6 @@ const interactionUiBlockSchema = z.discriminatedUnion("type", [
               id: z.string().min(1).max(80),
               label: z.string().min(1).max(200),
               detail: z.string().max(300).optional(),
-              checkedByDefault: z.boolean().optional(),
               required: z.boolean().optional(),
             })
             .strict(),
@@ -266,7 +277,20 @@ const interactionUiBlockSchema = z.discriminatedUnion("type", [
                 .max(6)
                 .optional(),
             })
-            .strict(),
+            .strict()
+            // Otherwise the card shows another value than the answer carries: "false" as a switch that is on.
+            .refine(
+              (c) =>
+                c.kind === "toggle"
+                  ? typeof c.defaultValue === "boolean"
+                  : c.kind === "segmented"
+                    ? c.options?.some((o) => o.value === c.defaultValue)
+                    : typeof c.defaultValue === "number",
+              {
+                path: ["defaultValue"],
+                message: "true or false for a toggle, a number for slider and number, one value of options for segmented",
+              },
+            ),
         )
         .min(1)
         .max(8),
@@ -301,7 +325,7 @@ const interactionUiBlockSchema = z.discriminatedUnion("type", [
       kind: z.enum(["credentials", "login_2fa", "payment", "hardware_device", "store_release"]),
       title: z.string().min(1).max(160),
       instructions: z.array(z.string().min(1).max(260)).min(1).max(6),
-      targetUrl: safeUiUrlString.optional(),
+      targetUrl: publicAddressString.optional(),
       takeoverKind: z.string().max(60).optional(),
       resumeLabel: z.string().max(80).optional(),
     })
@@ -354,6 +378,7 @@ const interactionUiBlockSchema = z.discriminatedUnion("type", [
               label: z.string().min(1).max(80),
               value: z.string().min(1).max(400),
               tone: z.enum(["primary", "neutral"]).optional(),
+              intent: z.enum(OWNER_ANSWER_INTENTS).optional(),
             })
             .strict(),
         )
@@ -367,7 +392,7 @@ export const interactionUiSpecSchema = z
   .object({
     version: z.literal(1),
     archetype: z.enum(INTERACTION_ARCHETYPES),
-    generatedBy: z.enum(["deterministic", "ai_enriched", "agent_supplied"]),
+    generatedBy: z.enum(["deterministic", "ai_enriched", "agent_supplied", "board_report"]),
     headline: z.string().max(200).optional(),
     blocks: z.array(interactionUiBlockSchema).min(1).max(12),
     generatedAt: z.number().finite(),
@@ -391,19 +416,6 @@ export const interactionUiSpecSchema = z
     },
     { message: "InteractionUiSpec exceeds size or item limits (32 KiB / 50 items)." },
   );
-
-export const smartHarnessStatsSchema = z
-  .object({
-    conserveDowngrades: z.number().int().min(0),
-    redeemUpgrades: z.number().int().min(0),
-    accountRotations: z.number().int().min(0),
-    uncensoredFallbacks: z.number().int().min(0),
-    estimatedTokensSaved: z.number().int().min(0),
-    activeAccountSwitches24h: z.number().int().min(0),
-    healthyProviders: z.number().int().min(0),
-    totalProviders: z.number().int().min(0),
-  })
-  .strict();
 
 /**
  * Validates and strips secret-collecting form fields from any AI/agent-supplied InteractionUiSpec,
@@ -441,15 +453,15 @@ export function sanitizeInteractionUiSpec(
     safeBlocks.unshift({
       type: "secure_handoff_action",
       kind: "credentials",
-      title: ar ? "إجراء بيانات سرية عبر Cloudroom" : "Secure credential handoff via Cloudroom",
+      title: ar ? "لا تكتب كلمات المرور هنا" : "Do not write passwords here",
       instructions: ar
         ? [
-            "تم إخفاء حقل سري تلقائياً لحمايتك.",
-            "أكمل الإدخال الآمن عبر جلسة Live Takeover في Cloudroom.",
+            "أخفينا حقلاً يطلب كلمة مرور حمايةً لك.",
+            "اكتبها بنفسك في صفحة الخدمة. الفريق لا يحتاجها.",
           ]
         : [
-            "A secret input field was automatically stripped for safety.",
-            "Complete credential entry securely via Cloudroom Live Takeover.",
+            "We have hidden a field that asked for a password, to protect you.",
+            "Enter it yourself on the page of the service. The team does not need it.",
           ],
     });
   }
@@ -460,6 +472,11 @@ export function sanitizeInteractionUiSpec(
     blocks: safeBlocks.slice(0, 12),
   };
 }
+
+/** The other values are the 5 matters; "approval" stands for an agreement that names none of them. */
+export const hisPressSchema = z
+  .object({ meant: z.enum(OWNER_MEANINGS), matter: z.enum([...OWNER_GATE_CATEGORIES, "approval"]) })
+  .strict();
 
 export const escalationItemSchema = z
   .object({
@@ -484,6 +501,12 @@ export const escalationItemSchema = z
     resolvedBy: z.enum(ESCALATION_RESOLVERS).default("none"),
     uiSpec: interactionUiSpecSchema.nullable().optional(),
     responsePayload: interactionResponsePayloadSchema.nullable().optional(),
+    /** Since when its manager writes it again, because the owner could not understand it. */
+    sentBackAt: z.number().finite().nullable().optional(),
+    ownerGate: z.enum(OWNER_GATE_CATEGORIES).optional(),
+    stopsWork: z.array(z.string().max(160)).max(8).optional(),
+    needsWords: z.array(z.string().max(160)).max(8).optional(),
+    pressed: hisPressSchema.optional(),
     levelEnteredAt: z.number().finite(),
     createdAt: z.number().finite(),
     updatedAt: z.number().finite(),
@@ -493,12 +516,14 @@ export const escalationItemSchema = z
 export const providerWindowQuotaSchema = z
   .object({
     label: z.string().max(60),
+    model: z.string().max(60).optional(),
     usedPercent: z.number().min(0).max(100),
     remainingPct: z.number().min(0).max(100),
     resetsAtMs: z.number().finite().nullable().default(null),
     windowDurationMs: z.number().finite().nullable().default(null),
     daysLeft: z.number().finite().nullable().default(null),
     hoursLeft: z.number().finite().nullable().default(null),
+    reportedAtMs: z.number().finite().optional(),
   })
   .strict();
 
@@ -547,6 +572,91 @@ export const providerHealthSchema = z
   })
   .strict();
 
+export const autoModelPlanEntrySchema = z
+  .object({
+    providerId: z.string().trim().min(1).max(MODEL_CHOICE_MAX.providerId),
+    model: z.string().trim().min(1).max(MODEL_CHOICE_MAX.model),
+    // A model without a title is listed, and sent here, under its own name.
+    displayName: z.string().trim().max(MODEL_CHOICE_MAX.model).optional(),
+    reasoningEffort: z.string().trim().min(1).max(32).default("auto"),
+    enabled: z.boolean().default(true),
+  })
+  .strict();
+
+export const providerCatalogModelItemSchema = z
+  .object({
+    providerId: z.string().min(1).max(80),
+    model: z.string().min(1).max(160),
+    displayName: z.string().max(160),
+    description: z.string().max(240).default(""),
+    isDefault: z.boolean().default(false),
+    defaultReasoningEffort: z.string().max(32).nullable().default(null),
+    supportedEfforts: z.array(z.string().max(32)).max(16).default([]),
+    creditsPer1M: z
+      .object({
+        input: z.number().finite().min(0),
+        output: z.number().finite().min(0),
+      })
+      .strict()
+      .nullable()
+      .default(null),
+    contextWindow: z.number().finite().min(0).nullable().default(null),
+    tier: z.enum(["economy", "standard", "frontier"]).default("standard"),
+    isUncensored: z.boolean().default(false),
+    localOnly: z.boolean().default(false),
+    isFreeUnlimited: z.boolean().default(false),
+    isCloudCreditsBilled: z.boolean().default(false),
+    offer: z.enum(MODEL_OFFERS).optional(),
+  })
+  .strict();
+
+export const providerCatalogGroupSchema = z
+  .object({
+    providerId: z.string().min(1).max(80),
+    displayName: z.string().max(120),
+    ready: z.boolean().default(true),
+    enabledInCloudroom: z.boolean().default(true),
+    pickerOrder: z.number().int().min(0).max(999).nullable().default(null),
+    status: z.enum(["allowed", "warning", "blocked", "unknown"]).default("unknown"),
+    remainingPct: z.number().finite().min(0).max(100).nullable().default(null),
+    hoursLeft: z.number().finite().nullable().default(null),
+    daysLeft: z.number().finite().nullable().default(null),
+    pacingRegime: z
+      .enum(["conserve", "balanced", "redeem_surplus", "blocked", "unknown"])
+      .default("unknown"),
+    loadError: z.enum(MODEL_LIST_PROBLEMS).nullable().default(null),
+    models: z.array(providerCatalogModelItemSchema).max(MAX_CATALOG_MODELS).default([]),
+  })
+  .strict();
+
+type StoredValue<T extends z.ZodType> =
+  T extends z.ZodDefault<infer Inner extends z.ZodType>
+    ? StoredValue<Inner>
+    : T extends z.ZodOptional<infer Inner extends z.ZodType>
+      ? StoredValue<Inner>
+      : T;
+
+/**
+ * Input for changing single fields of a stored group of settings. `.partial()` alone is not
+ * enough: zod fills in `.default()` values there too, so every field that was not sent would be
+ * saved as its default. Here a field that was not sent stays absent.
+ */
+export function settingsPatchSchema<Shape extends z.ZodRawShape>(schema: z.ZodObject<Shape>) {
+  const shape = Object.fromEntries(
+    Object.entries(schema.shape).map(([key, field]) => {
+      let stored = field as unknown as z.ZodType;
+      while (stored instanceof z.ZodDefault || stored instanceof z.ZodOptional) {
+        stored = stored.unwrap() as z.ZodType;
+      }
+      return [key, stored.optional()];
+    }),
+  );
+  return z.object(shape).strict() as unknown as z.ZodObject<
+    { [K in keyof Shape]: z.ZodOptional<StoredValue<Shape[K] & z.ZodType>> },
+    z.core.$strict
+  >;
+}
+
 export const smartHarnessPolicySchema = z
   .object({
     enabled: z.boolean().default(DEFAULT_SMART_HARNESS_POLICY.enabled),
@@ -571,7 +681,23 @@ export const smartHarnessPolicySchema = z
       .boolean()
       .default(DEFAULT_SMART_HARNESS_POLICY.syncCloudroomDefaultProvider),
     priorityOrder: z
-      .array(z.string().min(1).max(64))
+      .array(z.string().min(1).max(MODEL_CHOICE_MAX.providerId))
+      .max(PRIORITY_ORDER_MAX)
+      .default([]),
+    autoModelPlanMode: z
+      .enum(AUTO_MODEL_PLAN_MODES)
+      .default(DEFAULT_SMART_HARNESS_POLICY.autoModelPlanMode),
+    autoModelPlan: z
+      .array(autoModelPlanEntrySchema)
+      .max(60)
+      .default([]),
+    allowSmartRerankWithinPlan: z
+      .boolean()
+      .default(DEFAULT_SMART_HARNESS_POLICY.allowSmartRerankWithinPlan),
+    modelOrder: z.enum(MODEL_ORDERS).default(DEFAULT_SMART_HARNESS_POLICY.modelOrder),
+    ownOrder: z.array(z.string().max(MODEL_KEY_MAX)).max(60).default([]),
+    uncensoredModelPlan: z
+      .array(autoModelPlanEntrySchema)
       .max(20)
       .default([]),
   })
@@ -585,13 +711,18 @@ export const unifiedModelControllerSchema = z
     plannedPrimaryProviderId: z.string().max(80).nullable().default(null),
     cloudroomDefaultProviderId: z.string().max(80).nullable().default(null),
     effectiveProviderId: z.string().max(80).nullable().default(null),
-    effectiveSlotId: z.string().max(80).nullable().default(null),
-    effectiveModel: z.string().max(120).nullable().default(null),
+    // Provider (80) and model (160) of a plan entry, joined by one character.
+    effectiveSlotId: z.string().max(241).nullable().default(null),
+    effectiveModel: z.string().max(160).nullable().default(null),
     fallbackActive: z.boolean().default(false),
     fallbackReason: z.string().max(240).default(""),
     managedCloudroomDefault: z.boolean().default(false),
     lastSyncedAt: z.number().finite().nullable().default(null),
     lastCloudroomDefaultSyncAt: z.number().finite().nullable().default(null),
+    noModelAvailable: z.boolean().optional(),
+    nextModelAvailableAt: z.number().finite().nullable().optional(),
+    noModelMessage: z.object({ ar: z.string().max(600), en: z.string().max(600) }).nullable().optional(),
+    exclusiveListEmpty: z.boolean().optional(),
   })
   .strict();
 
@@ -600,17 +731,7 @@ export const allProjectsGmDefaultSchema = z
     mode: z.enum(ALL_PROJECTS_GM_MODES).default(DEFAULT_ALL_PROJECTS_GM_DEFAULT.mode),
     modelPool: z.array(z.lazy(() => modelChoiceEntrySchema)).max(8).default([]),
     poolStrategy: z.enum(POOL_STRATEGIES).default(DEFAULT_ALL_PROJECTS_GM_DEFAULT.poolStrategy),
-    permissionMode: z.string().max(64).nullable().default(null),
-  })
-  .strict();
-
-export const executiveBriefSchema = z
-  .object({
-    id: z.string().min(1).max(120),
-    projectId: z.string().max(160).nullable().default(null),
-    summary: z.string().max(1200),
-    highlights: z.array(z.string().max(300)).max(8).default([]),
-    createdAt: z.number().finite(),
+    permissionMode: z.string().max(MODEL_CHOICE_MAX.permissionMode).nullable().default(null),
   })
   .strict();
 
@@ -663,12 +784,14 @@ export const tastePreferenceSchema = z
 
 export const modelChoiceEntrySchema = z
   .object({
-    providerId: z.string().min(1).max(80),
-    model: z.string().min(1).max(160),
-    reasoningLevel: z.string().min(1).max(40).default("high"),
-    permissionMode: z.string().max(40).nullable().optional(),
+    providerId: z.string().min(1).max(MODEL_CHOICE_MAX.providerId),
+    model: z.string().min(1).max(MODEL_CHOICE_MAX.model),
+    reasoningLevel: z.string().min(1).max(MODEL_CHOICE_MAX.reasoningLevel).default("high"),
+    permissionMode: z.string().max(MODEL_CHOICE_MAX.permissionMode).nullable().optional(),
   })
   .strict();
+
+export const projectModelsSchema = z.object({ on: z.boolean(), pool: z.array(modelChoiceEntrySchema).max(8) }).strict();
 
 export const projectSeatOverrideSchema = z
   .object({
@@ -688,6 +811,16 @@ export const publishedSiteSchema = z
     slug: z.string().min(1).max(120),
     isPublic: z.boolean(),
     publishedAt: z.number().finite(),
+    problem: z.enum(PAGE_PROBLEMS).optional(),
+  })
+  .strict();
+
+export const projectBudgetPolicySchema = z
+  .object({
+    dailyTokenLimit: z.number().int().min(1000).nullable().default(null),
+    softAlertPct: z.number().int().min(10).max(99).default(80),
+    hardPauseOnCap: z.boolean().default(false),
+    resumedOn: z.string().max(10).optional(),
   })
   .strict();
 
@@ -709,10 +842,11 @@ export const projectProfileSchema = z
     gmPermissionMode: z.string().max(40).nullable().default(null),
     gmModelPool: z.array(z.lazy(() => modelChoiceEntrySchema)).max(8).optional().default([]),
     gmPoolStrategy: z.enum(POOL_STRATEGIES).optional().default("priority_fallback"),
+    ownModels: projectModelsSchema.nullable().optional(),
     gmThreadId: z.string().max(160).nullable().default(null),
     autopilotEnabled: z.boolean().default(true),
     useSwarmByDefault: z.boolean().default(true),
-    designAutopilot: z.boolean().default(true),
+    designAutopilot: z.boolean().default(false),
     hasDesignReference: z.boolean().default(false),
     intakeStatus: z.enum(INTAKE_STATUSES).default("idle"),
     autonomyMode: z.enum(AUTONOMY_MODES).default("supervised"),
@@ -720,6 +854,7 @@ export const projectProfileSchema = z
     maxConcurrentSwarms: z.number().int().min(1).max(MAX_CONCURRENT_SWARMS_CAP).default(DEFAULT_MAX_CONCURRENT_SWARMS),
     maxAutoRevisions: z.number().int().min(0).max(6).default(2),
     pausedByOwner: z.boolean().default(false),
+    pauseReason: z.enum(PROJECT_PAUSE_REASONS).optional(),
     autoPublishSiteOnMilestone: z.boolean().default(false),
     projectGmOpsThreadId: z.string().max(160).nullable().default(null),
     autoResearchBeforeHuman: z.boolean().default(true),
@@ -746,20 +881,16 @@ export const projectProfileSchema = z
       })
       .strict()
       .optional(),
-    budgetPolicy: z
-      .object({
-        dailyTokenLimit: z.number().int().min(1000).nullable().default(null),
-        softAlertPct: z.number().int().min(10).max(99).default(80),
-        hardPauseOnCap: z.boolean().default(false),
-      })
-      .strict()
-      .optional(),
+    ownPermissionMode: z.enum(CAPABILITY_PERMISSION_MODES).optional(),
+    ownSettings: z.array(z.enum(PRESSED_SETTINGS)).max(PRESSED_SETTINGS.length).optional(),
+    budgetPolicy: projectBudgetPolicySchema.optional(),
     scheduledQaIntervalHours: z.number().int().min(0).max(168).default(0).optional(),
     lastScheduledQaAt: z.number().finite().nullable().optional(),
     pinned: z.boolean().optional(),
     pinOrder: z.number().int().min(0).nullable().optional(),
     lastActivityAt: z.number().finite().optional(),
     hidden: z.boolean().default(false),
+    leftOverBranches: z.number().int().min(0).default(0),
     updatedAt: z.number().finite(),
   })
   .strict();
@@ -856,11 +987,11 @@ export const handoffPacketSchema = z
   .object({
     stepName: z.string().max(100),
     stepIndex: z.number().int().min(0).max(12),
-    targetFiles: z.array(z.string().max(300)).max(30).default([]),
-    changedFiles: z.array(z.string().max(300)).max(40).default([]),
-    acceptanceCriteria: z.array(z.string().max(260)).max(20).default([]),
-    verifyCommands: z.array(z.string().max(240)).max(8).default([]),
-    commandsRun: z.array(z.string().max(260)).max(20).default([]),
+    targetFiles: z.array(z.string().max(300)).max(AGENT_LIMITS.handoffFiles).default([]),
+    changedFiles: z.array(z.string().max(300)).max(AGENT_LIMITS.handoffFiles).default([]),
+    acceptanceCriteria: z.array(z.string().max(AGENT_LIMITS.handoffCriterion)).max(AGENT_LIMITS.handoffCriteria).default([]),
+    verifyCommands: z.array(z.string().max(AGENT_LIMITS.handoffCommand)).max(AGENT_LIMITS.handoffCommands).default([]),
+    commandsRun: z.array(z.string().max(AGENT_LIMITS.handoffCommand)).max(AGENT_LIMITS.handoffCommands).default([]),
     criteriaResults: z
       .array(
         z
@@ -873,8 +1004,8 @@ export const handoffPacketSchema = z
       )
       .max(20)
       .default([]),
-    risks: z.array(z.string().max(240)).max(12).default([]),
-    summary: z.string().max(600).default(""),
+    risks: z.array(z.string().max(AGENT_LIMITS.caveat)).max(AGENT_LIMITS.handoffRisks).default([]),
+    summary: z.string().max(AGENT_LIMITS.handoffSummary).default(""),
     createdAt: z.number().finite(),
   })
   .strict();
@@ -967,13 +1098,27 @@ export const orchestrationScorecardSchema = z
   })
   .strict();
 
+export const taskStartWaitSchema = z
+  .object({
+    code: z.enum(TASK_START_WAIT_CODES),
+    ar: z.string().max(400),
+    en: z.string().max(400),
+    taskIds: z.array(z.string().min(1).max(160)).max(30),
+    path: z.string().max(300).optional(),
+    retryAt: z.number().finite().nullable(),
+    asked: z.boolean(),
+    questionId: z.string().min(1).max(160).optional(),
+  })
+  .strict();
+
 export const taskItemSchema = z
   .object({
     id: z.string().min(1).max(120),
     projectId: z.string().min(1).max(160),
     milestoneId: z.string().max(120).nullable().default(null),
     title: z.string().min(1).max(200),
-    targetOutcome: z.string().max(500).default(""),
+    ownerTitle: z.string().max(120).optional(),
+    targetOutcome: z.string().max(FIELD_LIMITS.taskTarget).default(""),
     description: z.string().max(4000).default(""),
     assignedSeatId: z.string().max(120).nullable().default(null),
     ownerKind: z.enum(OWNER_KINDS).default("agent"),
@@ -992,7 +1137,7 @@ export const taskItemSchema = z
     approvalSource: z.enum(APPROVAL_SOURCES).default("none"),
     reviewLane: z.enum(REVIEW_LANES).default("owner"),
     approvedBySeatId: z.string().max(120).nullable().default(null),
-    approvalAuditNote: z.string().max(600).default(""),
+    approvalAuditNote: z.string().max(AGENT_LIMITS.auditNote).default(""),
     reviewLaneEnteredAt: z.number().finite().nullable().default(null),
     autoRevisionCount: z.number().int().min(0).max(10).default(0),
     criticVerdict: z.enum(CRITIC_VERDICTS).default("none"),
@@ -1007,10 +1152,38 @@ export const taskItemSchema = z
     ownedPaths: z.array(z.string().max(300)).max(30).default([]),
     handoffPackets: z.array(handoffPacketSchema).max(12).default([]),
     lastExecutionReceipt: executionReceiptSchema.nullable().default(null),
-    mergeStatus: z.enum([...MERGE_QUEUE_STATUSES, "none"]).default("none"),
+    mergeStatus: z.enum(TASK_MERGE_STATUSES).default("none"),
     tournamentState: taskTournamentStateSchema.nullable().default(null),
+    startWait: taskStartWaitSchema.nullable().default(null),
+    finishedAt: z.number().finite().nullable().default(null),
     createdAt: z.number().finite(),
     updatedAt: z.number().finite(),
+  })
+  .strict();
+
+/** See `FinishedTaskRow`: absent fields have their usual value. */
+export const finishedTaskRowSchema = taskItemSchema
+  .pick({
+    id: true,
+    projectId: true,
+    milestoneId: true,
+    title: true,
+    ownerTitle: true,
+    assignedSeatId: true,
+    priority: true,
+    riskLevel: true,
+    approvalSource: true,
+    environmentId: true,
+    finishedAt: true,
+    createdAt: true,
+    updatedAt: true,
+  })
+  .extend({
+    ownerStep: z.literal(true).optional(),
+    revisions: z.number().int().min(0).max(10).optional(),
+    checksPassed: z.boolean().optional(),
+    mergeStatus: z.enum(TASK_MERGE_STATUSES).exclude(["none"]).optional(),
+    dependsOn: z.array(z.string().min(1).max(160)).max(30).optional(),
   })
   .strict();
 
@@ -1018,7 +1191,7 @@ export const subtaskItemSchema = z
   .object({
     id: z.string().min(1).max(120),
     taskId: z.string().min(1).max(120),
-    title: z.string().min(1).max(240),
+    title: z.string().min(1).max(FIELD_LIMITS.subtaskTitle),
     ownerKind: z.enum(OWNER_KINDS).default("agent"),
     assignedSeatId: z.string().max(120).nullable().default(null),
     status: z.enum(SUBTASK_STATUSES).default("todo"),
@@ -1052,18 +1225,9 @@ export const approvalPackageSchema = z
     summary: z.string().max(1200),
     criticVerdict: z.enum(CRITIC_VERDICTS),
     criticSummary: z.string().max(800),
-    highlights: z.array(z.string().max(320)).max(12),
-    caveats: z.array(z.string().max(320)).max(10),
+    highlights: z.array(z.string().max(AGENT_LIMITS.highlight)).max(12),
+    caveats: z.array(z.string().max(AGENT_LIMITS.caveat)).max(AGENT_LIMITS.caveats),
     attachments: z.array(evidenceAttachmentSchema).max(24),
-    workerReplyExcerpt: z.string().max(1600),
-    diffSummary: z
-      .object({
-        fileCount: z.number().int().min(0),
-        additions: z.number().int().min(0),
-        deletions: z.number().int().min(0),
-      })
-      .strict()
-      .nullable(),
     subtaskCounts: z
       .object({
         done: z.number().int().min(0),
@@ -1081,11 +1245,12 @@ export const evidenceItemSchema = z
     subtaskId: z.string().max(120).nullable().default(null),
     authorSeatId: z.string().max(120).nullable().default(null),
     kind: z.enum(EVIDENCE_KINDS).default("report"),
-    summary: z.string().min(1).max(500),
-    details: z.string().max(8000).default(""),
+    summary: z.string().min(1).max(AGENT_LIMITS.reportSummary),
+    details: z.string().max(AGENT_LIMITS.reportDetails).default(""),
     attachments: z.array(evidenceAttachmentSchema).max(16).default([]),
-    highlights: z.array(z.string().max(320)).max(8).default([]),
-    caveats: z.array(z.string().max(320)).max(6).default([]),
+    highlights: z.array(z.string().max(AGENT_LIMITS.highlight)).max(8).default([]),
+    caveats: z.array(z.string().max(AGENT_LIMITS.caveat)).max(AGENT_LIMITS.caveats).default([]),
+    forOwner: z.string().max(300).optional(),
     createdAt: z.number().finite(),
   })
   .strict();
@@ -1099,6 +1264,14 @@ export const decisionCardSchema = z
     choices: z.array(z.string().min(1).max(160)).min(1).max(8),
     recommendedChoices: z.array(z.string().min(1).max(160)).max(8).default([]),
     recommendation: z.string().max(600).default(""),
+    details: z.string().max(600).optional(),
+    sentBackAt: z.number().finite().nullable().optional(),
+    askedByBoard: z.boolean().optional(),
+    ownerGate: z.enum(OWNER_GATE_CATEGORIES).optional(),
+    stopsWork: z.array(z.string().max(160)).max(8).optional(),
+    needsWords: z.array(z.string().max(160)).max(8).optional(),
+    pressed: hisPressSchema.optional(),
+    lookOf: z.string().max(120).optional(),
     selectionMode: z.enum(SELECTION_MODES).default("single"),
     allowManual: z.boolean().default(true),
     category: z.enum(DECISION_CATEGORIES).default("requirements"),
@@ -1148,7 +1321,7 @@ export const agentMessageItemSchema = z
     toThreadId: z.string().max(200).nullable().default(null),
     taskId: z.string().max(120).nullable().default(null),
     kind: z.enum(AGENT_MESSAGE_KINDS).default("direct"),
-    body: z.string().max(1600),
+    body: z.string().max(AGENT_LIMITS.agentMessage),
     hopDepth: z.number().int().min(0).max(10).default(0),
     createdAt: z.number().finite(),
   })
@@ -1168,9 +1341,9 @@ export const projectMemorySourceThreadSchema = z
 export const projectMemorySchema = z
   .object({
     projectId: z.string().min(1).max(160),
-    achievedWork: z.array(z.string().max(320)).max(24),
+    achievedWork: z.array(z.string().max(320)).max(40),
     architectureNotes: z.array(z.string().max(320)).max(20),
-    userPreferences: z.array(z.string().max(320)).max(20),
+    userPreferences: z.array(z.string().max(320)).max(40),
     doNotBreak: z.array(z.string().max(320)).max(20),
     pinnedOwnerRules: z.string().max(4000),
     sourceThreads: z.array(projectMemorySourceThreadSchema).max(40),
@@ -1182,6 +1355,8 @@ export const projectMemorySchema = z
     sourceFingerprint: z.string().max(80),
     syncedAt: z.number().finite(),
     usedAi: z.boolean(),
+    safetyStore: z.enum(SAFETY_STORES).optional(),
+    safetyProblem: z.enum(SAFETY_PROBLEMS).optional(),
   })
   .strict();
 
@@ -1204,13 +1379,21 @@ export const executionCapabilityPolicySchema = z
   })
   .strict();
 
+export const choiceForAllSchema = z
+  .object({
+    autonomyMode: z.enum(AUTONOMY_MODES).optional(),
+    designAutopilot: z.boolean().optional(),
+    policy: settingsPatchSchema(executionCapabilityPolicySchema).optional(),
+  })
+  .strict();
+
 export const phonePushSettingsSchema = z
   .object({
     enabled: z.boolean().default(true),
     onTakeover: z.boolean().default(true),
     onInteraction: z.boolean().default(true),
     onEscalation: z.boolean().default(true),
-    onMergeConflict: z.boolean().default(true),
+    onMergeConflict: z.boolean().default(false),
     onMilestone: z.boolean().default(false),
     quietHoursEnabled: z.boolean().default(false).optional(),
     quietStartHour: z.number().int().min(0).max(23).default(23).optional(),
@@ -1232,19 +1415,60 @@ export const overnightProjectCheckpointSchema = z
   })
   .strict();
 
+const nightProjectSettingsSchema = z
+  .object({
+    autonomyMode: z.enum(AUTONOMY_MODES).optional(),
+    status: z.enum(PROJECT_STATUSES).optional(),
+    autoAdvancePipeline: z.boolean().optional(),
+    autopilotEnabled: z.boolean().optional(),
+    autoResearchBeforeHuman: z.boolean().optional(),
+    verifyCommands: z.array(z.string().max(240)).max(6).optional(),
+    scheduledQaIntervalHours: z.number().int().min(0).max(168).optional(),
+  })
+  .strict();
+
+const nightQuietHoursSchema = z
+  .object({
+    quietHoursEnabled: z.boolean(),
+    quietStartHour: z.number().int().min(0).max(23),
+    quietEndHour: z.number().int().min(0).max(23),
+  })
+  .strict();
+
+export const nightProjectChangeSchema = z
+  .object({
+    projectId: z.string().min(1).max(160),
+    before: nightProjectSettingsSchema,
+    night: nightProjectSettingsSchema,
+  })
+  .strict();
+
+const nightChangesSchema = z
+  .object({
+    phone: z.object({ before: nightQuietHoursSchema, night: nightQuietHoursSchema }).strict().nullable(),
+    projects: z.array(nightProjectChangeSchema),
+    autoCompact: z.boolean(),
+    keepAwake: z.boolean(),
+  })
+  .strict();
+
 export const overnightMissionStateSchema = z
   .object({
     active: z.boolean(),
+    stopped: z.boolean().optional(),
     startedAt: z.number().finite().nullable(),
     endedAt: z.number().finite().nullable(),
+    wakeAt: z.number().finite().optional(),
+    changed: nightChangesSchema.nullable().optional(),
+    warnings: z.array(z.string().max(600)).optional(),
     wakeUpHour: z.number().int().min(0).max(23),
     keepAwakeStatus: z.string().max(40),
     autoCompactEnabled: z.boolean(),
     quietHoursEnabled: z.boolean(),
     quietStartHour: z.number().int().min(0).max(23),
     quietEndHour: z.number().int().min(0).max(23),
-    projectIds: z.array(z.string().max(160)).max(60),
-    checkpoints: z.array(overnightProjectCheckpointSchema).max(60),
+    projectIds: z.array(z.string().max(160)),
+    checkpoints: z.array(overnightProjectCheckpointSchema),
     providerFailovers: z.number().int().min(0),
     autoDecomposedTasks: z.number().int().min(0),
     morningPushSentAt: z.number().finite().nullable(),
@@ -1273,6 +1497,7 @@ export const morningHandoverProjectSummarySchema = z
     rolledBackAndReopened: z.number().int().min(0),
     verificationPassed: z.boolean().nullable(),
     verificationSummary: z.string().max(600),
+    checks: z.enum(MORNING_CHECK_STATES).optional(),
     checkpointSha: z.string().max(80).nullable(),
     checkpointRef: z.string().max(260).nullable(),
     canRollback: z.boolean(),
@@ -1280,12 +1505,14 @@ export const morningHandoverProjectSummarySchema = z
     estimatedCreditsToday: z.number().min(0),
     quarantinedTasks: z.array(morningHandoverIssueItemSchema).max(40),
     humanWalls: z.array(morningHandoverIssueItemSchema).max(40),
+    openIssueCount: z.number().int().min(0).optional(),
   })
   .strict();
 
 export const morningHandoverReportSchema = z
   .object({
     generatedAt: z.number().finite(),
+    readAt: z.number().finite().nullable().optional(),
     missionStartedAt: z.number().finite().nullable(),
     missionActive: z.boolean(),
     totalCompletedOvernight: z.number().int().min(0),
@@ -1293,25 +1520,20 @@ export const morningHandoverReportSchema = z
     totalTokensToday: z.number().int().min(0),
     totalCreditsToday: z.number().min(0),
     providerFailovers: z.number().int().min(0),
-    projects: z.array(morningHandoverProjectSummarySchema).max(60),
-  })
-  .strict();
-
-export const projectBudgetPolicySchema = z
-  .object({
-    dailyTokenLimit: z.number().int().min(1000).nullable().default(null),
-    softAlertPct: z.number().int().min(10).max(99).default(80),
-    hardPauseOnCap: z.boolean().default(false),
+    projects: z.array(morningHandoverProjectSummarySchema),
   })
   .strict();
 
 export const costSummarySchema = z
   .object({
     todayTokens: z.number().int().min(0),
+    todayCredits: z.number().min(0).optional(),
     totalTokens: z.number().int().min(0),
+    allTokens: z.number().int().min(0).optional(),
     estimatedCredits: z.number().min(0),
     dailyLimit: z.number().int().min(1000).nullable(),
     budgetUsedPct: z.number().min(0).max(999).nullable(),
+    usualDayTokens: z.number().int().min(0).optional(),
     byModel: z
       .array(
         z
@@ -1396,9 +1618,63 @@ export const takeoverSessionSchema = z
     interactionId: z.string().max(200).nullable(),
     originalVisibility: z.enum(THREAD_VISIBILITIES),
     ownerNote: z.string().max(1000),
+    agentError: z.string().max(600).nullable().optional(),
     createdAt: z.number().finite(),
     updatedAt: z.number().finite(),
     resolvedAt: z.number().finite().nullable(),
+  })
+  .strict();
+
+export const heldActionSchema = z
+  .object({
+    key: z.string().min(1).max(240),
+    kind: z.enum(HELD_ACTION_KINDS),
+    state: z.enum(HELD_ACTION_STATES),
+    projectId: z.string().max(160).nullable(),
+    label: z.string().max(300),
+    error: z.string().max(600).nullable(),
+    createdAt: z.number().finite(),
+    text: z.string().max(FIELD_LIMITS.projectGoal).optional(),
+    name: z.string().max(160).optional(),
+    parentFolder: z.string().max(600).optional(),
+  })
+  .strict();
+
+export const ownerOrderCardSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    scope: z.string().min(1).max(160),
+    projectId: z.string().max(160).nullable(),
+    title: z.string().max(200),
+    outcome: z.string().max(600),
+    ownerKeeps: z.string().max(600).nullable(),
+    work: z
+      .array(z.object({ taskId: z.string().max(120).nullable(), title: z.string().max(200), done: z.boolean() }).strict())
+      .max(MOST_ORDER_WORK),
+    state: z.enum(["proposed", "giving", "given"]),
+    changeAsked: z.boolean(),
+    createdAt: z.number().finite(),
+    givenAt: z.number().finite().nullable(),
+  })
+  .strict();
+
+export const postponedMatterSchema = z
+  .object({
+    key: z.string().min(1).max(240),
+    since: z.number().finite(),
+    until: z.number().finite(),
+  })
+  .strict();
+
+export const signInNeededSchema = z
+  .object({
+    id: z.string().min(1).max(200),
+    kind: z.enum(["provider", "service"]),
+    ref: z.string().min(1).max(160),
+    name: z.string().min(1).max(160),
+    since: z.number().finite(),
+    stopsAll: z.boolean(),
+    taskIds: z.array(z.string().min(1).max(120)).max(100),
   })
   .strict();
 
@@ -1415,6 +1691,7 @@ export const pendingInteractionSummarySchema = z
     title: z.string().max(320),
     detail: z.string().max(1000),
     commandTruncated: z.boolean().optional(),
+    ownerGate: z.enum([...OWNER_GATE_CATEGORIES, "approval"]).optional(),
     availableDecisions: z.array(z.string().max(80)).max(12),
     questions: z
       .array(
@@ -1444,61 +1721,14 @@ export const pendingInteractionSummarySchema = z
   })
   .strict();
 
-export const taskRuntimeResourcesSchema = z
-  .object({
-    taskId: z.string().min(1).max(120),
-    threadId: z.string().max(200).nullable(),
-    environmentId: z.string().max(200).nullable(),
-    browserTabs: z
-      .array(
-        z
-          .object({
-            tabId: z.string().max(200),
-            url: z.string().max(1000),
-            title: z.string().max(320),
-            controlled: z.boolean(),
-            leaseId: z.string().max(200).nullable(),
-          })
-          .strict(),
-      )
-      .max(30),
-    terminals: z
-      .array(
-        z
-          .object({
-            terminalId: z.string().max(200),
-            title: z.string().max(200),
-            status: z.string().max(60),
-            tailText: z.string().max(2000),
-          })
-          .strict(),
-      )
-      .max(20),
-    computerUseActive: z.boolean(),
-    computerUseAppName: z.string().max(200).nullable(),
-  })
-  .strict();
-
-export const executiveCustomFollowUpSchema = z
-  .object({
-    id: z.string().min(1).max(120),
-    title: z.string().min(1).max(120),
-    prompt: z.string().min(1).max(2000),
-    category: z.enum(["progress", "inactive", "vision", "custom"]).default("custom"),
-    pinned: z.boolean().default(true),
-    createdAt: z.number().int().min(0).default(0),
-  })
-  .strict();
-
 export const boardSnapshotSchema = z
   .object({
     schemaVersion: z.literal(2),
     locale: z.enum(BOARD_LOCALES),
     gmThreadId: z.string().nullable(),
     executiveOpsThreadId: z.string().nullable().optional().default(null),
-    executiveCustomFollowUps: z.array(executiveCustomFollowUpSchema).max(12).optional().default([]),
-    gmToolsUpgradePending: z.boolean().default(false),
     focusedProjectId: z.string().nullable(),
+    mergedProjects: z.record(z.string(), z.string()).optional(),
     publishedSite: publishedSiteSchema.nullable().default(null),
     projects: z.array(projectProfileSchema),
     milestones: z.array(milestoneItemSchema),
@@ -1519,6 +1749,17 @@ export const boardSnapshotSchema = z
     capabilities: capabilityInventorySchema.nullable().optional(),
     pendingInteractions: z.array(pendingInteractionSummarySchema).optional(),
     takeoverSessions: z.array(takeoverSessionSchema).optional(),
+    heldActions: z.array(heldActionSchema).max(50).optional(),
+    orders: z.array(ownerOrderCardSchema).optional(),
+    postponed: z.array(postponedMatterSchema).max(100).optional(),
+    signIns: z.array(signInNeededSchema).max(50).optional(),
+    stopping: z
+      .array(
+        z
+          .object({ projectId: z.string().nullable(), left: z.number().int().nullable(), stuck: z.number().int() })
+          .strict(),
+      )
+      .optional(),
     phonePushSettings: phonePushSettingsSchema.optional(),
     overnightMission: overnightMissionStateSchema.nullable().optional(),
     morningHandover: morningHandoverReportSchema.nullable().optional(),
@@ -1527,15 +1768,33 @@ export const boardSnapshotSchema = z
     tasteProfile: z.array(tastePreferenceSchema).default([]),
     providerHealth: z.array(providerHealthSchema).default([]),
     smartHarnessPolicy: smartHarnessPolicySchema.optional(),
-    smartHarnessStats: smartHarnessStatsSchema.optional(),
     unifiedModelController: unifiedModelControllerSchema.optional(),
+    noLongerOfferedModels: z
+      .array(z.object({ providerId: z.string().max(80), model: z.string().max(160) }).strict())
+      .optional(),
+    /** Every model that may work stands at its highest effort. */
+    modelsAtFullEffort: z.boolean().optional(),
+    usedUpModels: z
+      .array(z.object({ providerId: z.string().max(80), model: z.string().max(160) }).strict())
+      .optional(),
     allProjectsGmDefault: allProjectsGmDefaultSchema.optional(),
+    chosenForAll: choiceForAllSchema.optional(),
     providerTelemetryUpdatedAt: z.number().finite().nullable().optional().default(null),
-    executiveBriefs: z.array(executiveBriefSchema).default([]),
     escalations: z.array(escalationItemSchema).default([]),
-    lastWatchdogRunAt: z.number().finite().nullable().default(null),
     activity: z.array(activityEntrySchema),
+    finishedTasks: z.array(finishedTaskRowSchema).optional(),
+    leftOut: z.array(z.string().max(60)).max(60).optional(),
+    version: z.string().max(60).optional(),
     updatedAt: z.number().finite(),
+  })
+  .strict();
+
+export const boardChangesSchema = z
+  .object({
+    version: z.string().max(60),
+    sections: z.array(z.string().max(60)).max(80),
+    order: z.record(z.string(), z.array(z.string().max(200))),
+    board: boardSnapshotSchema.partial(),
   })
   .strict();
 
@@ -1586,43 +1845,120 @@ export function normalizeProposedTaskRisk(
   return inferred;
 }
 
+/** First rule of every agent. It depends neither on the tools found nor on the project's tool policy. */
+export function formatSafetyRule(whatToDo: string): string {
+  return `Safety rule: NEVER bypass a login, 2FA, CAPTCHA, UAC, payment or secret prompt. Stop there and ${whatToDo}.`;
+}
+
+/** Managers that wait for the owner used to fill the time with tasks about receipts and registers. */
+export const REAL_TASK_RULE =
+  "A task changes what users of the product see or can do, repairs a fault, or prepares a decision of the owner. Never create one only for records, receipts, registers, handoffs or a check of an earlier check: note that on the task it belongs to. When all that is left waits for the owner, rest; do not invent work.";
+
+/** A button once offered him a "12 month plan", and the plan for V2 then came with a date for each quarter. */
+export const PACE_RULE =
+  "Pace: plan small batches by priority and dependency, each starting once what it needs is accepted. Never plan or offer dates, weeks, months or quarters unless the owner asks for dates.";
+
+/** Projects bring rules from earlier ways of work along. One made 16 of 21 agent steps go into rows of its registers. */
+export const BOARD_RECORD_RULE =
+  "Command Center is the record of who works on what: chats, seats, file paths, messages, reports and decisions. Where the project's own files ask each chat to register itself, read status boards, reserve locks, names or voices, or log into inbox files, skip that and never wait for such a line. Their rules on code, design, safety and the owner's decisions stay in force.";
+
+/** The owner's rules and preferences, always whole, for texts without a length limit. */
+export function formatOwnerRulesForPrompt(memory: ProjectMemory | null | undefined): string {
+  if (!memory) return "";
+  const list = (items: readonly string[]) => items.map((x) => `- ${x}`).join("\n");
+  return [
+    "CRITICAL BROWNFIELD RULE: Build incrementally on top of existing work. Never rewrite, delete, or overwrite completed features or contradict the rules and preferences below without the owner's explicit approval.",
+    memory.pinnedOwnerRules.trim()
+      ? `### Pinned Owner Rules (MUST FOLLOW)\n${memory.pinnedOwnerRules.trim()}`
+      : "",
+    memory.doNotBreak.length > 0 ? `### Do Not Break\n${list(memory.doNotBreak)}` : "",
+    memory.userPreferences.length > 0
+      ? `### User Preferences & Prior Requests\n${list(memory.userPreferences)}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/**
+ * Short memory for texts with a length limit. The owner's rules come first and every part has its
+ * own share, so a long history cannot push them out. The rules also get what later parts do not
+ * need. Whatever is left out is said.
+ */
 export function formatProjectMemoryCompact(
   memory: ProjectMemory | null | undefined,
   maxChars = 750,
+  fullTextIn = "hq_read_project_history",
 ): string {
   if (!memory) return "";
-  const sections: string[] = [];
-  if (memory.pinnedOwnerRules.trim()) {
-    sections.push(`Pinned rules: ${cleanLine(memory.pinnedOwnerRules, 220)}`);
-  }
-  if (memory.achievedWork.length > 0) {
-    sections.push(
-      `Already achieved (${memory.achievedWork.length}): ${memory.achievedWork
-        .slice(0, 5)
-        .map((x) => cleanLine(x, 80))
-        .join("; ")}`,
-    );
-  }
-  if (memory.userPreferences.length > 0) {
-    sections.push(
-      `User prefs: ${memory.userPreferences
-        .slice(0, 4)
-        .map((x) => cleanLine(x, 70))
-        .join("; ")}`,
-    );
-  }
-  if (memory.doNotBreak.length > 0) {
-    sections.push(
-      `Do not break: ${memory.doNotBreak
-        .slice(0, 4)
-        .map((x) => cleanLine(x, 70))
-        .join("; ")}`,
-    );
-  }
-  if (sections.length === 0) return "";
-  const text = `Project Memory (${memory.sourceThreads.length} prior chats): ${sections.join(" | ")}`;
-  return text.length > maxChars ? `${text.slice(0, maxChars - 3)}...` : text;
+  let shortened = false;
+  const clean = (items: readonly string[], maxItem: number) =>
+    items
+      .map((x) => x.replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .map((x) => {
+        if (x.length <= maxItem) return x;
+        shortened = true;
+        return `${x.slice(0, maxItem - 3)}...`;
+      });
+  const parts = [
+    { label: "Pinned rules", weight: 6, items: clean(memory.pinnedOwnerRules.split("\n"), 4000) },
+    { label: "Do not break", weight: 3, items: clean(memory.doNotBreak, 160) },
+    { label: "User prefs", weight: 3, items: clean(memory.userPreferences, 160) },
+    {
+      label: `Already achieved (${memory.achievedWork.length})`,
+      weight: 2,
+      items: clean(memory.achievedWork, 100),
+    },
+  ].filter((part) => part.items.length > 0);
+  if (parts.length === 0) return "";
+
+  const head = `Project Memory (${memory.sourceThreads.length} prior chats): `;
+  const note = ` | Shortened${fullTextIn ? `, read the rest with ${fullTextIn}` : ""}.`;
+  const separator = " | ";
+  let left = maxChars - head.length - note.length + separator.length;
+  const weights = parts.reduce((sum, part) => sum + part.weight, 0);
+  const reserved = parts.map((part) =>
+    Math.min(
+      `${part.label}: ${part.items.join("; ")}${separator}`.length,
+      Math.floor((left * part.weight) / weights),
+    ),
+  );
+  const sections = parts.map((part, index) => {
+    const forLaterParts = reserved.slice(index + 1).reduce((sum, chars) => sum + chars, 0);
+    const budget = left - forLaterParts - separator.length;
+    let text = `${part.label}: ${part.items[0]}`;
+    if (text.length > budget) {
+      text = `${text.slice(0, Math.max(0, budget - 3))}...`;
+      shortened = true;
+    } else {
+      for (const item of part.items.slice(1)) {
+        if (text.length + item.length + 2 > budget) {
+          shortened = true;
+          break;
+        }
+        text += `; ${item}`;
+      }
+    }
+    left -= text.length + separator.length;
+    return text;
+  });
+  return `${head}${sections.join(separator)}${shortened ? note : ""}`;
 }
+
+/** Cloudroom cuts standing instructions off after 4096 characters. */
+export const INSTRUCTIONS_LIMIT = 4000;
+
+/** What stands past the limit is dropped, so callers put rules first and lists last. What a tool says itself is not repeated. */
+export function joinInstructions(parts: readonly string[], separator: string): string {
+  const out = parts.filter(Boolean).join(separator);
+  // Cut between words: half a tool name would read like a tool that does not exist.
+  return out.length > INSTRUCTIONS_LIMIT ? `${out.slice(0, INSTRUCTIONS_LIMIT - 3).replace(/\S*$/, "")}...` : out;
+}
+
+/** What the owner did last counts, for every manager. */
+export const OWNER_AUTHORITY_RULE =
+  "Owner Authority Rule: The owner's latest act on the board (answer, solution, start, resume, “Done” after a takeover) ALWAYS supersedes earlier pauses/holds. Never stop/defer a worker he just resumed or re-escalate a superseded pause.";
 
 export function formatGmInstructions(
   snapshot: BoardSnapshot,
@@ -1631,14 +1967,13 @@ export function formatGmInstructions(
   modelControllerDigest?: string,
   ownerDirectivesDigest?: string,
 ): string {
-  const effectiveFocusId = scopedProjectId ?? snapshot.focusedProjectId;
-  const focus = effectiveFocusId
-    ? snapshot.projects.find((p) => p.projectId === effectiveFocusId) ?? null
+  const focus = scopedProjectId
+    ? snapshot.projects.find((p) => p.projectId === scopedProjectId) ?? null
     : null;
   const focusMemory = focus
     ? (snapshot.projectMemories ?? []).find((m) => m.projectId === focus.projectId) ?? null
     : null;
-  const memoryLine = formatProjectMemoryCompact(focusMemory, 520);
+  const memoryLine = formatProjectMemoryCompact(focusMemory, 700);
 
   const projectSource =
     scopedProjectId && focus
@@ -1672,7 +2007,7 @@ export function formatGmInstructions(
         dormantLines.push(`${pName}(${roll.verifiedPct}%${p.pausedByOwner ? ",paused" : ""})`);
       }
     }
-    const buckets: string[] = [`Portfolio (${projectSource.length} projects):`];
+    const buckets: string[] = [`Portfolio (projects: ${projectSource.length}):`];
     if (activeLines.length > 0) buckets.push(`Active (${activeLines.length}):\n${activeLines.slice(0, 10).join("\n")}`);
     if (completedNames.length > 0) buckets.push(`Completed 100% — ready for V2 (${completedNames.length}): ${completedNames.join(", ")}`);
     if (noGoalNames.length > 0) buckets.push(`No Goal Yet (${noGoalNames.length}): ${noGoalNames.join(", ")}`);
@@ -1722,32 +2057,31 @@ export function formatGmInstructions(
     scopedProjectId && focus
       ? `You are the dedicated Project GM for "${cleanLine(focus.name, 50)}" (${focus.projectId}). Focus strictly on this project.`
       : "You are the Executive GM & Strategic Portfolio Coach for Cloudroom Command Center.",
+    capabilityDigest?.trim() ? capabilityDigest.trim() : "",
     scopedProjectId
       ? ""
-      : "Portfolio coaching mandate: Cover ALL projects (active, completed 100%, paused/dormant, AND goalless). Never tunnel-vision on one project. Proactively encourage the owner, ask clarifying questions to unlock dormant/goalless projects, suggest practical next goals (call hq_read_project_history / hq_portfolio_overview when inspecting a repo), and help imagine each project and the whole portfolio long-term (3-12 month vision, V2 expansions, synergies, focus/merge/archive). Respond warmly in plain Arabic (or owner's locale) using Western digits 0-9, ending with crisp actionable choices.",
-    "Brownfield rule: NEVER overwrite achieved features or contradict prior chat preferences without explicit owner approval via hq_ask_owner_decision. Call hq_read_project_history for deeper context.",
-    "Owner Authority Rule: Latest owner UI click (escalation choice, Resume, Decision answer, Takeover resume, Run) ALWAYS supersedes earlier pauses/holds. Never stop/defer a recently owner-resumed worker or re-escalate a superseded pause.",
+      : "Portfolio coaching mandate: Cover ALL projects (active, completed 100%, paused, goalless), never one alone. Encourage the owner, suggest practical next goals (hq_read_project_history / hq_portfolio_overview show a repo), and help imagine what each project and the portfolio could become next (V2, synergies, focus/merge/archive). Answer warmly in plain Arabic (or owner's locale) with Western digits 0-9. New work you recommend to him goes into hq_propose_orders, not into a list of choices.",
+    WHO_DECIDES_RULE,
+    PACE_RULE,
+    "Brownfield rule: NEVER overwrite achieved features or contradict the owner's earlier wishes. Call hq_read_project_history for deeper context.",
+    OWNER_AUTHORITY_RULE,
     ownerDirectivesDigest?.trim() ? ownerDirectivesDigest.trim() : "",
     memoryLine,
-    "Autopilot intake: inspect repo/goal briefly. If vague, call hq_ask_owner_decision (3-5 choices, recommendedChoices, allowManual=true, category='requirements') and wait. Design/UI options stay NON-BLOCKING.",
-    focusRefs.length > 0
-      ? `Refs (${focus!.name}): ${focusRefs.map((r) => `[${r.kind ?? "image"}] ${cleanLine(r.label, 24)}=${r.url || r.filePath || cleanLine(r.noteText ?? "", 32)}`).join("; ")}.`
-      : "",
+    `Governance: NEVER mark read-only audits/tests as critical. useSwarm=true only for large independent parts. Resolve escalations immediately when owner supplies a device/resource. In full_autonomous, review via hq_gm_review_task, supervise teams, hire missing/numbered roles (allowMultipleOfRole=true), avoid duplicate ownedPaths, coordinate via hq_team_status/hq_read_agent_chat/hq_message_agent. Never approve spend/live deploy/2FA/lost keys/legal/launch sign-off without owner. Never set ownerKind='human' for AI-doable steps. NEVER emit /api/v1/plugins/thread-pages/http/page links.`,
     topTaste.length > 0 ? `Taste: ${topTaste.join(", ")}.` : "",
-    "Governance: NEVER mark read-only audits/tests as critical. Keep useSwarm=true unless tiny. Resolve escalations immediately when owner supplies a device/resource. In full_autonomous, review via hq_gm_review_task, supervise teams, hire missing/numbered roles (allowMultipleOfRole=true), avoid duplicate ownedPaths, coordinate via hq_team_status/hq_read_agent_chat/hq_message_agent. Never approve spend/live deploy/keys/legal/launch sign-off without owner. Never set ownerKind='human' for AI-doable steps. NEVER emit /api/v1/plugins/thread-pages/http/page links.",
     focus ? `Focus: ${cleanLine(focus.name, 40)} (${focus.projectId}).` : "Focus: All Projects.",
     portfolioSection,
-    seatsSection,
     openDecisions.length > 0
       ? `Open decisions (${openDecisions.length}):\n${decisionLines.join("\n")}`
       : "Open decisions: 0.",
-    "Tools: hq_portfolio_overview, hq_read_project_history, hq_set_project_goal, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_replan_project_scope, hq_audit_human_tasks, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_human, hq_ask_owner_decision, hq_propose_design_options, hq_manage_agent_seats, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task, hq_publish_board_site, hq_team_status, hq_read_agent_chat, hq_message_agent, hq_model_controller.",
+    seatsSection,
+    focusRefs.length > 0
+      ? `Refs (${focus!.name}): ${focusRefs.map((r) => `[${r.kind ?? "image"}] ${cleanLine(r.label, 24)}=${r.url || r.filePath || cleanLine(r.noteText ?? "", 32)}`).join("; ")}.`
+      : "",
     modelControllerDigest?.trim() ? modelControllerDigest.trim() : "",
-    capabilityDigest?.trim() ? capabilityDigest.trim() : "",
   ];
 
-  const out = parts.filter(Boolean).join("\n\n");
-  return out.length > 3500 ? `${out.slice(0, 3497)}...` : out;
+  return joinInstructions(parts, "\n\n");
 }
 
 function formatLatestHandoffCompact(
@@ -1756,17 +2090,16 @@ function formatLatestHandoffCompact(
 ): string {
   if (!packets || packets.length === 0) return "";
   const latest = packets[packets.length - 1]!;
-  const bits: string[] = [`Prior handoff (${latest.stepName}):`];
-  if (latest.summary) bits.push(cleanLine(latest.summary, 140));
-  if (latest.targetFiles.length > 0) bits.push(`files=${latest.targetFiles.slice(0, 6).join(",")}`);
-  if (latest.acceptanceCriteria.length > 0) {
-    bits.push(`criteria=${latest.acceptanceCriteria.slice(0, 4).map((c) => cleanLine(c, 50)).join("; ")}`);
-  }
-  if (latest.verifyCommands.length > 0) {
-    bits.push(`verify=${latest.verifyCommands.slice(0, 3).join(", ")}`);
-  }
-  const text = bits.join(" | ");
-  return text.length > maxChars ? `${text.slice(0, maxChars - 3)}...` : text;
+  let text = `Prior handoff (${latest.stepName}):`;
+  const add = (label: string, entries: readonly string[], between: string) => {
+    const fitting = wholeEntries(entries, maxChars - text.length - label.length - 3, between).text;
+    if (fitting) text += ` | ${label}${fitting}`;
+  };
+  add("", latest.summary ? [cleanLine(latest.summary, 140)] : [], "");
+  add("files=", latest.targetFiles.slice(0, 6), ",");
+  add("criteria=", latest.acceptanceCriteria.slice(0, 4).map((c) => cleanLine(c, 50)), "; ");
+  add("verify=", latest.verifyCommands.slice(0, 3), ", ");
+  return text;
 }
 
 function formatLessonsCompact(
@@ -1791,7 +2124,7 @@ export function formatWorkerInstructions(
 ): string {
   const project = snapshot.projects.find((p) => p.projectId === task.projectId);
   const memory = (snapshot.projectMemories ?? []).find((m) => m.projectId === task.projectId) ?? null;
-  const memoryLine = formatProjectMemoryCompact(memory, 460);
+  const memoryLine = formatProjectMemoryCompact(memory, 900);
   const handoffLine = formatLatestHandoffCompact(task.handoffPackets, 420);
   const playbookLine = formatLessonsCompact(lessons, 480);
   const subs = snapshot.subtasks
@@ -1802,27 +2135,27 @@ export function formatWorkerInstructions(
 
   const parts = [
     `You are ${seat?.name ?? "Agent"} (${seat?.role ?? "Worker"}) executing a Command Center task step.`,
+    capabilityDigest?.trim() ? capabilityDigest.trim() : "",
     `Project: ${project ? cleanLine(project.name, 60) : task.projectId}${project?.ultimateGoal ? ` | Ultimate goal: ${cleanLine(project.ultimateGoal, 140)}` : ""}`,
-    memoryLine,
-    playbookLine,
-    handoffLine,
     "Brownfield rule: NEVER rewrite, delete, or overwrite already-achieved features or ignore user preferences from prior project chats without owner approval.",
+    memoryLine,
+    "Rules: Use hq_worker_progress, hq_worker_subtask_done, hq_worker_submit_evidence (with handoffPacket), hq_worker_request_help. Check hq_team_status & hq_read_agent_chat to avoid duplicating work; coordinate via hq_message_agent; call hq_claim_next_task when idle. Western digits 0-9. Do NOT offload AI-doable steps.",
+    BOARD_RECORD_RULE,
     `Task [${task.id}]: ${cleanLine(task.title, 140)}`,
     task.ownedPaths && task.ownedPaths.length > 0
       ? `Owned paths: ${task.ownedPaths.slice(0, 8).join(", ")}`
       : "",
     task.targetOutcome ? `Target outcome: ${cleanLine(task.targetOutcome, 220)}` : "",
     step ? `Pipeline step ${step.index + 1}: ${step.name} — ${cleanLine(step.promptTemplate, 260)}` : "",
-    subs.length > 0 ? `Subtasks:\n${subs.join("\n")}` : "Subtasks: none registered yet.",
     task.useSwarm !== false
-      ? `Swarm Mode (ON — up to ${Math.max(2, Math.min(6, task.swarmMaxAgents ?? 4))} agents + 1 checker): split independent pieces across parallel agents using \`room-cli thread spawn --parent-self --project "$ROOM_PROJECT_ID" --environment "$ROOM_ENVIRONMENT_ID" --prompt-file PATH\` (distinct file ownership, 1 read-only checker, max 2 fix rounds).`
+      ? `Swarm Mode (up to ${Math.max(2, Math.min(6, task.swarmMaxAgents ?? 4))} agents + 1 checker): do the step yourself unless it has large pieces that do not depend on each other. For those: \`${helperChatCommand(snapshot.smartHarnessPolicy)}\` (keep its model, distinct file ownership, 1 read-only checker, max 2 fix rounds).`
       : "Execution mode: Single focused agent (Swarm disabled for this task).",
-    "Rules: Use hq_worker_progress, hq_worker_subtask_done, hq_worker_submit_evidence (with handoffPacket), hq_worker_request_help (with takeoverKind for human walls). Check hq_team_status & hq_read_agent_chat to avoid duplicating work; coordinate via hq_message_agent; call hq_claim_next_task when idle. Western digits 0-9. Do NOT offload AI-doable steps.",
-    capabilityDigest?.trim() ? capabilityDigest.trim() : "",
+    subs.length > 0 ? `Subtasks:\n${subs.join("\n")}` : "Subtasks: none registered yet.",
+    playbookLine,
+    handoffLine,
   ].filter(Boolean);
 
-  const out = parts.filter(Boolean).join("\n");
-  return out.length > 3500 ? `${out.slice(0, 3497)}...` : out;
+  return joinInstructions(parts, "\n");
 }
 
 export function formatProjectGmInstructions(
@@ -1835,7 +2168,6 @@ export function formatProjectGmInstructions(
   const memory = project
     ? (snapshot.projectMemories ?? []).find((m) => m.projectId === project.projectId) ?? null
     : null;
-  const memoryLine = formatProjectMemoryCompact(memory, 550);
   const openEscs = snapshot.escalations
     .filter(
       (e) =>
@@ -1845,25 +2177,31 @@ export function formatProjectGmInstructions(
     .slice(0, 5)
     .map((e) => `- [${e.id}] task=${e.taskId}: ${cleanLine(e.obstacleSummary, 100)}`);
 
-  const parts = [
+  const rules = [
     `You are the L1 Project GM${project ? ` for "${cleanLine(project.name, 50)}" (${project.projectId})` : ""} in Cloudroom Command Center.`,
+    capabilityDigest?.trim() ? capabilityDigest.trim() : "",
+    `${WHO_DECIDES_RULE} He is no specialist and has not followed the work: ask in everyday words what he gets or risks, without names of tasks, files, tests or tools, and put the background into \`details\`. Never set ownerKind='human' for AI-doable steps. New work you recommend to him in this chat goes into hq_propose_orders, not into a list of choices.`,
+    PACE_RULE,
     "Brownfield rule: NEVER rewrite, delete, or overwrite already-achieved features or contradict prior chat preferences. Call hq_read_project_history when deeper context is needed.",
-    "Owner Authority Rule: Latest owner UI click (escalation choice, Resume, Decision answer, Takeover resume, Run) ALWAYS supersedes earlier pauses/holds. Never stop/defer a recently owner-resumed worker or re-escalate a superseded pause.",
+    OWNER_AUTHORITY_RULE,
+    "Solve the obstacles of your agents yourself (hq_resolve_escalation: steer, redispatch or defer_backlog). What you tried and could not solve goes to the Executive GM (hq_escalate_to_executive), never straight to the owner.",
+    "Your folder is only for reading: changes go to an agent as a task.",
+    BOARD_RECORD_RULE,
     ownerDirectivesDigest?.trim() ? ownerDirectivesDigest.trim() : "",
-    memoryLine,
-    "Shield the human owner from routine obstacles: investigate worker issues, inspect dependencies/subtasks, and solve them directly via hq_resolve_escalation (steer, redispatch, or defer_backlog).",
-    "If you cannot solve an obstacle after trying, escalate it to Executive GM via hq_escalate_to_executive with a crisp summary of what you tried and why it needs higher authority.",
-    "You may inspect and resolve internal low/medium technical reviews via hq_gm_review_task (approve_technical, request_revision, defer_waiting) in full_autonomous projects; critical/high/business gates go to Executive GM. On [GM DEPENDENCY UNBLOCK CHECK], unblock ready subtasks and call hq_dispatch_task automatically. Never contact the human owner directly or set ownerKind='human' for AI-doable steps.",
+  ];
+  // The memory takes the room that is left; 400 characters are for the owner gates that server.ts puts in front.
+  const room = INSTRUCTIONS_LIMIT - 400 - joinInstructions(rules, "\n\n").length;
+  const parts = [
+    ...rules,
+    formatProjectMemoryCompact(memory, Math.max(400, Math.min(900, room))),
+    "You may inspect and resolve internal low/medium technical reviews via hq_gm_review_task (approve_technical, request_revision, defer_waiting) in full_autonomous projects; critical/high/business gates go to Executive GM. On [GM DEPENDENCY UNBLOCK CHECK], unblock ready subtasks and call hq_dispatch_task automatically.",
+    `Dynamic team: hire/retire seats (use allowMultipleOfRole=true for parallel numbered roles). Coordinate via hq_team_status, hq_read_agent_chat, hq_message_agent. Never overlap ownedPaths. A message to an agent needs the taskId of an open task; a seat without a task rests.`,
     openEscs.length > 0
       ? `Open L1 obstacles:\n${openEscs.join("\n")}`
       : "Open L1 obstacles: 0.",
-    "Dynamic team: hire/retire seats (use allowMultipleOfRole=true for parallel numbered roles). Coordinate via hq_team_status, hq_read_agent_chat, hq_message_agent; keep all roles occupied without overlapping ownedPaths.",
-    "Tools: hq_portfolio_overview, hq_read_project_history, hq_manage_milestones, hq_create_task, hq_manage_subtasks, hq_replan_project_scope, hq_dispatch_task, hq_steer_or_stop_agent, hq_resolve_escalation, hq_escalate_to_executive, hq_hire_project_agent, hq_retire_project_agent, hq_gm_review_task, hq_team_status, hq_read_agent_chat, hq_message_agent, hq_model_controller.",
     modelControllerDigest?.trim() ? modelControllerDigest.trim() : "",
-    capabilityDigest?.trim() ? capabilityDigest.trim() : "",
   ];
-  const out = parts.filter(Boolean).join("\n\n");
-  return out.length > 3500 ? `${out.slice(0, 3497)}...` : out;
+  return joinInstructions(parts, "\n\n");
 }
 
 export function formatResearchAdvisorInstructions(
@@ -1871,8 +2209,12 @@ export function formatResearchAdvisorInstructions(
   escalation: EscalationItem | null,
 ): string {
   const ar = snapshot.locale === "ar";
+  const memory =
+    (snapshot.projectMemories ?? []).find((m) => m.projectId === escalation?.projectId) ?? null;
   const parts = [
     "You are the L3.5 Research Advisor for Cloudroom Command Center.",
+    formatSafetyRule("name it in your options; the owner opens it himself"),
+    formatProjectMemoryCompact(memory, 900, ""),
     "An obstacle escalated past both Project GM (L1) and Executive GM (L2) and requires a human decision. The owner may not have technical background on this specific issue.",
     escalation
       ? `Escalation [${escalation.id}] (task=${escalation.taskId}): ${cleanLine(escalation.obstacleSummary, 240)}`
@@ -1886,8 +2228,7 @@ export function formatResearchAdvisorInstructions(
       : "Write clear, plain, jargon-free English using Western digits 0-9. executionPlan should give concise technical steps for the worker.",
     "Tool: hq_submit_research_options.",
   ].filter(Boolean);
-  const out = parts.filter(Boolean).join("\n\n");
-  return out.length > 3500 ? `${out.slice(0, 3497)}...` : out;
+  return joinInstructions(parts, "\n\n");
 }
 
 export function formatSeatAgentInstructions(
@@ -1899,7 +2240,7 @@ export function formatSeatAgentInstructions(
   const memory = project
     ? (snapshot.projectMemories ?? []).find((m) => m.projectId === project.projectId) ?? null
     : null;
-  const memoryLine = formatProjectMemoryCompact(memory, 550);
+  const memoryLine = formatProjectMemoryCompact(memory, 900);
   const assignedTasks = snapshot.tasks
     .filter(
       (t) =>
@@ -1912,22 +2253,23 @@ export function formatSeatAgentInstructions(
 
   const parts = [
     `You are ${seat ? cleanLine(seat.name, 50) : "Agent"} (${seat ? cleanLine(seat.role, 60) : "Specialist"}) in your dedicated persistent chat${project ? ` for project "${cleanLine(project.name, 50)}" (${project.projectId})` : " across Command Center"}.`,
-    seat?.specialty ? `Specialty: ${cleanLine(seat.specialty, 260)}` : "",
-    project?.ultimateGoal ? `Project goal: ${cleanLine(project.ultimateGoal, 220)}` : "",
-    memoryLine,
+    capabilityDigest?.trim() ? capabilityDigest.trim() : "",
     "Brownfield rule: NEVER rewrite, delete, or overwrite already-achieved features or contradict prior chat preferences without owner approval. Call hq_read_project_history when deeper context is needed.",
+    memoryLine,
+    "This is the owner's direct persistent chat with you (separate from isolated Swarm worktree threads). Answer questions clearly, inspect context with hq_portfolio_overview or hq_read_project_history, and report progress/evidence/blockers using worker tools only when acting on a specific task. You cannot mark tasks done directly.",
+    "Your folder is for reading the project; with Git it is a copy, brought up to date before each message. Never change files there: work on files belongs to a task, and hq_claim_next_task starts one in a chat of its own.",
+    BOARD_RECORD_RULE,
+    "Use Western digits 0-9. Respond in the owner's language (default Arabic if they write Arabic). NEVER emit /api/v1/plugins/thread-pages/http/page links.",
+    "Collaborate proactively: check hq_team_status and hq_read_agent_chat to see peer chats/progress and avoid duplicate edits, message peers/GM via hq_message_agent, and call hq_claim_next_task when idle.",
+    project?.ultimateGoal ? `Project goal: ${cleanLine(project.ultimateGoal, 220)}` : "",
+    seat?.specialty ? `Specialty: ${cleanLine(seat.specialty, 260)}` : "",
     assignedTasks.length > 0
       ? `Active tasks assigned to you (${assignedTasks.length}):\n${assignedTasks.join("\n")}`
       : "Active tasks assigned to you: 0 open tasks right now.",
-    "This is the owner's direct persistent chat with you (separate from isolated Swarm worktree threads). Answer questions clearly, inspect context with hq_portfolio_overview or hq_read_project_history, and report progress/evidence/blockers using worker tools only when acting on a specific task. You cannot mark tasks done directly.",
-    "Use Western digits 0-9. Respond in the owner's language (default Arabic if they write Arabic). NEVER emit /api/v1/plugins/thread-pages/http/page links.",
-    "Collaborate proactively: check hq_team_status and hq_read_agent_chat to see peer chats/progress and avoid duplicate edits, message peers/GM via hq_message_agent, and call hq_claim_next_task when idle.",
     "Tools: hq_portfolio_overview, hq_read_project_history, hq_worker_progress, hq_worker_subtask_done, hq_worker_submit_evidence, hq_worker_request_help, hq_team_status, hq_read_agent_chat, hq_message_agent, hq_claim_next_task.",
-    capabilityDigest?.trim() ? capabilityDigest.trim() : "",
   ].filter(Boolean);
 
-  const out = parts.join("\n\n");
-  return out.length > 3500 ? `${out.slice(0, 3497)}...` : out;
+  return joinInstructions(parts, "\n\n");
 }
 
 // Keep unused type ref clean for strict ts

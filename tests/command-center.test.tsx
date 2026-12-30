@@ -1,28 +1,45 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { act, fireEvent, render, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { experimental_scanPublicSdkOnly } from "@cloudroom-dev/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
-import { TeamStudio } from "../src/app/TeamStudio";
-import { ClarificationCards } from "../src/app/ClarificationCards";
-import { DeskMonitor } from "../src/app/DeskMonitor";
-import { NeedsYouCard } from "../src/app/NeedsYouCard";
-import { ReviewDrawer } from "../src/app/ReviewDrawer";
+import { TaskDetails, TaskSheet } from "../src/app/TaskSheet";
 import {
   emptyBoardSnapshot,
   evaluateHumanOnlyClaim,
 } from "../src/shared/model";
+import { heldKey } from "../src/shared/held-action";
+import { buildProjectIconUrl } from "../src/shared/project-identity";
+import { ownerTime, ownName, taskName, type BoardSnapshot, type TaskItem } from "../src/shared/ui-model";
+import type { OwnerAct } from "../src/server/held-actions";
 import {
   applySnapshot,
-  setActiveTab,
-  setGmAutoStartProjectId,
-  setGmChatScope,
-  setPlanView,
-  setSelectedProjectId,
+  resetUiStateForTest,
 } from "../src/app/store";
-import { GmChatFixedTab } from "../app";
+import { keptState } from "../src/app/ui";
+
+/** The details beside the page, as the last press on the page opened them. */
+async function openedDetails(page: ReturnType<typeof renderSlot>, rpc: Record<string, unknown>) {
+  const app = await loadPluginApp(() => import("../app"));
+  const tab = app.navPanels[0]!.fixedTabs!.find((t) => t.id === "agent-inspector")!;
+  const target = page.inspection.experimental_fixedTabOpenCalls.at(-1)?.target;
+  const details = renderSlot(tab as never, {} as never, {
+    rpc: { getTaskEvidenceDetails: () => ({ evidence: [] }), ...rpc } as never,
+    experimental_fixedTabTarget: { panelId: "command-center", tabId: "agent-inspector", target } as never,
+  });
+  onTestFinished(() => details.lifecycle.unmount());
+  return { target, details: within(details.container) };
+}
+
+/** The server keeps a press for a few seconds before it carries it out. */
+const withHeld = (board: BoardSnapshot, { kind }: OwnerAct, key: string): BoardSnapshot => ({
+  ...board,
+  updatedAt: board.updatedAt + 1,
+  heldActions: [...(board.heldActions ?? []), { key, kind, state: "held", projectId: null, label: "", error: null, createdAt: 0 }],
+});
 
 describe("Command Center v2 frontend & compliance", () => {
   it("registers navPanel with 2 fixedTabs (GM Chat & Agent Inspector) and thread header badge", async () => {
@@ -36,69 +53,6 @@ describe("Command Center v2 frontend & compliance", () => {
     ]);
   });
 
-  it("renders TeamStudio SVG desks with real status indicators and handles desk selection", () => {
-    const snap = emptyBoardSnapshot(100);
-    snap.tasks.push({
-      id: "t1",
-      projectId: "proj_1",
-      milestoneId: null,
-      title: "Build SVG studio",
-      targetOutcome: "Render live team desks",
-      description: "",
-      assignedSeatId: "seat_builder",
-      ownerKind: "agent",
-      stage: "doing",
-      priority: 1,
-      progressPct: 65,
-      pipelineTemplateId: "pipe_standard",
-      currentStepIndex: 1,
-      activeThreadId: "thr_1",
-      environmentId: "env_1",
-      branchName: null,
-      threadVisibility: "hidden",
-      useSwarm: true,
-      swarmMaxAgents: 4,
-      riskLevel: "low",
-      approvalSource: "none",
-      reviewLane: "owner",
-      approvedBySeatId: null,
-      approvalAuditNote: "",
-      reviewLaneEnteredAt: null,
-      blockedKind: "none",
-      blockedReason: "",
-      autoRevisionCount: 0,
-      criticVerdict: "none",
-      criticSummary: "",
-      lastHeartbeatAt: null,
-      lastError: null,
-      humanOnlyReason: null,
-      humanOnlyJustification: "",
-      createdAt: 100,
-      updatedAt: 100,
-    });
-
-    const onSelect = vi.fn();
-    const { getByRole, getByText } = render(
-      <TeamStudio
-        seats={snap.seats}
-        tasks={snap.tasks}
-        subtasks={snap.subtasks}
-        threadsById={new Map()}
-        locale="en"
-        selectedSeatId={null}
-        onSelectSeat={onSelect}
-      />,
-    );
-
-    expect(getByRole("img")).toBeTruthy();
-    expect(getByText("(65%)")).toBeTruthy();
-    const builderDesk = getByRole("button", {
-      name: /Builder, Implementation Engineer, WORKING, 65%/i,
-    });
-    fireEvent.click(builderDesk);
-    expect(onSelect).toHaveBeenCalledTimes(1);
-  });
-
   it("enforces anti-slop CSS rules, dedicated scroll viewport, mobile 48px targets, logical RTL properties, and reduced motion", () => {
     const css = readFileSync(path.resolve(__dirname, "../app.css"), "utf-8");
     const lower = css.toLowerCase();
@@ -109,239 +63,23 @@ describe("Command Center v2 frontend & compliance", () => {
     expect(lower).not.toContain("animate-ping");
     expect(css).not.toMatch(/border-left:\s*[3-9]px/i);
     expect(css).not.toMatch(/border-inline-start:\s*[3-9]px/i);
-    expect(css).toContain("inset-inline-start: 0");
+    expect(css).toMatch(/\n  inset-inline-(start|end): /);
     expect(css).toContain("min-height: 48px");
-    expect(css).toContain("overflow-y: auto;");
-    expect(css).toContain(".cc-app-main");
-    expect(css).toContain(".cc-milestone-group");
-    expect(css).toContain(".cc-step-stepper");
+    // Every page scrolls by itself, under the header and over the writing box.
+    expect(css).toMatch(/\n\.cc-home \{[^}]*overflow-y: auto;/);
     expect(css).toContain(".cc-ltr-num");
-    expect(css).toContain(".cc-mission-bar");
-    expect(css).toContain(".cc-desk-grid");
     expect(css).toContain("direction: ltr;");
     expect(css).toContain("@media (prefers-reduced-motion: reduce)");
     expect(css).toContain(".cc-gm-exec-frame");
-    expect(css).toContain(".cc-gm-exec-chatbox");
     expect(css).toContain("@keyframes ccGoldFrameSheen");
     const reducedBlock = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
     expect(reducedBlock).toContain(".cc-gm-exec-sheen::before");
-    expect(reducedBlock).toContain(".cc-gm-exec-chatbox::before");
-    expect(reducedBlock).toContain(".cc-gm-crown-badge");
-    expect(reducedBlock).toContain(".cc-btn-gm-exec::after");
   });
 
-  it("renders ClarificationCards with Accept all recommendations button that selects recommended options", () => {
-    const { getByRole } = renderSlot(
-      { component: ClarificationCards },
-      {
-        locale: "ar",
-        projects: [
-          {
-            projectId: "proj_1",
-            name: "Atlas",
-            kind: "standard",
-            gitRemoteUrl: null,
-            sourcePath: null,
-            ultimateGoal: "Ship game",
-            status: "active",
-            defaultPipelineTemplateId: "pipe_standard",
-            autoAdvancePipeline: true,
-            gmMode: "auto",
-            gmProviderId: null,
-            gmModel: null,
-            gmReasoningLevel: null,
-            gmPermissionMode: null,
-            gmThreadId: null,
-            autopilotEnabled: true,
-            useSwarmByDefault: true,
-            designAutopilot: true,
-            hasDesignReference: false,
-            intakeStatus: "awaiting_answers",
-            autonomyMode: "supervised",
-            autoApproveMaxRisk: "medium",
-            maxConcurrentSwarms: 3,
-            maxAutoRevisions: 2,
-            pausedByOwner: false,
-            autoPublishSiteOnMilestone: false,
-            projectGmOpsThreadId: null,
-            autoResearchBeforeHuman: true,
-            updatedAt: 100,
-          },
-        ],
-        cards: [
-          {
-            id: "dec_1",
-            projectId: "proj_1",
-            taskId: null,
-            prompt: "Choose target",
-            choices: ["Web", "Android"],
-            recommendedChoices: ["Web"],
-            recommendation: "Start with Web",
-            selectionMode: "single",
-            allowManual: true,
-            category: "requirements",
-            blocking: true,
-            designOptions: [],
-            appliedChoice: null,
-            selectedChoices: [],
-            manualAnswer: null,
-            status: "open",
-            answer: null,
-            createdAt: 100,
-            answeredAt: null,
-          },
-          {
-            id: "dec_design",
-            projectId: "proj_1",
-            taskId: null,
-            prompt: "Pick UI direction",
-            choices: ["Minimal", "Friendly", "Compact"],
-            recommendedChoices: ["Minimal"],
-            recommendation: "Continuing with Minimal",
-            selectionMode: "single",
-            allowManual: true,
-            category: "design",
-            blocking: false,
-            designOptions: [
-              {
-                id: "opt1",
-                title: "Minimal",
-                concept: "Calm layout",
-                layout: "Rail + main",
-                palette: ["#181818", "#6448a8"],
-                uxStrengths: "Clear",
-                tradeoffs: "Sparse",
-                tags: ["minimal"],
-                recommended: true,
-              },
-              {
-                id: "opt2",
-                title: "Friendly",
-                concept: "Rounded cards",
-                layout: "Grid",
-                palette: ["#222224", "#10a37f"],
-                uxStrengths: "Warm",
-                tradeoffs: "Taller",
-                tags: ["cards"],
-                recommended: false,
-              },
-              {
-                id: "opt3",
-                title: "Compact",
-                concept: "Dense tables",
-                layout: "Split",
-                palette: ["#111115", "#4d88f7"],
-                uxStrengths: "Fast scan",
-                tradeoffs: "Tighter",
-                tags: ["compact"],
-                recommended: false,
-              },
-            ],
-            appliedChoice: "Minimal",
-            selectedChoices: [],
-            manualAnswer: null,
-            status: "open",
-            answer: null,
-            createdAt: 101,
-            answeredAt: null,
-          },
-        ],
-      },
-      { pluginId: "command-center" },
-    );
-
-    const acceptBtn = getByRole("button", { name: "اعتمد كل التوصيات وابدأ فوراً" });
-    fireEvent.click(acceptBtn);
-    expect(getByRole("radio", { name: /Web/i }).getAttribute("aria-checked")).toBe("true");
-    expect(getByRole("radio", { name: /Minimal/i }).getAttribute("aria-checked")).toBe("true");
-    expect(getByRole("button", { name: /إرسال \(2\)/ })).toBeTruthy();
-  });
-
-  it("renders NeedsYouCard with top 3 research solutions, research button, and collapsed trail", () => {
-    const { getByText, getByRole } = renderSlot(
-      { component: NeedsYouCard },
-      {
-        locale: "ar",
-        taskTitle: "T3.2: اختبار الحمل الإنتاجي",
-        projectName: "Atlas",
-        escalation: {
-          id: "esc_1",
-          projectId: "proj_1",
-          taskId: "t1",
-          workerThreadId: "thr_1",
-          level: "human",
-          obstacleSummary: "Port 22 closed",
-          rawDetails: "TCP failed",
-          attempts: [
-            { level: "project_gm", summary: "Checked credentials", action: "escalated_to_executive", createdAt: 1 },
-          ],
-          l1Attempts: 1,
-          l2Attempts: 1,
-          plainSummary: "يلزم فتح منفذ SSH مؤقتاً أو الاعتماد على اختبار محلي.",
-          whyHumanNeeded: "صلاحية جدار الحماية بيد المالك فقط.",
-          recommendedAction: "فتح المنفذ مؤقتاً",
-          choices: [],
-          researchStatus: "ready",
-          researchThreadId: null,
-          researchSolutions: [
-            {
-              rank: 1,
-              title: "فتح المنفذ مؤقتاً",
-              plainSummary: "أسرع وأكثر أماناً لمدة 15 دقيقة.",
-              pros: "حل كامل",
-              cons: "إجراء دقيقة",
-              effort: "1د",
-              risk: "low",
-              confidence: 92,
-              executionPlan: "Scoped SSH rule",
-              recommended: true,
-            },
-            {
-              rank: 2,
-              title: "استخدام Bastion",
-              plainSummary: "بدون فتح منفذ عام.",
-              pros: "أمان أعلى",
-              cons: "خطوات إضافية",
-              effort: "10د",
-              risk: "low",
-              confidence: 84,
-              executionPlan: "OCI Bastion",
-              recommended: false,
-            },
-            {
-              rank: 3,
-              title: "التأجيل المؤقت",
-              plainSummary: "استمرار المهام الأخرى الآن.",
-              pros: "صفر مخاطرة",
-              cons: "تأخير الإطلاق",
-              effort: "0د",
-              risk: "low",
-              confidence: 78,
-              executionPlan: "Defer",
-              recommended: false,
-            },
-          ],
-          resolutionSummary: "",
-          resolvedBy: "none",
-          levelEnteredAt: 100,
-          createdAt: 100,
-          updatedAt: 100,
-        },
-      },
-      { pluginId: "command-center" },
-    );
-
-    expect(getByText("التوصية الأفضل")).toBeTruthy();
-    expect(getByText("فتح المنفذ مؤقتاً")).toBeTruthy();
-    expect(getByText("استخدام Bastion")).toBeTruthy();
-    expect(getByText("التأجيل المؤقت")).toBeTruthy();
-    expect(getByRole("button", { name: "تعميق البحث" })).toBeTruthy();
-  });
-
-  it("collapses long technical evidence and subtasks inside ReviewDrawer by default", () => {
+  it("collapses long technical evidence and subtasks inside the details of a task by default", () => {
     const snap = emptyBoardSnapshot(100);
-    const { container, getAllByText } = renderSlot(
-      { component: ReviewDrawer },
+    const { container } = renderSlot(
+      { component: TaskDetails },
       {
         locale: "ar",
         seat: snap.seats[1]!,
@@ -382,8 +120,8 @@ describe("Command Center v2 frontend & compliance", () => {
           id: "t_1",
           projectId: "proj_1",
           milestoneId: null,
-          title: "T3.2: اختبار الحمل",
-          targetOutcome: "توثيق السعة القصوى",
+          title: "B3.2: قياس الحمل",
+          targetOutcome: "كتابة دليل حدود السعة",
           description: "",
           assignedSeatId: "seat_architect",
           ownerKind: "agent",
@@ -420,70 +158,111 @@ describe("Command Center v2 frontend & compliance", () => {
       { pluginId: "command-center" },
     );
 
-    expect(getAllByText("200 OK across endpoints").length).toBeGreaterThanOrEqual(1);
-    expect(container.querySelector(".cc-ev-summary-block .cc-hero-goal-text")?.textContent).toBe(
-      "200 OK across endpoints",
-    );
-    const details = container.querySelector("details.cc-calm-details");
-    expect(details).toBeTruthy();
-    expect(details?.hasAttribute("open")).toBe(false);
+    // First comes what the work is for, in his language. What only a specialist reads stands under one line.
+    expect(container.querySelector(".cc-hero-goal-text")?.textContent).toBe("الهدف: كتابة دليل حدود السعة");
+    const technical = ["200 OK across endpoints", "SHA-256: 689a29ac05f3", "Subtask 1"];
+    for (const text of technical) expect(container.textContent).not.toContain(text);
+    fireEvent.click(within(container).getByRole("button", { name: "التفاصيل التقنية" }));
+    fireEvent.click(within(container).getByRole("button", { name: /^كل ما كُتب عن هذا العمل/ }));
+    for (const text of technical) expect(container.textContent).toContain(text);
   });
 
-  it("renders DeskMonitor with autonomy controls, pause button, and attention dock", () => {
-    const snap = emptyBoardSnapshot(100);
-    snap.projects.push({
-      projectId: "proj_1",
-      name: "Atlas",
-      kind: "standard",
-      gitRemoteUrl: null,
-      sourcePath: null,
-      ultimateGoal: "Ship release cleanly",
-      status: "active",
-      defaultPipelineTemplateId: "pipe_standard",
-      autoAdvancePipeline: true,
-      gmMode: "auto",
-      gmProviderId: null,
-      gmModel: null,
-      gmReasoningLevel: null,
-      gmPermissionMode: null,
-      gmThreadId: null,
-      autopilotEnabled: true,
-      useSwarmByDefault: true,
-      designAutopilot: true,
-      hasDesignReference: false,
-      intakeStatus: "running",
-      autonomyMode: "autopilot_gated",
-      autoApproveMaxRisk: "medium",
-      maxConcurrentSwarms: 3,
-      maxAutoRevisions: 2,
-      pausedByOwner: false,
-      autoPublishSiteOnMilestone: false,
-      projectGmOpsThreadId: null,
-      autoResearchBeforeHuman: true,
-      updatedAt: 100,
+  const reviewTask = {
+    id: "t_1",
+    projectId: "proj_1",
+    title: "Map screen",
+    targetOutcome: "",
+    description: "",
+    assignedSeatId: null,
+    ownerKind: "agent",
+    stage: "review",
+    progressPct: 90,
+    riskLevel: "low",
+    approvalSource: "none",
+    reviewLane: "owner",
+    blockedKind: "none",
+    blockedReason: "",
+    criticVerdict: "none",
+    criticSummary: "",
+    humanOnlyReason: null,
+    createdAt: 100,
+    updatedAt: 100,
+  } as unknown as TaskItem;
+
+  it.each([
+    ["the owner's button", "owner", ["Approve the work"]],
+    ["the exception in the technical details", "executive_review", ["Technical details", "Approve it as it is now", "Approve it anyway"]],
+  ] as const)("while the approval by %s is still on its way, the sheet does not say it is missing", async (_way, reviewLane, buttons) => {
+    const snap = { ...emptyBoardSnapshot(100), locale: "en" as const };
+    snap.projects.push({ projectId: "proj_1", name: "Atlas" } as (typeof snap.projects)[number]);
+    snap.tasks.push({ ...reviewTask, reviewLane });
+    snap.evidence.push({
+      id: "ev_1", taskId: "t_1", subtaskId: null, authorSeatId: null, kind: "report", summary: "All pages open.",
+      details: "", attachments: [], highlights: [], caveats: [], createdAt: 100,
     });
-    const { getByRole } = renderSlot(
-      { component: DeskMonitor },
+    applySnapshot(snap);
+    const held = { key: "review_t_1", kind: "approve", state: "held", projectId: "proj_1", label: "Map screen", error: null, createdAt: 101 } as const;
+    const { container, unmount } = renderSlot(
+      { component: () => <TaskSheet taskId="t_1" onLeave={() => undefined} /> },
+      {},
       {
-        snapshot: snap,
-        selectedProject: snap.projects[0]!,
-        locale: "ar",
-        onInspectTask: vi.fn(),
+        pluginId: "command-center",
+        rpc: {
+          getTaskEvidenceDetails: () => ({ evidence: snap.evidence }),
+          holdOwnerAction: () => ({ outcome: "held", snapshot: { ...snap, updatedAt: 101, heldActions: [held] } }),
+        } as never,
       },
-      { pluginId: "command-center" },
     );
-    expect(getByRole("heading", { name: "Atlas", level: 2 })).toBeTruthy();
-    expect(getByRole("button", { name: "طيار آلي + بوابات" }).getAttribute("aria-pressed")).toBe("true");
-    expect(getByRole("button", { name: "إيقاف مؤقت للكل" })).toBeTruthy();
-    expect(getByRole("button", { name: "تحديث الموجز" })).toBeTruthy();
+    onTestFinished(() => {
+      unmount();
+      resetUiStateForTest();
+      keptState.clear();
+    });
+    const drawer = within(container);
+    for (const name of buttons) {
+      const field = drawer.queryByRole("textbox", { name: /Write a word/ });
+      if (field) fireEvent.change(field, { target: { value: "I looked at it myself" } });
+      fireEvent.click(drawer.getByRole("button", { name }));
+    }
+    await waitFor(() => expect(container.querySelector(".cc-state")!.textContent).toBe("You approved it"));
+    expect(container.querySelector(".cc-work-when")).toBeNull();
+    for (const name of buttons.filter((name) => name !== "Technical details")) expect(drawer.queryByRole("button", { name })).toBeNull();
+
+    const done = { ...reviewTask, reviewLane, stage: "done", progressPct: 100, approvalSource: "local_call" } as TaskItem;
+    act(() => applySnapshot({ ...snap, updatedAt: 102, tasks: [done] }));
+    expect(container.querySelector(".cc-work-when")?.textContent).toContain("approved from your computer");
   });
 
-  it("makes entire project card a single clickable button (no nested buttons) and evaluates human-only claims accurately", async () => {
+  it.each([
+    ["none", null, null],
+    ["auto_critic", "approved by the team's automatic check", "اعتمده الفحص الآلي للفريق"],
+    ["gm_project", "approved by the project's manager", "اعتمده مدير المشروع"],
+    ["gm_executive", "approved by the executive manager", "اعتمده المدير التنفيذي"],
+    ["local_call", "approved from your computer", "اعتُمد من جهازك"],
+  ] as const)("the details of a finished task say when it was finished and who approved it: %s", (approvalSource, en, ar) => {
+    const snap = emptyBoardSnapshot(100);
+    const task = { ...reviewTask, stage: "done", progressPct: 100, approvalSource } as TaskItem;
+    for (const locale of ["en", "ar"] as const) {
+      const { container, unmount } = renderSlot(
+        { component: TaskDetails },
+        { locale, seat: null, pipeline: snap.pipelines[0]!, subtasks: [], evidence: [], task },
+        { pluginId: "command-center" },
+      );
+      const line = container.querySelector(".cc-work-when")!;
+      const when = ownerTime(task.updatedAt, Date.now(), locale);
+      expect(line.querySelector("bdi")!.textContent).toBe(when);
+      expect(line.textContent).toBe((locale === "ar" ? `أُنجز ${when}` : `Finished ${when}`) + (en ? (locale === "ar" ? `، و${ar}` : `, ${en}`) : ""));
+      unmount();
+    }
+  });
+
+  it("makes entire project row and card a single clickable button (no nested buttons) and evaluates human-only claims accurately", async () => {
+    resetUiStateForTest();
     const app = await loadPluginApp(() => import("../app"));
     const snap = emptyBoardSnapshot(100);
     snap.projects.push({
       projectId: "proj_no_goal",
-      name: "Barq",
+      name: "Basil",
       kind: "standard",
       gitRemoteUrl: null,
       sourcePath: null,
@@ -512,6 +291,7 @@ describe("Command Center v2 frontend & compliance", () => {
       autoResearchBeforeHuman: true,
       updatedAt: 100,
     });
+    snap.projects.push({ ...snap.projects[0]!, projectId: "proj_goal", name: "Riwaq", ultimateGoal: "Open the gallery" });
 
     const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
       rpc: {
@@ -531,19 +311,23 @@ describe("Command Center v2 frontend & compliance", () => {
       },
     });
 
-    fireEvent.click(await slot.findByRole("tab", { name: "المشاريع" }));
-    const cardBtns = await slot.findAllByRole("button", { name: /Barq/i });
-    const cardBtn = cardBtns.find(
-      (el) =>
-        el.classList.contains("cc-project-card") ||
-        el.classList.contains("cc-idle-project-chip"),
-    );
-    expect(cardBtn).toBeTruthy();
-    expect(cardBtn!.querySelector("button")).toBeNull();
-    fireEvent.click(cardBtn!);
-    // Unconfigured project card lands straight on Plan -> Ultimate goal input
-    expect(await slot.findByLabelText("الهدف النهائي للمشروع")).toBeTruthy();
-    slot.lifecycle.unmount();
+    onTestFinished(() => slot.lifecycle.unmount());
+
+    const row = within(await slot.findByRole("region", { name: "مشاريعك" })).getByRole("listitem");
+    const rowBtn = within(row).getByRole("button", { name: /Riwaq/ });
+    expect([...row.children]).toEqual([rowBtn]);
+    fireEvent.click(rowBtn);
+    expect(slot.getByRole("heading", { name: "Riwaq", level: 1 })).toBeTruthy();
+    expect(slot.getByText("Open the gallery")).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "رجوع إلى الرئيسية" }));
+
+    fireEvent.click(slot.getByRole("button", { name: /^كل المشاريع/ }));
+    const other = slot.getByRole("button", { name: /^Basil/ });
+    expect([...other.closest("li")!.children]).toEqual([other]);
+    fireEvent.click(other);
+    // Its page asks for the goal at once.
+    expect(slot.getByRole("heading", { name: "Basil", level: 1 })).toBeTruthy();
+    expect(slot.getByRole("textbox", { name: "هدف المشروع" })).toBeTruthy();
 
     // Real Atlas Arabic/English audit checks
     expect(
@@ -555,13 +339,19 @@ describe("Command Center v2 frontend & compliance", () => {
 
     expect(
       evaluateHumanOnlyClaim({
-        title: "تشغيل حزمة Windows العامة من مجلد نظيف واختبار اللعب الحي",
+        title: "تشغيل حزمة Windows من مجلد جديد واختبار الاستخدام الحي",
       }).verdict,
     ).toBe("ai_doable");
 
+    // The team signs apps itself; only a key that is gone needs him.
+    for (const title of ["توقيع التطبيق لكل الأجهزة", "توقيع النسخة بمفتاح التوقيع", "Sign the release APK"]) {
+      expect(evaluateHumanOnlyClaim({ title })).toMatchObject({ verdict: "ai_doable", humanSignals: [] });
+    }
+    expect(evaluateHumanOnlyClaim({ title: "مفتاح التوقيع مفقود" }).verdict).toBe("confirmed_human");
+
     expect(
       evaluateHumanOnlyClaim({
-        title: "تثبيت حزمة Android 2.0.5 Release الموقّعة على هاتفين وجهاز Android TV",
+        title: "تثبيت حزمة Android 3.1.0 Release الموقّعة على هاتفين وجهاز لوحي",
       }).verdict,
     ).toBe("confirmed_human");
 
@@ -572,7 +362,8 @@ describe("Command Center v2 frontend & compliance", () => {
     ).toBe("confirmed_human");
   });
 
-  it("supports per-project agent model selections in Settings and Pre-Autopilot Plan drawer (even without a goal)", async () => {
+  it("lets him choose the models of one project on its settings page (even without a goal)", async () => {
+    resetUiStateForTest();
     const app = await loadPluginApp(() => import("../app"));
     const snap = emptyBoardSnapshot(100);
     snap.projects.push(
@@ -639,7 +430,7 @@ describe("Command Center v2 frontend & compliance", () => {
         updatedAt: 100,
       },
     );
-    // Global default pool on Builder so "Copy default" button is visible when empty
+    // The builder has a model of its own in all projects.
     snap.seats = snap.seats.map((s) =>
       s.id === "seat_builder"
         ? {
@@ -651,15 +442,11 @@ describe("Command Center v2 frontend & compliance", () => {
           }
         : s,
     );
-    snap.focusedProjectId = "proj_a";
 
     const upsertCalls: Array<Record<string, unknown>> = [];
-    const resetCalls: Array<Record<string, unknown>> = [];
+    const changeCalls: Array<Record<string, unknown>> = [];
     let liveSnap = { ...snap };
     applySnapshot(liveSnap);
-    setSelectedProjectId("proj_a");
-    setActiveTab("plan");
-    setPlanView("list");
 
     const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
       rpc: {
@@ -713,60 +500,60 @@ describe("Command Center v2 frontend & compliance", () => {
           };
           return { snapshot: liveSnap };
         },
-        resetProjectSeatOverrides: (input: unknown) => {
-          const p = input as { projectId: string; seatId?: string };
-          resetCalls.push(p as unknown as Record<string, unknown>);
-          liveSnap = {
-            ...liveSnap,
-            projectSeatOverrides: liveSnap.projectSeatOverrides.filter((o) =>
-              p.seatId ? !(o.projectId === p.projectId && o.seatId === p.seatId) : o.projectId !== p.projectId,
-            ),
-          };
-          return { snapshot: liveSnap };
+        changeModels: (input: unknown) => {
+          changeCalls.push(input as Record<string, unknown>);
+          liveSnap = { ...liveSnap, projectSeatOverrides: liveSnap.projectSeatOverrides.filter((o) => o.projectId !== "proj_a") };
+          return { change: { seats: [], overrides: [], projects: [], managers: null }, snapshot: liveSnap };
         },
       },
     });
 
-    // 1. Pre-Autopilot drawer in Plan tab on Alpha (no ultimate goal yet!)
+    onTestFinished(() => slot.lifecycle.unmount());
+
+    // 1. The settings of Alpha, which has no goal yet.
     const pView = within(slot.container);
-    fireEvent.click(await pView.findByRole("tab", { name: "الخطة" }));
-    await pView.findByRole("heading", { name: "Alpha", level: 2 });
-    const toggleBtn = await pView.findByRole("button", {
-      name: "تخصيص نماذج المشروع قبل التشغيل",
-    });
+    fireEvent.click(await pView.findByRole("button", { name: /^كل المشاريع/ }));
+    fireEvent.click(await pView.findByRole("button", { name: /^Alpha/ }));
+    await pView.findByRole("heading", { name: "Alpha", level: 1 });
+    fireEvent.click(pView.getByRole("button", { name: "خيارات المشروع Alpha" }));
+    fireEvent.click(await within(document.body).findByRole("button", { name: "إعدادات المشروع" }));
+    const toggleBtn = pView.getByRole("button", { name: "النماذج" });
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(toggleBtn);
-    expect(await pView.findByText("مدير المشروع (GM)")).toBeTruthy();
+    // One choice for the whole project, and the agents by themselves behind one more line.
+    expect((await pView.findByRole("radio", { name: "مثل كل المشاريع" })).getAttribute("aria-checked")).toBe("true");
+    const press = (name: string | RegExp, role = "button") => fireEvent.click(pView.getByRole(role, { name }));
+    press(/^كل وكيل وحده/);
+    press(new RegExp(`^${ownName(snap.seats.find((s) => s.id === "seat_builder")!.name, true)}`));
+    fireEvent.click(pView.getAllByRole("radio", { name: "بقائمتك" }).at(-1)!);
+    await waitFor(() => expect(upsertCalls).toMatchObject([{ projectId: "proj_a", seatId: "seat_builder", modelMode: "auto" }]));
 
-    // Switch Builder accordion open in project override panel, set custom, and copy default pool
-    const editBtns = await pView.findAllByRole("button", { name: "تعديل" });
-    fireEvent.click(editBtns[1]!); // Architect=0, Builder=1
-    fireEvent.click(await pView.findByRole("button", { name: "مخصص للمشروع" }));
-    const copyBtn = await pView.findByRole("button", { name: "نسخ من الافتراضي" });
-    fireEvent.click(copyBtn);
-    expect(upsertCalls.some((c) => c.projectId === "proj_a" && c.seatId === "seat_builder")).toBe(true);
+    // 2. The settings of the whole board
+    for (const page of ["Alpha", "كل المشاريع", "الرئيسية"]) fireEvent.click(pView.getByRole("button", { name: `رجوع إلى ${page}` }));
+    fireEvent.click(await pView.findByRole("button", { name: "الإعدادات" }));
+    press(/^إعدادات كل مشروع/);
+    press("Alpha");
+    expect(pView.getByRole("heading", { level: 1 }).textContent).toBe("إعدادات Alpha");
+    press("النماذج");
+    // The builder, and the manager of this project, who follows his list.
+    press(/^كل وكيل وحده.*اثنان لهما اختيار آخر/);
+    press("اجعلهم كلهم مثل المشروع");
+    await waitFor(() => expect(changeCalls).toMatchObject([{ likeProject: "proj_a" }]));
 
-    // 2. Settings tab opens on Project Overrides sub-tab (since proj_a is selected)
-    fireEvent.click(await pView.findByRole("tab", { name: "الإعدادات" }));
-    expect(await pView.findByText("نماذج وكلاء المشروع")).toBeTruthy();
-    expect(await pView.findByLabelText("اختر المشروع لتخصيص وكلائه")).toBeTruthy();
-
-    const resetBtn = await pView.findByRole("button", { name: "إعادة الكل للافتراضي" });
-    fireEvent.click(resetBtn);
-    expect(resetCalls).toEqual([{ projectId: "proj_a" }]);
-
-    // Switching to Default models sub-tab shows Global Default Agent Model Pools
-    fireEvent.click(await pView.findByRole("tab", { name: "النماذج الافتراضية" }));
-    expect(await pView.findByText(/النماذج الافتراضية للوكلاء/)).toBeTruthy();
-
-    // Switching to Taste & automation sub-tab works cleanly
-    fireEvent.click(await pView.findByRole("tab", { name: "الذوق والأتمتة" }));
-    expect(await pView.findByText(/تفضيلات الذوق الفعّالة/)).toBeTruthy();
-
-    slot.lifecycle.unmount();
+    // One step back is the page he came from, not the project. There stand the agents of all projects and his taste.
+    press("رجوع إلى الإعدادات");
+    expect(pView.getByRole("heading", { level: 1 }).textContent).toBe("الإعدادات");
+    expect(document.activeElement?.textContent).toMatch(/^إعدادات كل مشروع/);
+    press("متقدم");
+    press(/^نماذج لكل وكيل/);
+    expect(pView.getByRole("button", { name: /^مديرو المشاريع/ })).toBeTruthy();
+    press(/^ذوقك كما تعلّمه الفريق/);
+    expect(pView.queryByRole("button", { name: /^مديرو المشاريع/ })).toBeNull();
+    expect(pView.getByRole("button", { name: "أخبر الفريق" })).toBeTruthy();
   });
 
-  it("renders v5.0 Focus triage (batch approve, evidence line, orphaned blocked), active-first Projects, and collapsed subtasks in Plan", async () => {
+  it("renders the triage of the first page: what stands still first, finished work opened before it is approved", async () => {
+    resetUiStateForTest();
     const app = await loadPluginApp(() => import("../app"));
     const snap = emptyBoardSnapshot(100);
     snap.projects.push(
@@ -803,7 +590,7 @@ describe("Command Center v2 frontend & compliance", () => {
       },
       {
         projectId: "proj_idle",
-        name: "Barq",
+        name: "Basil",
         kind: "standard",
         gitRemoteUrl: null,
         sourcePath: null,
@@ -956,6 +743,7 @@ describe("Command Center v2 frontend & compliance", () => {
       authorSeatId: "seat_qa",
       kind: "report",
       summary: "نجحت كل اختبارات v5.12 بنسبة 100%",
+      forOwner: "صار التحديث يصل دون إعادة تشغيل.",
       details: "",
       attachments: [],
       highlights: [],
@@ -994,66 +782,126 @@ describe("Command Center v2 frontend & compliance", () => {
         updatedAt: 101,
       },
     );
-    snap.focusedProjectId = null;
     applySnapshot(snap);
-    setSelectedProjectId(null);
-    setActiveTab("focus");
-    setPlanView("list");
 
-    const batchCalls: Array<unknown> = [];
+    let live = snap;
+    const approved: Array<unknown> = [];
     const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
       rpc: {
-        getBoardSnapshot: () => ({ snapshot: snap }),
-        focusGmProject: () => ({ snapshot: snap }),
+        getBoardSnapshot: () => ({ snapshot: live }),
+        focusGmProject: () => ({ snapshot: live }),
         getLiveDeskSnapshot: () => ({
           activeSwarms: [],
           providerHealth: [],
           latestBrief: null,
           lastWatchdogRunAt: null,
         }),
-        approveTasksBatch: (input: unknown) => {
-          batchCalls.push(input);
-          return { approvedIds: ["t_rev1", "t_rev2"], failedIds: [], snapshot: snap };
+        holdOwnerAction: (input: unknown) => {
+          approved.push(input);
+          const { id } = input as { id: string };
+          const { title: label, projectId } = live.tasks.find((t) => t.id === id)!;
+          live = {
+            ...live,
+            updatedAt: live.updatedAt + 1,
+            heldActions: [
+              ...(live.heldActions ?? []),
+              { key: `review_${id}`, kind: "approve", state: "held", projectId, label, error: null, createdAt: live.updatedAt },
+            ],
+          };
+          return { outcome: "held", snapshot: live };
         },
       },
+      experimental_openFixedTab: () => true,
     });
+    onTestFinished(() => slot.lifecycle.unmount());
 
     const view = within(slot.container);
-    // Focus badge = 2 review + 1 orphaned blocked = 3 (grouped inside project command group)
-    const focusTab = await view.findByRole("tab", { name: /الآن/ });
-    expect(focusTab.textContent).toContain("3");
-    expect(
-      await view.findByText(
-        (_content, node) =>
-          Boolean(node?.classList.contains("cc-pill")) &&
-          node?.textContent?.replace(/\s+/g, " ").trim() === "بانتظارك: 3",
-      ),
-    ).toBeTruthy();
-    expect(await view.findByText("نجحت كل اختبارات v5.12 بنسبة 100%")).toBeTruthy();
-    expect(await view.findByText("مهمة متوقفة يتيمة")).toBeTruthy();
-    const batchBtn = await view.findByRole("button", { name: "اعتماد الكل (2)" });
-    fireEvent.click(batchBtn);
-    expect(batchCalls).toEqual([{ taskIds: ["t_rev1", "t_rev2"] }]);
+    // 2 finished + 1 orphaned blocked = 3. What stands still comes first.
+    const status = () => slot.container.querySelector("h1")!.textContent;
+    const card = () => within(view.getByRole("region", { name: "يحتاجك" }));
+    const title = () => card().getByRole("heading", { level: 2 }).textContent;
+    expect(status()).toContain("3 أمور تنتظرك.");
+    expect(document.title).toBe("(3) Command Center");
+    expect(title()).toBe("مهمة متوقفة يتيمة");
+    expect(card().getByRole("button", { name: "جرّب مرة أخرى" })).toBeTruthy();
+    fireEvent.click(card().getByRole("button", { name: "التالي" }));
 
-    // Projects tab separates Active projects from collapsed idle projects
-    fireEvent.click(await view.findByRole("tab", { name: "المشاريع" }));
-    expect(await view.findByText("المشاريع النشطة (1)")).toBeTruthy();
-    expect(await view.findByText("مشاريع بدون هدف (1)")).toBeTruthy();
-
-    // Plan tab shows collapsed subtasks by default and expands on click
-    fireEvent.click(await view.findByRole("tab", { name: "الخطة" }));
-    const subToggle = await view.findByRole("button", { name: /المهام الفرعية \(1\/2\)/ });
-    expect(subToggle.getAttribute("aria-expanded")).toBe("false");
-    expect(view.queryByText("فرعية أولى")).toBeNull();
-    fireEvent.click(subToggle);
-    expect(await view.findByText("فرعية أولى")).toBeTruthy();
-
-    slot.lifecycle.unmount();
+    for (const { taskId, name, left } of [
+      { taskId: "t_rev1", name: "فحص التحديث", left: "أمران ينتظرانك." },
+      { taskId: "t_rev2", name: "فحص النسخ الاحتياطي", left: "أمر واحد ينتظرك." },
+    ]) {
+      expect(title()).toBe(name);
+      // He sees the result before he can accept it.
+      expect(card().queryByRole("button", { name: "اعتمد العمل" })).toBeNull();
+      fireEvent.click(card().getByRole("button", { name: "افتح النتيجة" }));
+      const { target, details } = await openedDetails(slot, {
+        getBoardSnapshot: () => ({ snapshot: live }),
+        getTaskEvidenceDetails: () => ({ evidence: live.evidence.filter((e) => e.taskId === taskId) }),
+      });
+      expect(target).toEqual({ taskId, seatId: null });
+      if (taskId === "t_rev1") {
+        const [report] = await details.findAllByText("صار التحديث يصل دون إعادة تشغيل.");
+        expect(report!.closest(".cc-fold")).toBeNull();
+      }
+      fireEvent.click(card().getByRole("button", { name: "اعتمد العمل" }));
+      await waitFor(() => expect(status()).toContain(left));
+      expect(approved.at(-1)).toEqual({ kind: "approve", id: taskId });
+    }
+    expect(approved).toHaveLength(2);
+    expect(document.title).toBe("(1) Command Center");
+    expect(title()).toBe("مهمة متوقفة يتيمة");
   });
 
-  it("keeps open design cards out of Settings, renders visual preview + lightbox in Focus, and shows reference uploader in Plan before Autopilot", async () => {
+  it.each([
+    {
+      locale: "ar",
+      nothing: "لا شيء ينتظرك.",
+      waits: "أمر واحد ينتظرك.",
+      needsYou: "يحتاجك",
+      decided: "قرار يمكنك تغييره",
+      fold: "تقرّر مؤخراً",
+      choose: "اختر: ",
+      applied: "بدأ الفريق بهذا",
+      next: "التالي",
+      zoom: "تكبير معاينة رفيق البرّ",
+      others: /^كل المشاريع/,
+      menu: "خيارات المشروع Nova",
+      ofProject: "إعدادات المشروع",
+      files: "صور وملفات يهتدي بها الفريق",
+      references: ["أضف صوراً أو ملفات", "أضف رابطاً", "اكتب ملاحظة"],
+      back: "رجوع إلى Nova",
+      all: "رجوع إلى كل المشاريع",
+      home: "رجوع إلى الرئيسية",
+      settings: "الإعدادات",
+      notInSettings: ["إضافة سؤال أو قرار جديد", /أسئلة مفتوحة/, /خطوات المالك اليدوية/],
+    },
+    {
+      locale: "en",
+      nothing: "Nothing waits for you.",
+      waits: "1 thing waits for you.",
+      needsYou: "Needs you",
+      decided: "A decision you can change",
+      fold: "Decided recently",
+      choose: "Choose: ",
+      applied: "The team started with this one",
+      next: "Next",
+      zoom: "Zoom رفيق البرّ",
+      others: /^All projects/,
+      menu: "Project options for Nova",
+      ofProject: "Project settings",
+      files: "Pictures and files the team goes by",
+      references: ["Add pictures or files", "Add a link", "Write a note"],
+      back: "Back to Nova",
+      all: "Back to all projects",
+      home: "Back to the home page",
+      settings: "Settings",
+      notInSettings: [/new question/i, /open questions/i, /human-only steps/i],
+    },
+  ] as const)("keeps open design cards out of Settings, shows them once with visual preview + lightbox on the first page, and takes references in the settings of the project ($locale)", async (words) => {
+    resetUiStateForTest();
     const app = await loadPluginApp(() => import("../app"));
     const snap = emptyBoardSnapshot(100);
+    snap.locale = words.locale;
     snap.projects.push({
       projectId: "proj_nova",
       name: "Nova",
@@ -1072,7 +920,8 @@ describe("Command Center v2 frontend & compliance", () => {
       gmThreadId: null,
       autopilotEnabled: true,
       useSwarmByDefault: true,
-      designAutopilot: true,
+      // He has not left the looks of this project to the team.
+      designAutopilot: false,
       hasDesignReference: false,
       intakeStatus: "idle",
       autonomyMode: "supervised",
@@ -1085,6 +934,7 @@ describe("Command Center v2 frontend & compliance", () => {
       autoResearchBeforeHuman: true,
       updatedAt: 100,
     });
+    snap.projects.push({ ...snap.projects[0]!, projectId: "proj_atlas", name: "Atlas", ultimateGoal: "Draw the map" });
     snap.decisions.push({
       id: "dec_nova",
       projectId: "proj_nova",
@@ -1137,14 +987,10 @@ describe("Command Center v2 frontend & compliance", () => {
       manualAnswer: null,
       status: "open",
       answer: null,
-      createdAt: 100,
+      createdAt: Date.now(),
       answeredAt: null,
     });
-    snap.focusedProjectId = "proj_nova";
     applySnapshot(snap);
-    setSelectedProjectId("proj_nova");
-    setActiveTab("focus");
-    setPlanView("list");
 
     const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
       rpc: {
@@ -1158,46 +1004,119 @@ describe("Command Center v2 frontend & compliance", () => {
         }),
       },
     });
-    const focusView = within(slot.container);
+    onTestFinished(() => slot.lifecycle.unmount());
+    const view = within(slot.container);
+    const prompt = snap.decisions[0]!.prompt;
+    const status = () => slot.container.querySelector("h1")!.textContent;
+    const expectChoices = (region: HTMLElement) => {
+      const pictures = region.querySelectorAll("img.cc-design-preview-img");
+      expect(pictures).toHaveLength(3);
+      const choices = within(region).getAllByRole("button", { name: new RegExp(`^${words.choose}`) });
+      // What the team chose by itself is marked, and each of the others can take its place.
+      const asked = region.getAttribute("aria-label") === words.needsYou;
+      expect(choices.map((b) => b.getAttribute("aria-label")!.slice(words.choose.length))).toEqual(snap.decisions[0]!.choices.slice(asked ? 0 : 1));
+      expect(region.querySelector("button button")).toBeNull();
+      expect(within(region).getAllByText(asked ? words.applied : words.locale === "ar" ? "الاختيار الحالي" : "The choice now")).toHaveLength(1);
+      // The only card in its place: there is no next one that could show it again.
+      expect(within(region).queryByRole("button", { name: words.next })).toBeNull();
+      return pictures;
+    };
 
-    // 1. Focus (الآن) shows the non-blocking design card WITH generated SVG reference previews and zero nested buttons
-    expect(await focusView.findByText("أي بداية تفضل لنوفا؟")).toBeTruthy();
-    const previewImgs = slot.container.querySelectorAll("img.cc-design-preview-img");
-    expect(previewImgs.length).toBe(3);
-    expect(previewImgs[0]?.getAttribute("src") ?? "").toContain("data:image/svg+xml");
-    const selectBtns = slot.container.querySelectorAll(".cc-design-select-btn");
-    expect(selectBtns.length).toBe(3);
-    for (const btn of selectBtns) {
-      expect(btn.querySelector("button")).toBeNull();
-    }
+    // 1. The team goes on with its own choice, so the card waits in a fold and counts nowhere. It has
+    // generated SVG reference previews and zero nested buttons.
+    expect(status()).toContain(words.nothing);
+    expect(document.title).not.toMatch(/\d/);
+    expect(view.queryByRole("region", { name: words.needsYou })).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: words.fold }));
+    expect(view.getAllByText(prompt)).toHaveLength(1);
+    fireEvent.click(within(view.getByRole("list", { name: words.fold })).getByRole("button"));
+    expect(view.getAllByText(prompt)).toHaveLength(1);
+    const pictures = expectChoices(view.getByRole("region", { name: words.decided }));
+    expect(pictures[0]?.getAttribute("src") ?? "").toContain("data:image/svg+xml");
 
     // Lightbox opens via Zoom button via Portal in document.body and closes on Escape
-    const zoomBtn = await focusView.findByRole("button", { name: "تكبير معاينة رفيق البرّ" });
-    fireEvent.click(zoomBtn);
+    fireEvent.click(view.getByRole("button", { name: words.zoom }));
     expect(await within(document.body).findByRole("dialog", { name: "رفيق البرّ" })).toBeTruthy();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
 
-    // 2. Plan (الخطة) displays universal project references toolbar before Autopilot even with empty goal
-    fireEvent.click(await focusView.findByRole("tab", { name: "الخطة" }));
-    expect(await focusView.findByRole("button", { name: "+ ملفات" })).toBeTruthy();
-    expect(await focusView.findByRole("button", { name: "+ رابط" })).toBeTruthy();
-    expect(await focusView.findByRole("button", { name: "+ ملاحظة" })).toBeTruthy();
+    // With pictures of the real designs he is asked for a day, unless the team chooses them. Then the fold has it no more.
+    const drawn = {
+      ...snap.decisions[0]!,
+      createdAt: Date.now(),
+      designOptions: snap.decisions[0]!.designOptions.map((o) => ({ ...o, previewPath: `C:/projects/Nova/${o.id}.png` })),
+    };
+    const projects = snap.projects.map((p) => ({ ...p, designAutopilot: false }));
+    act(() => applySnapshot({ ...snap, projects, decisions: [drawn], updatedAt: 101 }));
+    expect(status()).toContain(words.waits);
+    expect(document.title).toBe("(1) Command Center");
+    expect(view.queryByRole("button", { name: words.fold })).toBeNull();
+    expect(view.getAllByText(prompt)).toHaveLength(1);
+    expectChoices(view.getByRole("region", { name: words.needsYou }));
 
-    // 3. Settings (الإعدادات) does NOT show open questions, manual question composer, or human-only steps
-    fireEvent.click(await focusView.findByRole("tab", { name: "الإعدادات" }));
-    await focusView.findByText("نماذج وكلاء المشروع");
-    expect(focusView.queryByText("أي بداية تفضل لنوفا؟")).toBeNull();
-    expect(focusView.queryByText("إضافة سؤال أو قرار جديد")).toBeNull();
-    expect(focusView.queryByText(/أسئلة مفتوحة/)).toBeNull();
-    expect(focusView.queryByText(/خطوات المالك اليدوية/)).toBeNull();
+    // 2. The page of the project shows the card once too, although the project has no goal yet. Its settings take
+    // what the team should go by.
+    fireEvent.click(view.getByRole("button", { name: words.others }));
+    fireEvent.click(await view.findByRole("button", { name: /^Nova/ }));
+    expect(view.getByRole("heading", { name: "Nova", level: 1 })).toBeTruthy();
+    expect(view.getAllByText(prompt)).toHaveLength(1);
+    fireEvent.click(view.getByRole("button", { name: words.menu }));
+    fireEvent.click(await within(document.body).findByRole("button", { name: words.ofProject }));
+    fireEvent.click(view.getByRole("button", { name: words.files }));
+    for (const name of words.references) expect(await view.findByRole("button", { name })).toBeTruthy();
+    for (const name of [words.back, words.all, words.home]) fireEvent.click(view.getByRole("button", { name }));
 
-    slot.lifecycle.unmount();
+    // 3. No part of the settings shows open questions, a form for questions, or steps for him.
+    fireEvent.click(view.getByRole("button", { name: words.settings }));
+    expect(view.getAllByRole("heading", { level: 2 })).toHaveLength(4);
+    const isClean = () => {
+      expect(view.queryByText(prompt)).toBeNull();
+      for (const text of words.notInSettings) expect(view.queryByText(text)).toBeNull();
+    };
+    isClean();
+    const opened = new Set<string>();
+    for (;;) {
+      const closed = view.queryAllByRole("button", { expanded: false }).find((b) => !opened.has(b.textContent!));
+      if (!closed) break;
+      opened.add(closed.textContent!);
+      fireEvent.click(closed);
+      isClean();
+    }
+    expect(opened.size).toBeGreaterThan(12);
   });
 
-  it("unifies pending human-only steps into Focus (الآن), updates tab badge, supports handoff & mark done, and keeps Settings clean", async () => {
+  it.each([
+    {
+      locale: "ar",
+      waits: ["أمران ينتظرانك.", "أمر واحد ينتظرك.", "لا شيء ينتظرك."],
+      needsYou: "يحتاجك",
+      kind: "خطوة لك",
+      handOver: "سلّمها للفريق",
+      other: "شيء آخر",
+      done: "أنهيت: تثبيت حزمة Android على هاتفين وجهاز Android TV",
+      home: "رجوع إلى الرئيسية",
+      settings: "الإعدادات",
+      parts: "الوكلاء والمشاريع",
+      notInSettings: [/خطوات المالك اليدوية/, "لا توجد خطوات يدوية معلّقة."],
+    },
+    {
+      locale: "en",
+      waits: ["2 things wait for you.", "1 thing waits for you.", "Nothing waits for you."],
+      needsYou: "Needs you",
+      kind: "A step for you",
+      handOver: "Let the team do it",
+      other: "Something else",
+      done: "Done: تثبيت حزمة Android على هاتفين وجهاز Android TV",
+      home: "Back to the home page",
+      settings: "Settings",
+      parts: "Agents and projects",
+      notInSettings: [/human-only steps/i, /manual steps/i],
+    },
+  ] as const)("unifies pending human-only steps into the cards of the first page, updates the number of the window, supports handoff & mark done, and keeps Settings clean ($locale)", async (words) => {
+    resetUiStateForTest();
     const app = await loadPluginApp(() => import("../app"));
     const snap = emptyBoardSnapshot(100);
+    snap.locale = words.locale;
     snap.projects.push({
       projectId: "proj_h",
       name: "Atlas",
@@ -1272,7 +1191,7 @@ describe("Command Center v2 frontend & compliance", () => {
         id: "t_parent_agent",
         projectId: "proj_h",
         milestoneId: null,
-        title: "T4.1: جولة اختبار الأجهزة",
+        title: "B4.1: تجربة على الأجهزة",
         targetOutcome: "Hardware QA",
         description: "",
         assignedSeatId: "seat_qa",
@@ -1323,12 +1242,9 @@ describe("Command Center v2 frontend & compliance", () => {
       updatedAt: 102,
     });
     snap.focusedProjectId = "proj_h";
-    let liveSnap = { ...snap };
-    const handoffCalls: Array<Record<string, unknown>> = [];
-    const subtaskUpdates: Array<Record<string, unknown>> = [];
+    let liveSnap: BoardSnapshot = { ...snap };
+    const pressed: OwnerAct[] = [];
     applySnapshot(liveSnap);
-    setSelectedProjectId("proj_h");
-    setActiveTab("focus");
 
     const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
       rpc: {
@@ -1340,64 +1256,60 @@ describe("Command Center v2 frontend & compliance", () => {
           latestBrief: null,
           lastWatchdogRunAt: null,
         }),
-        handoffTaskToAgent: (input: unknown) => {
-          handoffCalls.push(input as Record<string, unknown>);
-          liveSnap = {
-            ...liveSnap,
-            tasks: liveSnap.tasks.map((t) =>
-              t.id === (input as { taskId: string }).taskId
-                ? { ...t, ownerKind: "agent" as const }
-                : t,
-            ),
-          };
-          return { snapshot: liveSnap };
-        },
-        updateSubtask: (input: unknown) => {
-          subtaskUpdates.push(input as Record<string, unknown>);
-          liveSnap = {
-            ...liveSnap,
-            subtasks: liveSnap.subtasks.map((s) =>
-              s.id === (input as { id: string }).id
-                ? { ...s, status: "done" as const }
-                : s,
-            ),
-          };
-          return { snapshot: liveSnap };
+        holdOwnerAction: (raw: unknown) => {
+          const input = raw as OwnerAct;
+          pressed.push(input);
+          const id = "id" in input ? input.id : "";
+          liveSnap = withHeld(liveSnap, input, input.kind === "step_done" ? heldKey.step(id) : heldKey.ownStep(id));
+          return { outcome: "held", snapshot: liveSnap };
         },
       },
     });
 
+    onTestFinished(() => slot.lifecycle.unmount());
+
     const view = within(slot.container);
-    // Focus tab badge equals 2 (1 human task + 1 human subtask)
-    const focusTab = await view.findByRole("tab", { name: /الآن/ });
-    expect(focusTab.textContent).toContain("2");
-    expect(await view.findByText("يحتاجك الآن (2)")).toBeTruthy();
-    expect(await view.findByText("رفع حزمة ZIP64 إلى OCI Object Storage")).toBeTruthy();
-    expect(await view.findByText("تثبيت حزمة Android على هاتفين وجهاز Android TV")).toBeTruthy();
-    expect(await view.findByRole("button", { name: "تحويل كل ما يستطيع AI تنفيذه (1)" })).toBeTruthy();
+    const status = () => slot.container.querySelector("h1")!.textContent;
+    const card = () => within(view.getByRole("region", { name: words.needsYou }));
+    // 1 human task + 1 human subtask = 2
+    expect(status()).toContain(words.waits[0]);
+    expect(document.title).toBe("(2) Command Center");
 
-    // Handoff button triggers RPC
-    const handoffBtns = await view.findAllByRole("button", { name: "تحويل للوكيل" });
-    fireEvent.click(handoffBtns[0]!);
-    expect(handoffCalls).toEqual([{ taskId: "t_human_ai", convertSubtasks: true }]);
+    // Settings stay strictly free of human-only steps, also while they wait
+    fireEvent.click(view.getByRole("button", { name: words.settings }));
+    view.getByRole("heading", { name: words.parts });
+    for (const text of words.notInSettings) expect(view.queryByText(text)).toBeNull();
+    for (const { title } of [snap.tasks[0]!, snap.subtasks[0]!]) expect(view.queryByText(title)).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: words.home }));
 
-    // Mark done on subtask triggers RPC
-    const doneBtn = await view.findByRole("button", { name: "إنجاز" });
-    fireEvent.click(doneBtn);
-    expect(subtaskUpdates).toEqual([{ id: "sub_hw", status: "done" }]);
+    // The team gets it, and he can take that back for a moment
+    expect(card().getByRole("heading", { level: 2, name: "رفع حزمة ZIP64 إلى OCI Object Storage" })).toBeTruthy();
+    expect(card().getByText(new RegExp(words.kind))).toBeTruthy();
+    fireEvent.click(card().getByRole("button", { name: words.handOver }));
+    await waitFor(() => expect(status()).toContain(words.waits[1]));
+    expect(pressed).toEqual([{ kind: "hand_over", id: "t_human_ai" }]);
+    expect(document.title).toBe("(1) Command Center");
 
-    // Settings stays strictly free of human-only steps
-    fireEvent.click(await view.findByRole("tab", { name: "الإعدادات" }));
-    await view.findByText("نماذج وكلاء المشروع");
-    expect(view.queryByText(/خطوات المالك اليدوية/)).toBeNull();
-    expect(view.queryByText("لا توجد خطوات يدوية معلّقة.")).toBeNull();
-
-    slot.lifecycle.unmount();
+    // Only he can do this step, so the card does not put the team first
+    expect(card().getByText("تثبيت حزمة Android على هاتفين وجهاز Android TV")).toBeTruthy();
+    expect(card().queryByRole("button", { name: words.handOver })).toBeNull();
+    fireEvent.click(card().getByRole("button", { name: words.other }));
+    expect(card().getByRole("button", { name: words.handOver })).toBeTruthy();
+    fireEvent.click(card().getByRole("button", { name: words.done }));
+    await waitFor(() => expect(status()).toContain(words.waits[2]));
+    expect(pressed.slice(1)).toEqual([{ kind: "step_done", id: "sub_hw" }]);
+    expect(document.title).not.toMatch(/\d/);
+    expect(view.queryByRole("region", { name: words.needsYou })).toBeNull();
   });
 
-  it("groups all-projects Focus view into colored project sections with icons and renders rich approval evidence", async () => {
+  it.each([
+    { locale: "ar", needsYou: "يحتاجك", about: /^Atlas( ·)? عمل /, rows: ["أمر واحد ينتظرك", "يعمل على: "], open: "افتح النتيجة", technical: "التفاصيل التقنية", changed: "عدد الملفات التي تغيّرت: 3" },
+    { locale: "en", needsYou: "Needs you", about: /^Atlas( ·)? Work /, rows: ["1 thing waits for you", "Working on: "], open: "Open the result", technical: "Technical details", changed: "Number of changed files: 3" },
+  ] as const)("names the project with its icon on the card and in every row of the first page, what waits before what runs, and renders rich approval evidence ($locale)", async (words) => {
+    resetUiStateForTest();
     const app = await loadPluginApp(() => import("../app"));
     const snap = emptyBoardSnapshot(200);
+    snap.locale = words.locale;
     snap.projects.push(
       {
         projectId: "proj_maj",
@@ -1467,7 +1379,7 @@ describe("Command Center v2 frontend & compliance", () => {
         id: "t_maj_rev",
         projectId: "proj_maj",
         milestoneId: null,
-        title: "T8.2 · دمج مورد solo",
+        title: "B8.2 · دمج مزوّد الدفع",
         targetOutcome: "Build APK",
         description: "",
         assignedSeatId: "seat_builder",
@@ -1505,7 +1417,7 @@ describe("Command Center v2 frontend & compliance", () => {
         id: "t_sir_doing",
         projectId: "proj_sir",
         milestoneId: null,
-        title: "S1.1 · جرد مسارات التكلفة",
+        title: "B1.1 · قائمة بنود الكلفة",
         targetOutcome: "Audit",
         description: "",
         assignedSeatId: "seat_qa",
@@ -1575,8 +1487,6 @@ describe("Command Center v2 frontend & compliance", () => {
       createdAt: 200,
     });
     applySnapshot(snap);
-    setSelectedProjectId(null);
-    setActiveTab("focus");
 
     const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
       rpc: {
@@ -1587,7 +1497,7 @@ describe("Command Center v2 frontend & compliance", () => {
               taskId: "t_sir_doing",
               projectId: "proj_sir",
               projectName: "Pulse",
-              title: "S1.1 · جرد مسارات التكلفة",
+              title: "B1.1 · قائمة بنود الكلفة",
               seatName: "QA Verifier",
               stage: "doing",
               stepLabel: "Verify 3/4",
@@ -1605,7 +1515,34 @@ describe("Command Center v2 frontend & compliance", () => {
           latestBrief: null,
           lastWatchdogRunAt: 200,
         }),
-        getTaskApprovalPackage: () => ({
+      },
+      experimental_openFixedTab: () => true,
+    });
+    onTestFinished(() => slot.lifecycle.unmount());
+
+    const view = within(slot.container);
+    const icon = (place: Element) => place.querySelector("img")?.getAttribute("src");
+    const row = (id: string) => slot.container.querySelector<HTMLElement>(`[data-project-id="${id}"]`)!;
+    const card = view.getByRole("region", { name: words.needsYou });
+    expect(card.textContent).toMatch(words.about);
+    expect(within(card).getByRole("heading", { level: 2, name: "دمج مزوّد الدفع" })).toBeTruthy();
+    expect(icon(card)).toBe(buildProjectIconUrl("proj_maj"));
+    expect([icon(row("proj_maj")), icon(row("proj_sir"))]).toEqual([buildProjectIconUrl("proj_maj"), buildProjectIconUrl("proj_sir")]);
+    expect(row("proj_maj").textContent).toContain(words.rows[0]);
+    expect(row("proj_maj").textContent).not.toContain(words.rows[1]);
+    const running = within(row("proj_sir")).getByRole("button", { name: /^Pulse/ }).textContent;
+    expect(running).toContain(words.rows[1]);
+    expect(running).toContain("قائمة بنود الكلفة");
+    // Atlas (needs you) renders BEFORE Pulse (running only)
+    expect(card.compareDocumentPosition(row("proj_sir")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // He opens the result from the card and sees the files, the proof and what is still open.
+    fireEvent.click(within(card).getByRole("button", { name: words.open }));
+    const { target, details } = await openedDetails(slot, {
+      getBoardSnapshot: () => ({ snapshot: snap }),
+      getTaskApprovalPackage: ({ taskId }: { taskId: string }) => {
+        if (taskId !== "t_maj_rev") throw new Error("another task");
+        return {
           package: {
             taskId: "t_maj_rev",
             projectId: "proj_maj",
@@ -1615,37 +1552,32 @@ describe("Command Center v2 frontend & compliance", () => {
             highlights: ["شهادة التوقيع الرسمية مطابقة.", "نجحت 64 جلسة بلا اتصال."],
             caveats: ["الإطلاق HOLD حتى اعتماد المالك."],
             attachments: snap.evidence[0]!.attachments,
-            workerReplyExcerpt: "",
-            diffSummary: { fileCount: 3, additions: 42, deletions: 8 },
             subtaskCounts: { done: 2, total: 2 },
             evidenceCount: 1,
           },
-        }),
+        };
       },
+      getTaskDiffFiles: () => ({
+        outcome: "available",
+        environmentId: "env_1",
+        files: ["app.ts", "map.ts", "tabs.ts"].map((path) => ({
+          path, additions: 14, deletions: 3, changeKind: "modified", patch: null, truncated: false,
+        })),
+        message: null,
+      }),
     });
-
-    const majGroup = await vi.waitFor(() => {
-      const el = slot.container.querySelector('[data-project-group="proj_maj"]');
-      if (!el) throw new Error("waiting for majGroup");
-      return el as HTMLElement;
-    });
-    const sirGroup = await vi.waitFor(() => {
-      const el = slot.container.querySelector('[data-project-group="proj_sir"]');
-      if (!el) throw new Error("waiting for sirGroup");
-      return el as HTMLElement;
-    });
-    // Atlas (needs you) renders BEFORE Pulse (running only)
-    expect(
-      majGroup.compareDocumentPosition(sirGroup) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(await within(majGroup).findByText("app-release.apk")).toBeTruthy();
-    expect(within(majGroup).getByText("REPORT.md")).toBeTruthy();
-    expect(within(majGroup).getByText("شهادة التوقيع الرسمية مطابقة.")).toBeTruthy();
-    expect(within(majGroup).getByText(/الإطلاق HOLD/)).toBeTruthy();
-    expect(majGroup.querySelector("bdi[dir='ltr']")?.textContent).toBe("Git");
-    expect(majGroup.textContent).toContain("Git: 3 ملف");
-
-    slot.lifecycle.unmount();
+    expect(target).toEqual({ taskId: "t_maj_rev", seatId: null });
+    // The file that he can try stands above, and again among all files in the technical details.
+    expect(await details.findByRole("button", { name: /app-release\.apk/ })).toBeTruthy();
+    expect(details.queryByText("REPORT.md")).toBeNull();
+    fireEvent.click(details.getByRole("button", { name: words.technical }));
+    expect(details.getAllByText("app-release.apk")).toHaveLength(2);
+    expect(details.getByText("REPORT.md")).toBeTruthy();
+    expect(details.getByText("شهادة التوقيع الرسمية مطابقة.")).toBeTruthy();
+    expect(details.getAllByText(/الإطلاق HOLD/).length).toBeGreaterThan(0);
+    const changed = await details.findByText(/\+42/);
+    expect([changed.tagName, changed.getAttribute("dir")]).toEqual(["BDI", "ltr"]);
+    expect(changed.parentElement!.textContent).toContain(words.changed);
   });
 
   it("passes experimental_scanPublicSdkOnly with zero private dependencies and zero violations", () => {
@@ -1657,6 +1589,7 @@ describe("Command Center v2 frontend & compliance", () => {
         /^react-dom$/,
         /^@radix-ui\/react-popover$/,
         /^sonner$/,
+        /^typescript$/,
         /^vitest(?:\/.*)?$/,
         /^@testing-library\/react$/,
       ],
@@ -1665,9 +1598,32 @@ describe("Command Center v2 frontend & compliance", () => {
     expect(scan.violations).toEqual([]);
   });
 
-  it("hides GM-managed waiting and recovering blocked tasks from Focus badge in autonomous modes", async () => {
+  it.each([
+    {
+      locale: "ar",
+      nothing: "لا شيء ينتظرك.",
+      needsYou: "يحتاجك",
+      again: "جرّب مرة أخرى",
+      technical: "التفاصيل التقنية",
+      rows: { proj_auto: "أجّل المدير بقية الأعمال", proj_gated: "ينتظر أن يحلّ المدير ما أوقفه" },
+      home: "رجوع إلى الرئيسية",
+      all: "كل الأعمال (1)",
+    },
+    {
+      locale: "en",
+      nothing: "Nothing waits for you.",
+      needsYou: "Needs you",
+      again: "Try again",
+      technical: "Technical details",
+      rows: { proj_auto: "The manager put the rest of the work on hold", proj_gated: "Waits for the manager to solve what stopped it" },
+      home: "Back to the home page",
+      all: "All work (1)",
+    },
+  ] as const)("asks the owner nothing about waiting and recovering work that the manager handles in autonomous modes, and says what the manager does and why ($locale)", async (words) => {
+    resetUiStateForTest();
     const app = await loadPluginApp(() => import("../app"));
     const snap = emptyBoardSnapshot(300);
+    snap.locale = words.locale;
     snap.projects.push(
       {
         projectId: "proj_auto",
@@ -1811,12 +1767,11 @@ describe("Command Center v2 frontend & compliance", () => {
       },
     );
     applySnapshot(snap);
-    setSelectedProjectId(null);
-    setActiveTab("focus");
 
     const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
       rpc: {
         getBoardSnapshot: () => ({ snapshot: snap }),
+        focusGmProject: () => ({ snapshot: snap }),
         getLiveDeskSnapshot: () => ({
           activeSwarms: [],
           providerHealth: [],
@@ -1824,30 +1779,73 @@ describe("Command Center v2 frontend & compliance", () => {
           lastWatchdogRunAt: 300,
         }),
       },
+      experimental_openFixedTab: () => true,
     });
+    onTestFinished(() => slot.lifecycle.unmount());
 
     const view = within(slot.container);
-    const focusTab = await view.findByRole("tab", { name: /الآن/ });
-    // Badge must NOT include either GM-managed blocked task
-    expect(focusTab.textContent?.trim()).toBe("الآن");
-    expect(await view.findByText(/كل شيء يعمل تلقائياً/)).toBeTruthy();
-    expect(view.queryByRole("button", { name: "إعادة تشغيل" })).toBeNull();
+    // The number must NOT include either GM-managed blocked task
+    expect(slot.container.querySelector("h1")!.textContent).toContain(words.nothing);
+    expect(document.title).not.toMatch(/\d/);
+    expect(view.queryByRole("region", { name: words.needsYou })).toBeNull();
+    expect(view.queryByRole("button", { name: words.again })).toBeNull();
 
-    const drawer = slot.container.querySelector("details.cc-gm-blocked-drawer");
-    expect(drawer).toBeTruthy();
-    expect(drawer?.hasAttribute("open")).toBe(false);
-    expect(drawer?.textContent).toContain("تحت متابعة GM — مهام مؤجلة وقيد الاسترداد (2)");
-    expect(drawer?.textContent).toContain("انتظار متطلبات");
-    expect(drawer?.textContent).toContain("قيد استرداد GM");
-    expect(drawer?.textContent).toContain("انتظار مقصود لاكتمال T3.1-LIVE");
+    // His projects and the page of each say what the manager does about it. Why stands in the details of the work.
+    for (const { id, name, task, reason } of [
+      { id: "proj_auto", name: "Atlas", task: "t_hold", reason: "انتظار مقصود لاكتمال T3.1-LIVE" },
+      { id: "proj_gated", name: "Nova", task: "t_recover", reason: "Temporary failure" },
+    ] as const) {
+      expect(slot.container.querySelector(`[data-project-id="${id}"] .cc-project-row-now`)!.textContent).toBe(words.rows[id]);
+      fireEvent.click(view.getByRole("button", { name: new RegExp(`^${name}`) }));
+      expect(view.getByRole("main").textContent).toContain(words.rows[id]);
+      expect(view.queryByRole("region", { name: words.needsYou })).toBeNull();
+      expect(slot.container.textContent).not.toContain(reason);
 
-    slot.lifecycle.unmount();
+      fireEvent.click(view.getByRole("button", { name: words.all }));
+      fireEvent.click(within(slot.getByRole("dialog")).getByRole("button", { name: new RegExp(taskName(snap.tasks.find((t) => t.id === task)!)) }));
+      const { target, details } = await openedDetails(slot, { getBoardSnapshot: () => ({ snapshot: snap }) });
+      expect(target).toEqual({ taskId: task, seatId: null });
+      fireEvent.click(await details.findByRole("button", { name: words.technical }));
+      expect((await details.findByText(new RegExp(reason.replaceAll(".", "\\."))))).toBeTruthy();
+      await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
+      fireEvent.click(view.getByRole("button", { name: words.home }));
+    }
   });
 
-  it("renders First-Run Onboarding card on empty workspace and English sound names in EN locale", async () => {
+  it.each([
+    {
+      locale: "en",
+      ask: "What shall we build?",
+      how: "Describe your idea. Your team plans it, builds it and shows you the result.",
+      create: "New project",
+      window: "New project",
+      asks: "What should your team build?",
+      close: "Close",
+      others: /^All projects/,
+      goal: "The goal of the project",
+      settings: "Settings",
+      sounds: /^Sounds/,
+      samples: { approval: "A result is ready for you", escalation: "Your team needs you now", milestone: "Your team finished something" },
+    },
+    {
+      locale: "ar",
+      ask: "ماذا نبني؟",
+      how: "صف فكرتك، وفريقك يخطط لها ويبنيها ويعرض عليك النتيجة.",
+      create: "مشروع جديد",
+      window: "مشروع جديد",
+      asks: "ماذا تريد أن يبني فريقك؟",
+      close: "إغلاق",
+      others: /^كل المشاريع/,
+      goal: "هدف المشروع",
+      settings: "الإعدادات",
+      sounds: /^الأصوات/,
+      samples: { approval: "نتيجة جاهزة لك", escalation: "يحتاجك الفريق الآن", milestone: "أنجز الفريق شيئاً" },
+    },
+  ] as const)("welcomes him on an empty workspace with the way to a first project and its goal, and names the sounds in his language ($locale)", async (words) => {
+    resetUiStateForTest();
     const app = await loadPluginApp(() => import("../app"));
     const snap = emptyBoardSnapshot(400);
-    snap.locale = "en";
+    snap.locale = words.locale;
     snap.projects.push({
       projectId: "proj_first",
       name: "Atlas",
@@ -1880,8 +1878,6 @@ describe("Command Center v2 frontend & compliance", () => {
       updatedAt: 400,
     });
     applySnapshot(snap);
-    setSelectedProjectId(null);
-    setActiveTab("focus");
 
     const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
       rpc: {
@@ -1892,142 +1888,47 @@ describe("Command Center v2 frontend & compliance", () => {
           latestBrief: null,
           lastWatchdogRunAt: null,
         }),
+        focusGmProject: (input: unknown) => ({
+          snapshot: { ...snap, focusedProjectId: (input as { projectId?: string | null }).projectId ?? null },
+        }),
+        getSitesHostingStatus: () => ({ installed: false, enabled: false, status: "disabled" }),
       },
     });
+    onTestFinished(() => slot.lifecycle.unmount());
 
     const view = within(slot.container);
-    expect(await view.findByText("Welcome to Command Center")).toBeTruthy();
-    expect(await view.findByRole("button", { name: "Set first project goal" })).toBeTruthy();
-    expect(await view.findByRole("button", { name: "Start Executive GM" })).toBeTruthy();
+    const title = () => slot.container.querySelector("h1")!.textContent;
+    const press = (name: string | RegExp) => fireEvent.click(view.getByRole("button", { name }));
+    expect(title()).toBe(words.ask);
+    expect(view.getByText(words.how)).toBeTruthy();
+
+    press(words.create);
+    const create = within(await slot.findByRole("dialog", { name: words.window }));
+    expect(create.getAllByRole("textbox")).toEqual([create.getByRole("textbox", { name: words.asks })]);
+    fireEvent.click(create.getByRole("button", { name: words.close }));
+    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
+
+    // Atlas has no goal yet. The way to its goal starts on this page as well.
+    press(words.others);
+    fireEvent.click(view.getByRole("button", { name: /^Atlas/ }));
+    expect(title()).toBe("Atlas");
+    expect(view.getByRole("textbox", { name: words.goal })).toBeTruthy();
 
     const { CC_SOUND_SAMPLES } = await import("../src/shared/sound-catalog");
+    for (const name of words.locale === "ar" ? ["رجوع إلى كل المشاريع", "رجوع إلى الرئيسية"] : ["Back to all projects", "Back to the home page"]) press(name);
+    press(words.settings);
+    press(words.sounds);
     for (const kind of ["approval", "escalation", "milestone"] as const) {
+      const shown = within(view.getByRole("combobox", { name: words.samples[kind] })).getAllByRole("option");
+      expect(shown.map((o) => o.textContent)).toEqual(
+        CC_SOUND_SAMPLES[kind].map((sample) => (words.locale === "ar" ? sample.name : sample.nameEn)),
+      );
       expect(CC_SOUND_SAMPLES[kind]).toHaveLength(10);
       for (const s of CC_SOUND_SAMPLES[kind]) {
         expect(s.nameEn.length).toBeGreaterThan(2);
         expect(s.descEn.length).toBeGreaterThan(4);
       }
     }
-
-    slot.lifecycle.unmount();
-  });
-
-  it("switches language via Settings language controls and renders clean EN/AR TeamStudio labels", async () => {
-    const { RosterAndDecisions } = await import("../src/app/RosterAndDecisions");
-    const snap = emptyBoardSnapshot(500);
-    snap.locale = "en";
-    const setLocaleSpy = vi.fn((input: unknown) => {
-      const { locale } = input as { locale: "ar" | "en" };
-      return { snapshot: { ...snap, locale } };
-    });
-
-    const settingsSlot = renderSlot(
-      { component: RosterAndDecisions },
-      {
-        seats: snap.seats,
-        projectSeatOverrides: [],
-        tasteProfile: [],
-        projects: [],
-        selectedProjectId: null,
-        locale: "en",
-      },
-      {
-        pluginId: "command-center",
-        rpc: {
-          setLocale: setLocaleSpy,
-        },
-      },
-    );
-    const settingsView = within(settingsSlot.container);
-    const enBtn = settingsView.getByRole("button", { name: "English (LTR)" });
-    const arBtn = settingsView.getByRole("button", { name: "العربية (RTL)" });
-    expect(enBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(arBtn.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(arBtn);
-    expect(setLocaleSpy).toHaveBeenCalledWith({ locale: "ar" });
-    settingsSlot.lifecycle.unmount();
-
-    const makeTask = (id: string, seatId: string, stage: "doing" | "blocked") => ({
-      id,
-      projectId: "proj_1",
-      milestoneId: null,
-      title: `Task ${id}`,
-      targetOutcome: "",
-      description: "",
-      assignedSeatId: seatId,
-      ownerKind: "agent" as const,
-      stage,
-      priority: 1,
-      progressPct: stage === "doing" ? 40 : 10,
-      pipelineTemplateId: "pipe_standard",
-      currentStepIndex: 0,
-      activeThreadId: stage === "blocked" ? `thr_${id}` : null,
-      environmentId: null,
-      branchName: null,
-      threadVisibility: "hidden" as const,
-      useSwarm: true,
-      swarmMaxAgents: 3,
-      riskLevel: "low" as const,
-      approvalSource: "none" as const,
-      reviewLane: "owner" as const,
-      approvedBySeatId: null,
-      approvalAuditNote: "",
-      reviewLaneEnteredAt: null,
-      blockedKind: "none" as const,
-      blockedReason: "",
-      autoRevisionCount: 0,
-      criticVerdict: "none" as const,
-      criticSummary: "",
-      lastHeartbeatAt: null,
-      lastError: null,
-      humanOnlyReason: null,
-      humanOnlyJustification: "",
-      createdAt: 500,
-      updatedAt: 500,
-    });
-
-    const threadsMap = new Map([
-      [
-        "thr_t_wait",
-        { id: "thr_t_wait", status: "waiting", hasPendingInteraction: true },
-      ],
-    ]);
-    const tasksForStudio = [
-      makeTask("t_work", "seat_builder", "doing"),
-      makeTask("t_wait", "seat_qa", "blocked"),
-    ];
-
-    const enStudio = render(
-      <TeamStudio
-        seats={snap.seats}
-        tasks={tasksForStudio}
-        subtasks={[]}
-        threadsById={threadsMap}
-        locale="en"
-        selectedSeatId={null}
-        onSelectSeat={vi.fn()}
-      />,
-    );
-    expect(enStudio.getAllByText("Working").length).toBeGreaterThan(0);
-    expect(enStudio.getAllByText("Needs Input").length).toBeGreaterThan(0);
-    expect(enStudio.getAllByText("Idle").length).toBeGreaterThan(0);
-    enStudio.unmount();
-
-    const arStudio = render(
-      <TeamStudio
-        seats={snap.seats}
-        tasks={tasksForStudio}
-        subtasks={[]}
-        threadsById={threadsMap}
-        locale="ar"
-        selectedSeatId={null}
-        onSelectSeat={vi.fn()}
-      />,
-    );
-    expect(arStudio.getAllByText("يعمل الآن").length).toBeGreaterThan(0);
-    expect(arStudio.getAllByText("ينتظر قرارك").length).toBeGreaterThan(0);
-    expect(arStudio.getAllByText("متاح").length).toBeGreaterThan(0);
-    arStudio.unmount();
   });
 
   it("renders SelfUpdateBar standalone and yields cleanly when chat-personas owns the update bar", async () => {
@@ -2053,10 +1954,10 @@ describe("Command Center v2 frontend & compliance", () => {
 
     const standalone = renderSlot(
       { component: SelfUpdateBar },
-      { previewStatus: preview },
-      { pluginId: "command-center" },
+      {},
+      { pluginId: "command-center", rpc: { getSelfUpdateStatus: () => preview } as never },
     );
-    expect(standalone.container.textContent).toContain("Update ready");
+    await waitFor(() => expect(standalone.container.textContent).toContain("Update ready"));
     expect(standalone.container.textContent).toContain("Command Center v1.0.2");
     expect(standalone.container.textContent).toContain("Update now");
     standalone.lifecycle.unmount();
@@ -2064,25 +1965,159 @@ describe("Command Center v2 frontend & compliance", () => {
     win[UPDATE_BAR_OWNER_KEY] = "chat-personas";
     const yielded = renderSlot(
       { component: SelfUpdateBar },
-      { previewStatus: preview },
-      { pluginId: "command-center" },
+      {},
+      { pluginId: "command-center", rpc: { getSelfUpdateStatus: () => preview } as never },
     );
+    await waitFor(() => expect(yielded.rpcCalls.map((c) => c.method)).toEqual(["getSelfUpdateStatus"]));
     expect(yielded.container.textContent).toBe("");
     yielded.lifecycle.unmount();
     delete win[UPDATE_BAR_OWNER_KEY];
   });
 
-  it("hides Critic needs-you contradiction and primary approve button on executive_review tasks, enables json preview, and collapses >3 files in drawer (v1.0.2)", async () => {
-    const { ReviewDrawer } = await import("../src/app/ReviewDrawer");
+  describe("the update bar says what really happened", () => {
+    const offered = {
+      checkedAt: 600,
+      hasUpdate: true,
+      fromVersion: "1.1.0",
+      toVersion: "1.2.0",
+      display: "room-plugin-command-center@1.2.0",
+      applying: false,
+      waitingApproval: false,
+      dismissedVersion: null as string | null,
+      lastError: null as string | null,
+    };
+    const installed = { ...offered, hasUpdate: false, fromVersion: "1.2.0", toVersion: null, display: null };
+
+    type Answer = { ok: boolean; outcome: string; waitingApproval: boolean; error: string | null; status: object };
+    async function pressUpdate(locale: "ar" | "en", answer: () => Answer | Promise<Answer>, status = offered) {
+      const { SelfUpdateBar } = await import("../src/app/SelfUpdateBar");
+      const snap = emptyBoardSnapshot(600);
+      snap.locale = locale;
+      applySnapshot(snap);
+      const said: string[] = [];
+      for (const kind of ["success", "error", "info"] as const) {
+        vi.spyOn(toast, kind).mockImplementation((text) => said.push(`${kind}: ${String(text)}`));
+      }
+      const mount = (now: object) =>
+        renderSlot(
+          { component: SelfUpdateBar },
+          {},
+          { pluginId: "command-center", rpc: { getSelfUpdateStatus: () => now, applySelfUpdate: answer } as never },
+        );
+      const slot = mount(status);
+      await waitFor(() => expect(slot.container.querySelector(".cc-update-cta")).toBeTruthy());
+      const offer = slot.container.textContent ?? "";
+      fireEvent.click(slot.container.querySelector(".cc-update-cta")!);
+      const whileRunning = slot.container.textContent ?? "";
+      await waitFor(() => expect(said).toHaveLength(1));
+      return { slot, said, mount, offer, whileRunning };
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      sessionStorage.clear();
+    });
+
+    it.each([
+      ["updated", "success: Updated to v1.2.0.", "success: تم التحديث إلى v1.2.0."],
+      ["current", "info: You already have the latest version.", "info: لديك أحدث إصدار."],
+      [
+        "rolled-back",
+        "error: The new version did not start, so Cloudroom went back to the previous one.",
+        "error: لم يعمل الإصدار الجديد، فأعاد Cloudroom الإصدار السابق.",
+      ],
+      ["error", "error: The update did not finish. Try again later.", "error: لم يكتمل التحديث. حاول مرة أخرى لاحقاً."],
+      ["busy", "info: The update is already running.", "info: التحديث جارٍ بالفعل."],
+      [
+        "no-answer",
+        "error: Cloudroom did not answer. This bar goes away if the update went through.",
+        "error: لم يصل رد من Cloudroom. إذا اكتمل التحديث فسيختفي هذا الشريط.",
+      ],
+      [
+        "too-many-requests",
+        "error: Too many requests are waiting for you in the Cloudroom window. Answer them, then try again.",
+        "error: تنتظرك طلبات كثيرة في نافذة Cloudroom. أجب عنها ثم حاول مرة أخرى.",
+      ],
+    ])("%s", async (outcome, en, ar) => {
+      const done = outcome === "updated" || outcome === "current";
+      const answer = () => ({
+        ok: done,
+        outcome,
+        waitingApproval: false,
+        error: done ? null : "HTTP 422: raw technical text",
+        status: done ? installed : offered,
+      });
+      for (const [locale, text] of [["en", en], ["ar", ar]] as const) {
+        const { slot, said } = await pressUpdate(locale, answer);
+        expect(said).toEqual([text]);
+        expect(slot.container.querySelector(".cc-update-cta") === null).toBe(done);
+        slot.lifecycle.unmount();
+      }
+    });
+
+    it("waits for the owner's click in Cloudroom, and the new version confirms the update once", async () => {
+      const waiting = { ...offered, waitingApproval: true };
+      const answer = () => ({ ok: false, outcome: "waiting-approval", waitingApproval: true, error: null, status: waiting });
+      const { slot, said, mount } = await pressUpdate("en", answer);
+      expect(said).toEqual(["info: Approve the update in the Cloudroom window."]);
+      expect(slot.container.textContent).toContain("Approve the request in the Cloudroom window.");
+      slot.lifecycle.unmount();
+
+      // The new version starts with an empty status and checks its own version a little later.
+      const fresh = mount({ ...installed, checkedAt: null, fromVersion: null });
+      expect(said).toHaveLength(1);
+      await fresh.behavior.emitRealtime("self-update-ready", installed);
+      await fresh.behavior.emitRealtime("self-update-ready", { ...installed, checkedAt: 700 });
+      expect(said.slice(1)).toEqual(["success: Updated to v1.2.0."]);
+      expect(fresh.container.textContent).toBe("");
+    });
+
+    it.each([
+      ["the answer got lost", () => Promise.reject(new Error("socket closed"))],
+      [
+        "Cloudroom needed too long",
+        () => ({ ok: false, outcome: "no-answer", waitingApproval: false, error: "raw technical text", status: offered }),
+      ],
+    ])("does not call it failed when %s, and still confirms a finished update", async (_why, answer) => {
+      const { slot, said, whileRunning } = await pressUpdate("en", answer);
+      expect(whileRunning).toContain("Cloudroom may ask you to approve.");
+      expect(said).toEqual(["error: Cloudroom did not answer. This bar goes away if the update went through."]);
+      await slot.behavior.emitRealtime("self-update-ready", installed);
+      expect(said.slice(1)).toEqual(["success: Updated to v1.2.0."]);
+      expect(slot.container.textContent).toBe("");
+    });
+
+    it("names the release and not the commit after an installation from Git", async () => {
+      const commit = "0123456789abcdef0123456789abcdef01234567";
+      const git = { ...offered, toVersion: commit, display: `https://example.com/plugin.git@v1.2.0 (${commit.slice(0, 12)})` };
+      const answer = () => ({ ok: true, outcome: "updated", waitingApproval: false, error: null, status: installed });
+      const { said, offer } = await pressUpdate("en", answer, git);
+      expect(offer).toContain("Command Center v1.2.0");
+      expect(offer).not.toContain("0123456789");
+      expect(said).toEqual(["success: Updated to v1.2.0."]);
+    });
+
+    it("works in a browser that blocks its storage", async () => {
+      const blocked = vi.spyOn(globalThis, "sessionStorage", "get").mockImplementation(() => {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      });
+      const answer = () => ({ ok: true, outcome: "updated", waitingApproval: false, error: null, status: installed });
+      const { said } = await pressUpdate("en", answer);
+      expect(blocked).toHaveBeenCalled();
+      expect(said).toEqual(["success: Updated to v1.2.0."]);
+    });
+  });
+
+  it("hides Critic needs-you contradiction and primary approve button on executive_review tasks, enables json preview, and collapses >3 files in the details (v1.0.2)", async () => {
     const snap = emptyBoardSnapshot(700);
     snap.locale = "ar";
     snap.projects = [
       {
-        projectId: "proj_aryoon",
-        name: "Aryoon",
+        projectId: "proj_atlas",
+        name: "Atlas",
         kind: "standard",
         gitRemoteUrl: null,
-        sourcePath: "C:/demo/aryoon",
+        sourcePath: "C:/demo/atlas",
         ultimateGoal: "Ship cleanly",
         status: "active",
         defaultPipelineTemplateId: "pipe_standard",
@@ -2111,9 +2146,9 @@ describe("Command Center v2 frontend & compliance", () => {
     ];
     const task = {
       id: "task_a32",
-      projectId: "proj_aryoon",
+      projectId: "proj_atlas",
       milestoneId: null,
-      title: "A3.2 · تجهيز تطبيق iPhone وحزمة App Store",
+      title: "C3.2 · إعداد نسخة iPhone وحزمة App Store",
       targetOutcome: "Build iOS",
       description: "",
       assignedSeatId: "seat_qa",
@@ -2172,7 +2207,7 @@ describe("Command Center v2 frontend & compliance", () => {
     const view = renderSlot(
       {
         component: () => (
-          <ReviewDrawer
+          <TaskDetails
             task={task}
             project={snap.projects[0]!}
             seat={snap.seats[0]!}
@@ -2187,58 +2222,59 @@ describe("Command Center v2 frontend & compliance", () => {
       { pluginId: "command-center" },
     );
 
+    const files = ["results.json", "checks.json", "hold.json", "summary.md"];
+    for (const file of files) expect(view.queryByText(file)).toBeNull();
+    fireEvent.click(within(view.container).getByRole("button", { name: "التفاصيل التقنية" }));
     expect(view.container.textContent).not.toContain("Critic: يحتاج قرارك");
-    expect(view.container.textContent).toContain("تحت مراجعة GM");
+    expect(view.container.textContent).not.toContain("الفحص الآلي: يحتاج قرارك");
+    expect(view.container.textContent).toContain("عند المدير للمراجعة");
     expect(view.container.textContent).not.toContain("اعتماد المهمة (Done)");
     expect(view.container.textContent).toContain("90%");
-    expect(view.container.textContent).toContain("تفاصيل وملفات تقنية للمطورين");
+    for (const file of files) expect(view.getByText(file)).toBeTruthy();
     expect(view.container.textContent).toContain("معاينة");
     expect(view.container.textContent).not.toContain("SwiftPM");
     expect(view.container.textContent).not.toContain("EPERM");
     view.lifecycle.unmount();
   });
 
-  it("renders live pendingItems inside AwarenessBellPopover badge (v1.0.2)", async () => {
-    const { AwarenessBellPopover } = await import("../src/app/NotificationCenter");
-    const rendered = render(
-      <AwarenessBellPopover
-        locale="ar"
-        pendingItems={[
-          {
-            id: "pending_esc_1",
-            kind: "escalation",
-            projectId: "proj_aryoon",
-            projectName: "Aryoon",
-            taskId: "task_a32",
-            title: "A3.2 · تجهيز تطبيق iPhone",
-            reason: "يتطلب جهاز Mac فعلي",
-            createdAt: Date.now(),
-            read: false,
-          },
-        ]}
-        onOpenItem={vi.fn()}
-      />,
-    );
-    const bellBtn = within(rendered.container).getByRole("button", { name: /مركز الإشعارات/ });
-    expect(bellBtn.textContent).toContain("1");
-    rendered.unmount();
-  });
-
-  it("removes duplicate header language toggle, renders multiline goal enhancer, and keeps sibling project card menu", async () => {
-    setActiveTab("focus");
-    setPlanView("list");
-    setSelectedProjectId(null);
+  it.each([
+    {
+      locale: "ar",
+      settings: "الإعدادات",
+      language: "اللغة",
+      others: /^كل المشاريع/,
+      create: "مشروع جديد",
+      menu: "خيارات المشروع Basil",
+      hide: "أخفِه",
+      goal: "هدف المشروع",
+      all: "رجوع إلى كل المشاريع",
+      home: "رجوع إلى الرئيسية",
+    },
+    {
+      locale: "en",
+      settings: "Settings",
+      language: "Language",
+      others: /^All projects/,
+      create: "New project",
+      menu: "Project options for Basil",
+      hide: "Hide it",
+      goal: "The goal of the project",
+      all: "Back to all projects",
+      home: "Back to the home page",
+    },
+  ] as const)("keeps the choice of the language out of the header, and has the goal of a project in several lines and its options in one menu ($locale)", async (words) => {
+    resetUiStateForTest();
     const app = await loadPluginApp(() => import("../app"));
     const snap = emptyBoardSnapshot(100);
-    snap.locale = "ar";
+    snap.locale = words.locale;
     snap.projects.push({
-      projectId: "proj_barq",
-      name: "Barq",
+      projectId: "proj_basil",
+      name: "Basil",
       kind: "standard",
       status: "active",
       defaultPipelineTemplateId: "pipe_standard",
       ultimateGoal: "",
-      sourcePath: "C:/demo/barq",
+      sourcePath: "C:/demo/basil",
       gitRemoteUrl: null,
       hidden: false,
       gmMode: "auto",
@@ -2277,13 +2313,7 @@ describe("Command Center v2 frontend & compliance", () => {
             lastWatchdogRunAt: null,
           }),
           getSitesHostingStatus: () => ({ installed: false, enabled: false, status: "disabled" }),
-          enhanceProjectGoal: () => ({
-            enhancedGoal: "Enhanced Barq goal with clear milestones",
-            usedAi: true,
-            highlights: [],
-          }),
           listHiddenCloudroomProjects: () => ({ projects: [] }),
-          listProjectHosts: () => ({ hosts: [] }),
           focusGmProject: (input: unknown) => ({
             snapshot: {
               ...snap,
@@ -2293,185 +2323,36 @@ describe("Command Center v2 frontend & compliance", () => {
         },
       },
     );
+    onTestFinished(() => slot.lifecycle.unmount());
+    const view = within(slot.container);
+    const press = (name: string | RegExp) => fireEvent.click(view.getByRole("button", { name }));
+    // The language is chosen in the settings only.
+    const expectNoLanguageInHeader = () => {
+      const header = within(slot.container.querySelector("header")!);
+      expect(header.queryAllByRole("button", { name: /english|عربي|language|لغة/i })).toEqual([]);
+    };
+    expectNoLanguageInHeader();
 
-    // 1. Header must NOT render duplicate top language toggle
-    expect(slot.container.querySelector(".cc-lang-toggle")).toBeNull();
+    press(words.others);
+    expectNoLanguageInHeader();
+    expect(view.getByRole("button", { name: words.create })).toBeTruthy();
+    press(/^Basil/);
+    expectNoLanguageInHeader();
+    press(words.menu);
+    const menu = within(await slot.findByRole("dialog"));
+    expect(menu.getByRole("button", { name: words.hide })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
 
-    // 2. Projects tab exposes + مشروع جديد and sibling menu button (nestedBtns: 0)
-    fireEvent.click(await slot.findByRole("tab", { name: "المشاريع" }));
-    expect(await slot.findByRole("button", { name: "+ مشروع جديد" })).toBeTruthy();
-    const barqBtns = await slot.findAllByRole("button", { name: /Barq/i });
-    const cardBtn = barqBtns.find((el) => el.classList.contains("cc-idle-project-chip")) ?? null;
-    expect(cardBtn).toBeTruthy();
-    expect(cardBtn!.querySelector("button")).toBeNull();
-    expect(slot.container.querySelector(".cc-project-card-menu-btn")).toBeTruthy();
+    const goal = view.getByRole("textbox", { name: words.goal }) as HTMLTextAreaElement;
+    expect(goal.tagName).toBe("TEXTAREA");
+    fireEvent.change(goal, { target: { value: "line 1\nline 2" } });
+    expect(goal.value).toBe("line 1\nline 2");
 
-    // 3. Plan tab exposes multiline textarea with enhance + revert
-    fireEvent.click(cardBtn!);
-    const goalArea = (await slot.findByLabelText("الهدف النهائي للمشروع")) as HTMLTextAreaElement;
-    expect(goalArea.tagName).toBe("TEXTAREA");
-    fireEvent.change(goalArea, { target: { value: "line 1\nline 2" } });
-    fireEvent.click(await slot.findByRole("button", { name: "تحسين الآن" }));
-    expect(await slot.findByDisplayValue("Enhanced Barq goal with clear milestones")).toBeTruthy();
-    fireEvent.click(await slot.findByRole("button", { name: "تراجع للأصل" }));
-    expect(goalArea.value).toBe("line 1\nline 2");
-
-    slot.lifecycle.unmount();
-  });
-
-  it("auto-switches GmChatFixedTab on project selection and cross-tab focusedProjectId updates, with golden Executive GM styling and explicit auto-start", async () => {
-    const ensureProjectCalls: string[] = [];
-    const baseSnap = emptyBoardSnapshot(Date.now());
-    baseSnap.locale = "ar";
-    baseSnap.gmThreadId = "thr_exec_boss";
-    baseSnap.focusedProjectId = null;
-    baseSnap.projects = [
-      {
-        projectId: "proj_atlas",
-        name: "Atlas",
-        kind: "standard",
-        gitRemoteUrl: null,
-        sourcePath: null,
-        ultimateGoal: "Ship Atlas",
-        status: "active",
-        defaultPipelineTemplateId: "pipe_standard",
-        autoAdvancePipeline: true,
-        gmMode: "auto",
-        gmProviderId: null,
-        gmModel: null,
-        gmReasoningLevel: null,
-        gmPermissionMode: null,
-        gmThreadId: "thr_gm_atlas",
-        autopilotEnabled: true,
-        useSwarmByDefault: true,
-        designAutopilot: true,
-        hasDesignReference: true,
-        intakeStatus: "running",
-        autonomyMode: "full_autonomous",
-        autoApproveMaxRisk: "medium",
-        maxConcurrentSwarms: 2,
-        maxAutoRevisions: 2,
-        pausedByOwner: false,
-        autoPublishSiteOnMilestone: false,
-        projectGmOpsThreadId: null,
-        autoResearchBeforeHuman: true,
-        hidden: false,
-        updatedAt: Date.now(),
-      },
-      {
-        projectId: "proj_nova",
-        name: "Nova",
-        kind: "standard",
-        gitRemoteUrl: null,
-        sourcePath: null,
-        ultimateGoal: "Ship Nova",
-        status: "active",
-        defaultPipelineTemplateId: "pipe_standard",
-        autoAdvancePipeline: true,
-        gmMode: "auto",
-        gmProviderId: null,
-        gmModel: null,
-        gmReasoningLevel: null,
-        gmPermissionMode: null,
-        gmThreadId: null,
-        autopilotEnabled: true,
-        useSwarmByDefault: true,
-        designAutopilot: true,
-        hasDesignReference: true,
-        intakeStatus: "idle",
-        autonomyMode: "supervised",
-        autoApproveMaxRisk: "medium",
-        maxConcurrentSwarms: 2,
-        maxAutoRevisions: 2,
-        pausedByOwner: false,
-        autoPublishSiteOnMilestone: false,
-        projectGmOpsThreadId: null,
-        autoResearchBeforeHuman: true,
-        hidden: false,
-        updatedAt: Date.now(),
-      },
-    ];
-
-    applySnapshot(baseSnap);
-    setGmChatScope(null);
-    setGmAutoStartProjectId(null);
-
-    const slot = renderSlot(
-      { component: GmChatFixedTab },
-      {},
-      {
-        pluginId: "command-center",
-        rpc: {
-          getBoardSnapshot: () => ({ snapshot: baseSnap }),
-          ensureProjectGmThread: (input: unknown) => {
-            const pid = (input as { projectId: string }).projectId;
-            ensureProjectCalls.push(pid);
-            return {
-              threadId: `thr_auto_${pid}`,
-              created: true,
-              scope: "project",
-              snapshot: {
-                ...baseSnap,
-                projects: baseSnap.projects.map((p) =>
-                  p.projectId === pid ? { ...p, gmThreadId: `thr_auto_${pid}` } : p,
-                ),
-              },
-            };
-          },
-          ensureGmThread: () => ({
-            threadId: "thr_exec_boss",
-            created: false,
-            snapshot: baseSnap,
-          }),
-        },
-      },
-    );
-
-    // 1. Default All Projects -> Golden Executive GM frame + chatbox
-    expect(slot.container.querySelector(".cc-gm-exec-frame")).toBeTruthy();
-    expect(slot.container.querySelector(".cc-gm-exec-chatbox")).toBeTruthy();
-    expect(slot.container.querySelector(".cc-agent-tabs-strip")).toBeNull();
-    expect(slot.container.textContent).toContain("GM التنفيذي");
-
-    // 2. Selecting Atlas auto-switches immediately to Project GM frame
-    await act(async () => {
-      setSelectedProjectId("proj_atlas");
-    });
-    expect(slot.container.querySelector(".cc-gm-exec-frame")).toBeNull();
-    expect(slot.container.querySelector(".cc-gm-proj-frame")).toBeTruthy();
-    expect(slot.container.querySelectorAll("select").length).toBe(0);
-    const activeAtlasTab = slot.container.querySelector('[role="tab"][aria-selected="true"]');
-    expect(activeAtlasTab?.textContent).toContain("GM — Atlas");
-
-    // 3. Manual dropdown override gets cleared on next cross-tab applySnapshot focus change (Nova)
-    await act(async () => {
-      setGmChatScope("executive");
-    });
-    expect(slot.container.querySelector(".cc-gm-exec-frame")).toBeTruthy();
-
-    await act(async () => {
-      applySnapshot({ ...baseSnap, focusedProjectId: "proj_nova" });
-    });
-    expect(slot.container.querySelector(".cc-gm-proj-frame")).toBeTruthy();
-    const activeNovaTab = slot.container.querySelector('[role="tab"][aria-selected="true"]');
-    expect(activeNovaTab?.textContent).toContain("GM — Nova");
-    // Passive browsing stays lazy -> does NOT spawn Nova thread yet
-    expect(ensureProjectCalls).toEqual([]);
-
-    // 4. Switching back to All Projects restores Golden Executive GM immediately
-    await act(async () => {
-      setSelectedProjectId(null);
-    });
-    expect(slot.container.querySelector(".cc-gm-exec-frame")).toBeTruthy();
-    expect(slot.container.querySelector(".cc-gm-proj-frame")).toBeNull();
-
-    // 5. Explicit auto-start (from project card "محادثة GM") spawns Nova's thread automatically
-    await act(async () => {
-      setGmChatScope("proj_nova");
-      setGmAutoStartProjectId("proj_nova");
-    });
-    expect(ensureProjectCalls).toEqual(["proj_nova"]);
-
-    slot.lifecycle.unmount();
+    press(words.all);
+    press(words.home);
+    expect(within(slot.container.querySelector("header")!).getByRole("button", { name: words.settings })).toBeTruthy();
+    press(words.settings);
+    expect(view.getAllByRole("combobox", { name: words.language })).toHaveLength(1);
   });
 });

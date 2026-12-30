@@ -24,11 +24,17 @@ import {
 import {
   formatGmInstructions,
   formatWorkerInstructions,
+  INSTRUCTIONS_LIMIT,
 } from "../src/shared/model";
 import { InteractiveLinkBoundary } from "../src/app/InteractiveThreadChat";
 import { ProjectMemoryPanel } from "../src/app/ProjectMemoryPanel";
+import { SavedStrip } from "../src/app/saved-setting";
+import { emptyBoardSnapshot } from "../src/shared/ui-model";
 
-describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat Links", () => {
+// Real `git` spawns: each costs 0.4-2s on a loaded Windows host, and these tests run dozens.
+const GIT_SUITE_TIMEOUT_MS = 120_000;
+
+describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat Links", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
@@ -95,7 +101,7 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
         },
         projects: {
           promptHistory: vi.fn(async () => [
-            { id: "p1", createdAt: 10, input: [{ type: "text", text: "Keep Western digits 0-9 everywhere" }] },
+            { id: "p1", createdAt: 10, input: [{ type: "text", text: "Keep Western digits 0-9 everywhere, in pages, messages, reports and pictures" }] },
           ]),
         },
       },
@@ -108,6 +114,7 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
     expect(mem1.achievedWork.some((a) => a.includes("OAuth login flow"))).toBe(true);
     expect(mem1.userPreferences.some((p) => p.includes("Western digits"))).toBe(true);
     expect(JSON.stringify(mem1)).not.toContain("sk-1234567890");
+    expect(db.listTastePreferences().map((t) => t.trait)).toContain("keep western digits 0-9 everywhere in pages messages…");
     expect(redactSensitiveText("password=supersecretvalue")).toContain("[REDACTED]");
 
     // Cache hit via fingerprint: does not re-call conversationOutline when unchanged
@@ -119,19 +126,19 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
     );
     expect(callsBefore).toBeGreaterThanOrEqual(1);
 
-    // Injects into GM & Worker instructions while staying <= 3500 chars
+    // Injects into GM & Worker instructions while staying within the limit of the host
     const snap = db.getSnapshot();
     const gmInst = formatGmInstructions(snap, "proj_atlas");
     expect(gmInst).toContain("Brownfield rule:");
     expect(gmInst).toContain("Never rewrite existing checkout flow.");
     expect(gmInst).toContain("hq_read_project_history");
-    expect(gmInst.length).toBeLessThanOrEqual(3500);
+    expect(gmInst.length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
 
     const task = db.createTask({ projectId: "proj_atlas", title: "Add invoice export" });
     const workerInst = formatWorkerInstructions(db.getSnapshot(), task, null, null);
     expect(workerInst).toContain("Brownfield rule:");
     expect(workerInst).toContain("Never rewrite existing checkout flow.");
-    expect(workerInst.length).toBeLessThanOrEqual(3500);
+    expect(workerInst.length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
 
     // Tool hq_read_project_history scopes strictly to proj_atlas
     const summary = await readProjectChatHistoryForTool(room as never, db, {
@@ -250,7 +257,7 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
     view.lifecycle.unmount();
   });
 
-  it("ProjectMemoryPanel renders absorbed chats count, checkpoint badge, saves pinned rules, and opens source chats", async () => {
+  it("ProjectMemoryPanel says what the team has read, shows his rules, saves them and opens the chats", async () => {
     const saveCalls: Array<{ pinnedOwnerRules: string }> = [];
     const memory = {
       projectId: "proj_atlas",
@@ -322,18 +329,157 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
       },
     );
 
-    expect(view.container.textContent).toContain("تم استيعاب 1 محادثة سابقة");
-    expect(view.container.textContent).toContain("abcdef12");
+    expect(view.container.textContent).toContain("قرأ الفريق محادثة واحدة ليعرف ما أُنجز وما تفضّله.");
+    expect(view.container.textContent).toMatch(/نقاط الأمانالأحدث: \d/);
 
-    const box = view.getByLabelText(/قواعد وتفضيلات ثابتة للمشروع/) as HTMLTextAreaElement;
+    const box = view.getByLabelText("قواعدك لهذا المشروع") as HTMLTextAreaElement;
+    expect(box.value).toBe("Keep sidebar unchanged");
+    expect(view.queryByRole("button", { name: "احفظ القواعد" })).toBeNull();
     fireEvent.change(box, { target: { value: "Do not touch billing webhooks" } });
-    fireEvent.click(view.getByRole("button", { name: "حفظ القواعد" }));
+    fireEvent.click(view.getByRole("button", { name: "احفظ القواعد" }));
     await waitFor(() => {
       expect(saveCalls).toEqual([{ pinnedOwnerRules: "Do not touch billing webhooks" }]);
     });
 
-    fireEvent.click(view.getByRole("button", { name: /Initial Auth Setup/ }));
+    fireEvent.click(view.getByRole("button", { name: /^محادثاتك السابقة/ }));
+    expect(view.getByRole("group", { name: "ما أُنجز" }).textContent).toContain("Completed auth module");
+    fireEvent.click(view.getByRole("button", { name: "Initial Auth Setup" }));
     expect(view.navigateCalls.some((c) => c.method === "toThread" && c.threadId === "thr_old_1")).toBe(true);
+    view.lifecycle.unmount();
+  });
+
+  it.each(["ar", "en"] as const)("tells him in plain sentences what the team remembers, and keeps the ids and paths under the technical details (%s)", (locale) => {
+    const ar = locale === "ar";
+    const lists = {
+      userPreferences: [
+        "قرار المالك: أجّل هذه الخطوة وتابع الباقي. (السؤال: متى تسمح لنا بقياس عدد اللاعبين؟ قد يبطؤ اللعب مؤقتًا لمن يستخدمون الخدم...)",
+        "طلب المالك تعديلاً: اجعل الزر أكبر (المهمة: S4.5 · المالك: صفحة الدخول)",
+        "Owner decision: Keep both languages (question: Which languages should the app have?)",
+        "قرار المالك: نعم، ابدأ. الملف في `C:/projects/shop/build.cmd` جاهز. (السؤال: هل نبدأ task_my440y6x؟)",
+        "[AUTOPILOT OWNER ANSWERS] Project: Shop (proj_live_demo2) The owner answered all.",
+      ],
+      achievedWork: [
+        "T11.0B · صفحة الدخول الجديدة (دخل في المشروع)",
+        "حفظ العربة (لم يُسجَّل دخوله في المشروع)",
+        "مهام منجزة أقدم: 63",
+        "تم إصلاح الدخول وفق commit `dfaff73`.",
+        "تم إصلاح الدفع وفق `66c2c49`.",
+      ],
+      doNotBreak: ["لا تنشر للعامة قبل موافقة المالك.", "شغّل `npm run check:project` قبل كل تغيير."],
+      architectureNotes: ["يجب قراءة `.gm/state.json` عند البدء."],
+    };
+    const db = new CommandCenterDb(new Database(":memory:"));
+    const memory = { ...db.updateProjectMemoryPinnedRules("proj_atlas", ""), ...lists };
+    const page = renderSlot({ component: ProjectMemoryPanel }, { projectId: "proj_atlas", memory, locale }, { pluginId: "command-center" });
+    fireEvent.click(page.getByRole("button", { name: ar ? /^محادثاتك السابقة/ : /^Your earlier chats/ }));
+    const linesOf = (name: string, i = 0) => [...page.getAllByRole("group", { name })[i]!.querySelectorAll("li")].map((li) => [...li.children].map((part) => part.textContent).join(" | ").replaceAll("\u2068", "").replaceAll("\u2069", ""));
+    // His words stand in their own direction behind the word that leads to them: Arabic with a name in Latin letters stays in order.
+    expect(page.getAllByRole("group", { name: ar ? "ما تفضّله" : "What you prefer" })[0]!.querySelector("li bdi")!.textContent).toMatch(/: \u2068[^\u2069]+\u2069$/);
+
+    expect(linesOf(ar ? "ما تفضّله" : "What you prefer")).toEqual(
+      ar
+        ? [
+            "قلت: أجّل هذه الخطوة وتابع الباقي. | عن: متى تسمح لنا بقياس عدد اللاعبين؟",
+            "طلبت تعديلاً: اجعل الزر أكبر | عن: صفحة الدخول",
+            "قلت: Keep both languages | عن: Which languages should the app have?",
+            "قلت: نعم، ابدأ.",
+          ]
+        : [
+            "You said: أجّل هذه الخطوة وتابع الباقي. | About: متى تسمح لنا بقياس عدد اللاعبين؟",
+            "You asked for a change: اجعل الزر أكبر | About: صفحة الدخول",
+            "You said: Keep both languages | About: Which languages should the app have?",
+            "You said: نعم، ابدأ.",
+          ],
+    );
+    expect(linesOf(ar ? "ما أُنجز" : "What is done")).toEqual(
+      ar
+        ? ["صفحة الدخول الجديدة", "حفظ العربة | لم يُسجَّل دخوله في المشروع.", "مهام منجزة أقدم: 63"]
+        : ["صفحة الدخول الجديدة", "حفظ العربة | Not recorded as in the project.", "Older finished tasks: 63"],
+    );
+    expect(linesOf(ar ? "ما يجب ألّا يتعطّل" : "What must not break")).toEqual(["لا تنشر للعامة قبل موافقة المالك."]);
+    // Nothing of this list can be read, so its name is not there either.
+    const built = ar ? "كيف بُني المشروع" : "How the project is built";
+    expect(page.queryByRole("group", { name: built })).toBeNull();
+    expect(page.container.textContent).not.toMatch(/`|_|npm|commit|\.gm|C:\/|T11|S4\.5|المالك:|Owner/);
+
+    // Word for word as the agents get it, and only what he does not read above.
+    fireEvent.click(page.getByRole("button", { name: ar ? "التفاصيل التقنية" : "Technical details" }));
+    expect(linesOf(ar ? "ما تفضّله" : "What you prefer", 1)).toEqual(lists.userPreferences.slice(3));
+    expect(linesOf(ar ? "ما أُنجز" : "What is done", 1)).toEqual(lists.achievedWork.slice(3));
+    expect(linesOf(ar ? "ما يجب ألّا يتعطّل" : "What must not break", 1)).toEqual(lists.doNotBreak.slice(1));
+    expect(linesOf(built)).toEqual(lists.architectureNotes);
+    page.lifecycle.unmount();
+  });
+
+  it("shows every lesson of a project behind one line, in his words, and brings one back that he has removed", async () => {
+    const kinds = ["loop_guard", "critic_revise", "owner_revision", "harness_fail", "escalation", "manual"] as const;
+    const lessons = Array.from({ length: 11 }, (_, i) => ({
+      id: `lsn_${i}`,
+      projectId: "proj_atlas",
+      scopePaths: [`src/${i}.ts`],
+      triggerKind: kinds[i % kinds.length]!,
+      antiPattern: i === 1 ? "فشل `npm run build` بالرمز 1." : `Mistake ${i}`,
+      fixPattern: i === 7 ? "عدّل ملف src/shop/cart.ts قبل التشغيل." : `Way out ${i}`,
+      hitCount: 11 - i,
+      pinned: i === 0,
+      lastUsedAt: 1,
+      createdAt: 1,
+    }));
+    const calls: unknown[][] = [];
+    const answer = (name: string) => (input: unknown) => {
+      const { press: _, ...said } = input as { press: unknown };
+      calls.push([name, said]);
+      return { snapshot: emptyBoardSnapshot() };
+    };
+    const Page = () => (
+      <>
+        <ProjectMemoryPanel projectId="proj_atlas" memory={null} lessons={lessons} locale="ar" />
+        <SavedStrip locale="ar" />
+      </>
+    );
+    const view = renderSlot(
+      { component: Page },
+      {},
+      { pluginId: "command-center", rpc: { deleteProjectLesson: answer("delete"), addProjectLesson: answer("add"), toggleProjectLessonPin: answer("pin") } },
+    );
+    const text = () => view.container.textContent!;
+    expect(text()).not.toContain("Mistake");
+    fireEvent.click(view.getByRole("button", { name: /^دروس الفريق ?11 درساً$/ }));
+    expect(view.getAllByRole("button", { name: /^احذفه/ })).toHaveLength(4);
+    fireEvent.click(view.getByRole("button", { name: "أظهر الباقي (3)" }));
+    expect(view.getAllByRole("button", { name: /^احذفه/ })).toHaveLength(7);
+    // Commands, files and what the guard against loops writes for the agents are not in his way.
+    for (const behind of ["Mistake 0", "npm run build", "ملف src"]) expect(text()).not.toContain(behind);
+    fireEvent.click(view.getByRole("button", { name: "التفاصيل التقنية" }));
+    expect(view.getAllByRole("button", { name: /^احذفه/ })).toHaveLength(11);
+    expect(text()).toContain("تعثّر عمل ولم يتقدّم (11 مرة)");
+    for (const kind of kinds) expect(text()).not.toContain(kind);
+    // Nothing on this part of the page is the one bright button.
+    expect(view.container.querySelectorAll(".cc-answer-main, .cc-btn-primary")).toHaveLength(0);
+
+    fireEvent.click(view.getByRole("button", { name: "عند الحاجة فقط: Mistake 0" }));
+    await waitFor(() => expect(calls).toEqual([["pin", { id: "lsn_0", pinned: false }]]));
+    fireEvent.click(view.getByRole("button", { name: "احذفه: Mistake 2" }));
+    await waitFor(() => expect(calls.at(-1)).toEqual(["delete", { id: "lsn_2" }]));
+    fireEvent.click(await view.findByRole("button", { name: "تراجع" }));
+    await waitFor(() =>
+      expect(calls.at(-1)).toEqual(["add", { projectId: "proj_atlas", scopePaths: ["src/2.ts"], antiPattern: "Mistake 2", fixPattern: "Way out 2", pinned: false }]),
+    );
+    view.lifecycle.unmount();
+  });
+
+  it("ProjectMemoryPanel keeps rules that are being typed when the project's memory appears", () => {
+    const view = renderSlot(
+      { component: ProjectMemoryPanel },
+      { projectId: "proj_atlas", memory: null, locale: "en" },
+      { pluginId: "command-center" },
+    );
+    const box = view.getByLabelText("Your rules for this project") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "Do not touch billing" } });
+    const db = new CommandCenterDb(new Database(":memory:"));
+    const memory = db.updateProjectMemoryPinnedRules("proj_atlas", "");
+    view.lifecycle.rerender(<ProjectMemoryPanel projectId="proj_atlas" memory={memory} locale="en" />);
+    expect(box.value).toBe("Do not touch billing");
     view.lifecycle.unmount();
   });
 

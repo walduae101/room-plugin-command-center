@@ -6,9 +6,15 @@ import {
   useRoomNavigate,
   useRpc,
 } from "@cloudroom-dev/plugin-sdk/app";
-import { toast } from "sonner";
+import { toast } from "./toast";
 import type { rpcContract } from "../../server";
 import { detectFirstWordDir } from "../shared/ui-model";
+import { tabStops } from "./focus";
+import { openFilePreview } from "./local-files";
+import { menuKeys } from "./menu-keys";
+import { ModalPortal } from "./ModalPortal";
+import { FILE_NOT_OPENED, LINK_NOT_OPENED, ownerErrorText } from "./owner-errors";
+import { arabic } from "../shared/arabic";
 
 type PreviewState = {
   kind: "markdown" | "text" | "image";
@@ -28,6 +34,7 @@ type ResolvedChatLink = {
   resolvedUrl?: string;
   isDirectory?: boolean;
   revealOnly?: boolean;
+  previewHostId?: string;
   name: string;
   ext: string;
   line: number | null;
@@ -52,7 +59,6 @@ type LinkContextMenuState = {
 type InteractiveLinkBoundaryProps = {
   projectId?: string | null;
   threadId?: string | null;
-  environmentId?: string | null;
   locale: "ar" | "en";
   className?: string;
   hideNativeFollowUps?: boolean;
@@ -305,7 +311,7 @@ function applyAutoDirectionToChatDom(root: HTMLElement, fallback: "rtl" | "ltr")
   }
 }
 
-export async function copyTextToClipboard(text: string): Promise<boolean> {
+async function copyTextToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
   try {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -335,6 +341,47 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
+// Zero width, so code in a report still reads as it was written.
+const JOINER = "\u2060";
+
+/**
+ * Opening a report must not contact a website: its pictures become links, and tags that load
+ * something become plain text.
+ */
+function withoutWebPictures(markdown: string, ar: boolean): string {
+  const asLink = (_picture: string, name: string) => `[${name.trim() || (ar ? arabic`صورة` : "Picture")}]`;
+  return markdown
+    .replace(/\[!\[([^\[\]\n]*)\]\([^()\n]*\)\](?=\()/g, asLink)
+    .replace(/!\[([^\[\]\n]*)\](?=[([])/g, asLink)
+    .replace(/!\[/g, `!${JOINER}[`)
+    .replace(
+      /<(?=\/?(?:img|image|picture|source|video|audio|iframe|object|embed|svg|input)\b)/gi,
+      `<${JOINER}`,
+    );
+}
+
+/** A Markdown report as formatted text, for the windows this plugin draws itself. */
+export function ReportMarkdown({ text, locale }: { text: string; locale: "ar" | "en" }) {
+  const ar = locale === "ar";
+  return (
+    <div
+      className="cc-file-preview-md"
+      dir={detectFirstWordDir(text, ar ? "rtl" : "ltr")}
+      onClickCapture={(ev) => {
+        const target = ev.target instanceof Element ? ev.target.closest("a[href]") : null;
+        if (!target) return;
+        const rawHref = target.getAttribute("href")?.trim() ?? "";
+        if (isBlockedUriScheme(rawHref, target as HTMLAnchorElement)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      }}
+    >
+      <Markdown content={withoutWebPictures(text, ar)} />
+    </div>
+  );
+}
+
 /**
  * Delegated capture-phase click + right-click context menu interceptor and
  * first-word auto RTL/LTR observer for `<ThreadChat>` and `<Markdown>` rendered
@@ -343,7 +390,6 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
 export function InteractiveLinkBoundary({
   projectId = null,
   threadId = null,
-  environmentId = null,
   locale,
   className,
   hideNativeFollowUps = false,
@@ -360,6 +406,7 @@ export function InteractiveLinkBoundary({
   const [previewImgZoomed, setPreviewImgZoomed] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [contextMenu, setContextMenu] = useState<LinkContextMenuState | null>(null);
+  const linkMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setPreviewImgFailed(false);
@@ -558,22 +605,33 @@ export function InteractiveLinkBoundary({
     };
   }, [fallbackDir, threadId]);
 
-  // Dismiss preview modal on Escape.
+  // The link menu takes the focus while it is open and gives it back to the link.
+  const linkMenuOpen = contextMenu !== null;
   useEffect(() => {
-    if (!preview) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPreview(null);
+    if (!linkMenuOpen) return;
+    const link = document.activeElement;
+    linkMenuRef.current?.focus({ preventScroll: true });
+    return () => {
+      const nobodyHasFocus = !document.activeElement || document.activeElement === document.body;
+      if (nobodyHasFocus && link instanceof HTMLElement) link.focus({ preventScroll: true });
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [preview]);
+  }, [linkMenuOpen]);
 
-  // Dismiss link context menu on Escape, outside click, or scroll.
+  // What can be done with the link is known a moment later.
+  useEffect(() => {
+    const menu = linkMenuRef.current;
+    if (menu && document.activeElement === menu) tabStops(menu)[0]?.focus({ preventScroll: true });
+  }, [contextMenu?.loading]);
+
+  // Dismiss link context menu on Escape, outside click, or when the owner scrolls. New messages also
+  // move the chat, but must not take the menu away from under the finger.
   useEffect(() => {
     if (!contextMenu) return;
     const close = () => setContextMenu(null);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      setContextMenu(null);
     };
     const onMouseDown = (e: globalThis.MouseEvent) => {
       const target = e.target as Element | null;
@@ -582,12 +640,14 @@ export function InteractiveLinkBoundary({
     };
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("mousedown", onMouseDown, true);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("wheel", close, { capture: true, passive: true });
+    window.addEventListener("touchmove", close, { capture: true, passive: true });
     window.addEventListener("resize", close);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("mousedown", onMouseDown, true);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("wheel", close, true);
+      window.removeEventListener("touchmove", close, true);
       window.removeEventListener("resize", close);
     };
   }, [contextMenu]);
@@ -605,12 +665,10 @@ export function InteractiveLinkBoundary({
     void rpc
       .call("openExternalUrl", { url: safeHref })
       .then((res) => {
-        if (!res.ok) {
-          toast.error(res.error || (ar ? "تعذّر فتح الرابط" : "Could not open link"));
-        }
+        if (!res.ok) toast.error(ownerErrorText(res.error, LINK_NOT_OPENED, ar));
       })
-      .catch(() => {
-        toast.error(ar ? "تعذّر فتح الرابط" : "Could not open link");
+      .catch((err) => {
+        toast.error(ownerErrorText(err, LINK_NOT_OPENED, ar));
       });
   };
 
@@ -623,21 +681,21 @@ export function InteractiveLinkBoundary({
     try {
       const res = await rpc.call("openLocalChatFile", { path: targetPath, reveal });
       if (!res.ok) {
-        toast.error(res.error || (ar ? "تعذّر فتح الملف" : "Could not open file"));
+        toast.error(ownerErrorText(res.error, FILE_NOT_OPENED, ar));
         return;
       }
       const label = meta?.name || targetPath.split(/[\\/]/).filter(Boolean).pop() || targetPath;
       if (meta?.isDirectory) {
-        toast.success(ar ? `تم فتح المجلد: ${label}` : `Opened folder: ${label}`);
+        toast.success(ar ? arabic`تم فتح المجلد: ${label}` : `Opened folder: ${label}`);
       } else if (res.action === "reveal") {
         toast.success(
-          ar ? `تم إظهار الملف في مستكشف الملفات: ${label}` : `Revealed in Explorer: ${label}`,
+          ar ? arabic`تم إظهار الملف في مستكشف الملفات: ${label}` : `Revealed in Explorer: ${label}`,
         );
       } else {
-        toast.success(ar ? `تم فتح الملف: ${label}` : `Opened: ${label}`);
+        toast.success(ar ? arabic`تم فتح الملف: ${label}` : `Opened: ${label}`);
       }
     } catch (err) {
-      toast.error(String(err).slice(0, 120));
+      toast.error(ownerErrorText(err, FILE_NOT_OPENED, ar));
     } finally {
       setActionBusy(false);
     }
@@ -645,9 +703,7 @@ export function InteractiveLinkBoundary({
 
   const routePreviewResponse = (res: ResolvedChatLink) => {
     if (!res.ok) {
-      toast.error(
-        res.error || (ar ? "تعذّر فتح الرابط أو الملف" : "Could not open link or file"),
-      );
+      toast.error(ownerErrorText(res.error, LINK_NOT_OPENED, ar));
       return;
     }
     if (res.kind === "url" && res.resolvedUrl) {
@@ -659,6 +715,7 @@ export function InteractiveLinkBoundary({
       openExternalLink(res.resolvedUrl);
       return;
     }
+    if (openFilePreview(navigate, res)) return;
     if (res.kind === "external") {
       void openLocalFile(res.resolvedPath, Boolean(res.revealOnly), {
         name: res.name,
@@ -695,7 +752,7 @@ export function InteractiveLinkBoundary({
       })
       .then((res) => routePreviewResponse(res))
       .catch((err) => {
-        toast.error(String(err).slice(0, 120));
+        toast.error(ownerErrorText(err, LINK_NOT_OPENED, ar));
       });
   };
 
@@ -727,7 +784,7 @@ export function InteractiveLinkBoundary({
         inspectOnly: false,
       });
       if (!approved.ok) {
-        toast.error(approved.error || (ar ? "تعذّر التحقق من المسار" : "Could not verify file path"));
+        toast.error(ownerErrorText(approved.error, FILE_NOT_OPENED, ar));
         return;
       }
       await openLocalFile(approved.resolvedPath || targetPath, reveal, {
@@ -735,7 +792,7 @@ export function InteractiveLinkBoundary({
         isDirectory: meta?.isDirectory ?? approved.isDirectory,
       });
     } catch (err) {
-      toast.error(String(err).slice(0, 120));
+      toast.error(ownerErrorText(err, FILE_NOT_OPENED, ar));
     }
   };
 
@@ -854,7 +911,7 @@ export function InteractiveLinkBoundary({
     const maxW = typeof window !== "undefined" ? window.innerWidth : 1200;
     const maxH = typeof window !== "undefined" ? window.innerHeight : 800;
     const x = Math.max(8, Math.min(e.clientX, maxW - 288));
-    const y = Math.max(8, Math.min(e.clientY, maxH - 210));
+    const y = Math.max(8, Math.min(e.clientY, maxH - 242));
     const ctx = extractAnchorContext(anchor, e.currentTarget);
     const threadIdMatch = extractInternalThreadId(rawHref);
 
@@ -971,20 +1028,28 @@ export function InteractiveLinkBoundary({
 
   const contextMenuNode = contextMenu ? (
         <div
+          ref={linkMenuRef}
           className="cc-link-context-menu"
           role="menu"
-          aria-label={ar ? "خيارات الرابط" : "Link options"}
+          tabIndex={-1}
+          aria-label={ar ? arabic`خيارات الرابط` : "Link options"}
+          aria-busy={contextMenu.loading}
           dir={ar ? "rtl" : "ltr"}
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
           data-cc-ignore-link-intercept="true"
+          onKeyDown={(e) => {
+            // The link gets the focus back, and the browser goes on from there.
+            if (e.key === "Tab") setContextMenu(null);
+            else menuKeys(e);
+          }}
         >
           {contextMenu.loading ? (
             <div className="cc-link-context-status">
-              {ar ? "جاري فحص الرابط..." : "Resolving link..."}
+              {ar ? arabic`جاري فحص الرابط...` : "Resolving link..."}
             </div>
           ) : resolvedMenu && !resolvedMenu.ok ? (
-            <div className="cc-link-context-status cc-link-context-err">
-              {resolvedMenu.error || (ar ? "تعذّر تحديد المسار الفعلي" : "Could not resolve target")}
+            <div className="cc-link-context-status cc-link-context-err" role="alert">
+              {ownerErrorText(resolvedMenu.error, LINK_NOT_OPENED, ar)}
             </div>
           ) : (
             <>
@@ -1013,14 +1078,14 @@ export function InteractiveLinkBoundary({
               >
                 {menuIsPackageOrScript
                   ? ar
-                    ? "إظهار الحزمة في المجلد"
+                    ? arabic`إظهار الحزمة في المجلد`
                     : "Reveal package in folder"
                   : resolvedMenu?.isDirectory
                     ? ar
-                      ? "فتح المجلد"
+                      ? arabic`فتح المجلد`
                       : "Open folder"
                     : ar
-                      ? "معاينة / فتح"
+                      ? arabic`معاينة / فتح`
                       : "Open / Preview"}
               </button>
 
@@ -1038,7 +1103,7 @@ export function InteractiveLinkBoundary({
                     void approveAndOpenLocalFromMenu(snap, targetPath, true, { name, isDirectory: isDir });
                   }}
                 >
-                  {ar ? "إظهار في المجلد" : "Reveal in folder"}
+                  {ar ? arabic`إظهار في المجلد` : "Reveal in folder"}
                 </button>
               ) : null}
 
@@ -1053,7 +1118,7 @@ export function InteractiveLinkBoundary({
                     openExternalLink(url);
                   }}
                 >
-                  {ar ? "فتح في المتصفح الافتراضي" : "Open in default browser"}
+                  {ar ? arabic`فتح في المتصفح الافتراضي` : "Open in default browser"}
                 </button>
               ) : null}
 
@@ -1071,7 +1136,7 @@ export function InteractiveLinkBoundary({
                     void approveAndOpenLocalFromMenu(snap, targetPath, false, { name, isDirectory: isDir });
                   }}
                 >
-                  {ar ? "فتح في التطبيق الافتراضي" : "Open in default app"}
+                  {ar ? arabic`فتح في التطبيق الافتراضي` : "Open in default app"}
                 </button>
               ) : null}
 
@@ -1087,24 +1152,24 @@ export function InteractiveLinkBoundary({
                         toast.success(
                           menuIsLocal
                             ? ar
-                              ? "تم نسخ المسار الفعلي"
+                              ? arabic`تم نسخ المسار الفعلي`
                               : "Copied real path"
                             : ar
-                              ? "تم نسخ الرابط"
+                              ? arabic`تم نسخ الرابط`
                               : "Copied link",
                         );
                       } else {
-                        toast.error(ar ? "تعذّر النسخ للحافظة" : "Could not copy to clipboard");
+                        toast.error(ar ? arabic`تعذّر النسخ للحافظة` : "Could not copy to clipboard");
                       }
                     });
                   }}
                 >
                   {menuIsLocal
                     ? ar
-                      ? "نسخ المسار"
+                      ? arabic`نسخ المسار`
                       : "Copy path"
                     : ar
-                      ? "نسخ الرابط"
+                      ? arabic`نسخ الرابط`
                       : "Copy link"}
                 </button>
               ) : null}
@@ -1120,16 +1185,14 @@ export function InteractiveLinkBoundary({
   const previewModalNode = preview ? (
         <div
           className="cc-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={ar ? `معاينة ${preview.name}` : `Preview ${preview.name}`}
           dir={ar ? "rtl" : "ltr"}
           data-cc-ignore-link-intercept="true"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setPreview(null);
-          }}
         >
-          <div className="cc-modal-dialog cc-modal-dialog-wide">
+          <div
+            className="cc-modal-dialog cc-modal-dialog-wide"
+            role="dialog"
+            aria-label={ar ? arabic`معاينة ${preview.name}` : `Preview ${preview.name}`}
+          >
             <div className="cc-row-between">
               <div className="cc-chip-row">
                 <h3 className="cc-section-title" dir={detectFirstWordDir(preview.name, fallbackDir)}>
@@ -1140,7 +1203,7 @@ export function InteractiveLinkBoundary({
                 ) : null}
                 {preview.truncated ? (
                   <span className="cc-meta-chip">
-                    {ar ? "معاينة جزئية" : "Truncated preview"}
+                    {ar ? arabic`معاينة جزئية` : "Truncated preview"}
                   </span>
                 ) : null}
               </div>
@@ -1149,12 +1212,11 @@ export function InteractiveLinkBoundary({
                   <button
                     type="button"
                     className="cc-btn cc-btn-sm"
-                    aria-pressed={previewImgZoomed}
                     onClick={() => setPreviewImgZoomed((z) => !z)}
                   >
                     {previewImgZoomed
                       ? ar
-                        ? "ملاءمة للشاشة"
+                        ? arabic`ملاءمة للشاشة`
                         : "Fit screen"
                       : "100%"}
                   </button>
@@ -1164,7 +1226,7 @@ export function InteractiveLinkBoundary({
                   className="cc-btn cc-btn-sm cc-lightbox-close"
                   onClick={() => setPreview(null)}
                 >
-                  {ar ? "إغلاق" : "Close"}
+                  {ar ? arabic`إغلاق` : "Close"}
                 </button>
               </div>
             </div>
@@ -1178,7 +1240,7 @@ export function InteractiveLinkBoundary({
                 previewImgFailed ? (
                   <div className="cc-lightbox-fallback" role="status">
                     <span className="cc-ev-fallback-title">
-                      {ar ? "تعذّر عرض الصورة" : "Image preview unavailable"}
+                      {ar ? arabic`تعذّر عرض الصورة` : "Image preview unavailable"}
                     </span>
                     <button
                       type="button"
@@ -1188,7 +1250,7 @@ export function InteractiveLinkBoundary({
                         setPreviewImgRetry((n) => n + 1);
                       }}
                     >
-                      {ar ? "إعادة المحاولة" : "Retry"}
+                      {ar ? arabic`إعادة المحاولة` : "Retry"}
                     </button>
                   </div>
                 ) : (
@@ -1217,21 +1279,7 @@ export function InteractiveLinkBoundary({
                   </div>
                 )
               ) : preview.kind === "markdown" ? (
-                <div
-                  className="cc-file-preview-md"
-                  dir={detectFirstWordDir(preview.text ?? "", fallbackDir)}
-                  onClickCapture={(ev) => {
-                    const target = ev.target instanceof Element ? ev.target.closest("a[href]") : null;
-                    if (!target) return;
-                    const rawHref = target.getAttribute("href")?.trim() ?? "";
-                    if (isBlockedUriScheme(rawHref, target as HTMLAnchorElement)) {
-                      ev.preventDefault();
-                      ev.stopPropagation();
-                    }
-                  }}
-                >
-                  <Markdown content={preview.text ?? ""} />
-                </div>
+                <ReportMarkdown text={preview.text ?? ""} locale={locale} />
               ) : (
                 <pre className="cc-file-preview-pre" dir="ltr">
                   {preview.text ?? ""}
@@ -1246,7 +1294,7 @@ export function InteractiveLinkBoundary({
                 disabled={actionBusy}
                 onClick={() => void openLocalFile(preview.resolvedPath, true)}
               >
-                {ar ? "إظهار في المجلد" : "Reveal in folder"}
+                {ar ? arabic`إظهار في المجلد` : "Reveal in folder"}
               </button>
               {!previewIsPackageOrScript ? (
                 <button
@@ -1255,7 +1303,7 @@ export function InteractiveLinkBoundary({
                   disabled={actionBusy}
                   onClick={() => void openLocalFile(preview.resolvedPath, false)}
                 >
-                  {ar ? "فتح في التطبيق الافتراضي" : "Open in default app"}
+                  {ar ? arabic`فتح في التطبيق الافتراضي` : "Open in default app"}
                 </button>
               ) : null}
             </div>
@@ -1268,7 +1316,6 @@ export function InteractiveLinkBoundary({
       ref={boundaryRef}
       className={className ? `cc-chat-link-boundary ${className}` : "cc-chat-link-boundary"}
       data-thread-id={threadId ?? undefined}
-      data-environment-id={environmentId ?? undefined}
       data-cc-hide-native-followups={hideNativeFollowUps ? "true" : undefined}
       onClickCapture={handleClickCapture}
       onAuxClickCapture={handleAuxClickCapture}
@@ -1278,9 +1325,13 @@ export function InteractiveLinkBoundary({
       {contextMenuNode && typeof document !== "undefined"
         ? createPortal(contextMenuNode, document.body)
         : contextMenuNode}
-      {previewModalNode && typeof document !== "undefined"
-        ? createPortal(previewModalNode, document.body)
-        : previewModalNode}
+      <ModalPortal
+        open={previewModalNode !== null}
+        onClose={() => setPreview(null)}
+        closeDisabled={actionBusy}
+      >
+        {previewModalNode}
+      </ModalPortal>
     </div>
   );
 }
@@ -1288,10 +1339,7 @@ export function InteractiveLinkBoundary({
 type InteractiveThreadChatProps = {
   threadId: string;
   projectId?: string | null;
-  environmentId?: string | null;
   locale: "ar" | "en";
-  variant?: "compact" | "full" | "timeline";
-  layout?: "contained" | "document";
   permissionPolicy?: "inherit" | "editable";
   hideNativeFollowUps?: boolean;
 };
@@ -1299,10 +1347,7 @@ type InteractiveThreadChatProps = {
 export function InteractiveThreadChat({
   threadId,
   projectId = null,
-  environmentId = null,
   locale,
-  variant = "compact",
-  layout = "contained",
   permissionPolicy = "inherit",
   hideNativeFollowUps = false,
 }: InteractiveThreadChatProps) {
@@ -1310,7 +1355,6 @@ export function InteractiveThreadChat({
     <InteractiveLinkBoundary
       projectId={projectId}
       threadId={threadId}
-      environmentId={environmentId}
       locale={locale}
       className="cc-thread-chat-fill"
       hideNativeFollowUps={hideNativeFollowUps}
@@ -1318,8 +1362,8 @@ export function InteractiveThreadChat({
       <ThreadChat
         key={threadId}
         threadId={threadId}
-        variant={variant}
-        layout={layout}
+        variant="compact"
+        layout="contained"
         permissionPolicy={permissionPolicy}
       />
     </InteractiveLinkBoundary>

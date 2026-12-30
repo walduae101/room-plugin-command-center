@@ -14,7 +14,7 @@ export function wrapUntrustedData(
   const safeLabel = (label || "data").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "data";
   const nonce = randomBytes(4).toString("hex");
   const tag = `untrusted_${safeLabel}_${nonce}`;
-  const redacted = redactSensitiveText((raw ?? "").slice(0, Math.max(0, maxLen * 2)));
+  const redacted = redactSensitiveText(raw ?? "");
   const neutralized = redacted
     .replaceAll(/<\/?\s*untrusted_[a-zA-Z0-9_-]+[^>]*>/gi, "[redacted_tag]")
     .slice(0, maxLen);

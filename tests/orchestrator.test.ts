@@ -3,18 +3,19 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  createFakePluginHost,
-  makePluginAgentConfigurationContext,
-  makeThreadResponse,
-} from "@cloudroom-dev/plugin-sdk/testing";
+import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
+import * as router from "../src/server/adaptive-router";
+import * as orchestrator from "../src/server/orchestrator";
+import { INSTRUCTIONS_LIMIT } from "../src/shared/model";
+import { helperChatCommand } from "../src/shared/ui-model";
 import {
   GM_TOOL_NAMES,
   PROJECT_GM_TOOL_NAMES,
   RESEARCH_ADVISOR_TOOL_NAMES,
   WORKER_TOOL_NAMES,
 } from "../src/server/orchestrator";
+import { byHand, createFakePluginHost, letCount } from "./by-hand";
 
 describe("Executive GM & pipeline orchestrator", () => {
   const tempDirs: string[] = [];
@@ -26,7 +27,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     }
   });
 
-  async function setupHost() {
+  async function setupHost(names = ["Alpha"]) {
     const dir = await mkdtemp(path.join(os.tmpdir(), "cc-orch-"));
     tempDirs.push(dir);
 
@@ -46,9 +47,9 @@ describe("Executive GM & pipeline orchestrator", () => {
         },
         projects: {
           list: async (args?: { includePersonal?: boolean }) => {
-            const base = [
-              { id: "proj_alpha", name: "Alpha", kind: "standard", gitRemoteUrl: null, createdAt: 1, updatedAt: 1 },
-            ];
+            const base = names.map((name) => (
+              { id: `proj_${name.toLowerCase()}`, name, kind: "standard", gitRemoteUrl: null, createdAt: 1, updatedAt: 1 }
+            ));
             if (args?.includePersonal) {
               return [
                 ...base,
@@ -107,6 +108,61 @@ describe("Executive GM & pipeline orchestrator", () => {
     return { harness, spawned, sent, stopped, updated };
   }
 
+  it("routes GM recommendations and temporary switches to the scoped GM, never a worker", async () => {
+    const { harness } = await setupHost();
+    const recommend = vi.spyOn(router, "selectAdaptiveModelCandidates");
+    const change = vi.spyOn(orchestrator, "switchAgentModelMidWork").mockResolvedValue({ ok: true });
+    try {
+      const meta = { boardRole: "project_gm", projectId: "proj_alpha" };
+      const cfg = await harness.behavior.resolveAgentConfiguration(
+        makePluginAgentConfigurationContext({ pluginMetadata: meta }),
+      );
+      const tool = cfg.tools.find((t) => t.name === "hq_model_controller")!;
+      const ctx = { threadId: "thr_gm", thread: { pluginMetadata: meta }, projectId: meta.projectId,
+        signal: new AbortController().signal };
+      const request = { action: "switch_agent_model", role: "gm" };
+      const result = await tool.execute(request, ctx);
+      expect(change.mock.calls.at(-1)?.[2]).toMatchObject({ seatId: "seat_gm", projectId: "proj_alpha" });
+      expect(JSON.parse(String(result))).toMatchObject({ ok: true, temporary: true });
+      expect(await tool.execute({ ...request, seatId: "seat_builder" }, ctx)).toMatchObject({ isError: true });
+      expect(change).toHaveBeenCalledTimes(1);
+      await tool.execute({ action: "recommend_for_task", role: "gm" }, ctx);
+      expect(recommend.mock.calls.at(-1)?.[1]).toMatchObject({
+        seatId: "seat_gm", projectId: "proj_alpha", isGm: true, gmScope: "project", riskLevel: "critical",
+      });
+    } finally {
+      recommend.mockRestore();
+      change.mockRestore();
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it.each([null, "proj_alpha"])("launches the requested GM model for scope %s", async (projectId) => {
+    const { harness, spawned } = await setupHost();
+    try {
+      await harness.behavior.callRpc("syncCloudroomProjects", null);
+      const meta = { boardRole: "gm" };
+      const cfg = await harness.behavior.resolveAgentConfiguration(
+        makePluginAgentConfigurationContext({ pluginMetadata: meta }),
+      );
+      const tool = cfg.tools.find((t) => t.name === "hq_model_controller")!;
+      const target = { providerId: "claude-code", model: "claude-opus-5-5[1m]" };
+      const result = await tool.execute({
+        action: "switch_agent_model", seatId: "seat_gm", ...target, ...(projectId ? { projectId } : {}),
+      }, {
+        threadId: "thr_gm", thread: { pluginMetadata: meta },
+        projectId: "proj_personal", signal: new AbortController().signal,
+      } as never);
+      expect(JSON.parse(String(result))).toMatchObject({ ok: true, temporary: true, ...target });
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]).toMatchObject({
+        ...target, pluginMetadata: { boardRole: projectId ? "project_gm" : "gm" },
+      });
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
   it("creates exactly one Executive GM thread idempotently on the personal project", async () => {
     const { harness, spawned } = await setupHost();
 
@@ -133,7 +189,7 @@ describe("Executive GM & pipeline orchestrator", () => {
   it("dispatches hidden worktree worker, reuses environmentId across pipeline steps, stops hidden threads, and enforces owner approval", async () => {
     const { harness, spawned, stopped, updated } = await setupHost();
 
-    const created = (await harness.behavior.callRpc("createTask", {
+    const created = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Implement auth guard",
       targetOutcome: "All protected endpoints return 401",
@@ -190,7 +246,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(afterIdle.snapshot.tasks[0]?.stage).toBe("review");
 
     // Request changes -> reuses same environmentId
-    await harness.behavior.callRpc("requestTaskChanges", {
+    await byHand(harness).requestTaskChanges({
       taskId,
       feedback: "Add test for expired token",
     });
@@ -200,7 +256,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     });
 
     // Owner approves -> stage becomes done (100%)
-    const afterApprove = (await harness.behavior.callRpc("approveTask", {
+    const afterApprove = (await byHand(harness).approveTask({
       taskId,
       note: "Verified diff and tests.",
     })) as { snapshot: { tasks: Array<{ stage: string; progressPct: number }> } };
@@ -212,7 +268,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     await harness.lifecycle.dispose();
   });
 
-  it("scopes agent tools strictly: 13 GM tools, 8 L1 Project GM tools (no owner tools), 1 Research Advisor tool, 4 worker tools, 0 ordinary tools", async () => {
+  it("scopes agent tools strictly: the tools of the GM, of the Project GMs (no owner tools), 1 Research Advisor tool, 4 worker tools, 0 ordinary tools", async () => {
     const { harness } = await setupHost();
 
     const gmCfg = await harness.behavior.resolveAgentConfiguration(
@@ -220,7 +276,7 @@ describe("Executive GM & pipeline orchestrator", () => {
         pluginMetadata: { boardRole: "gm", version: 2 },
       }),
     );
-    expect(GM_TOOL_NAMES.length).toBe(23);
+    expect(GM_TOOL_NAMES.length).toBe(25);
     expect(gmCfg.tools.map((t) => t.name).sort()).toEqual([...GM_TOOL_NAMES].sort());
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_team_status");
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_read_agent_chat");
@@ -236,14 +292,14 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_gm_review_task");
     expect(gmCfg.tools.map((t) => t.name)).toContain("hq_replan_project_scope");
     expect(gmCfg.instructions ?? "").toContain("NEVER emit /api/v1/plugins/thread-pages/http/page");
-    expect((gmCfg.instructions ?? "").length).toBeLessThanOrEqual(3500);
+    expect((gmCfg.instructions ?? "").length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
 
     const projectGmCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({
         pluginMetadata: { boardRole: "project_gm", projectId: "proj_alpha", version: 4 },
       }),
     );
-    expect(PROJECT_GM_TOOL_NAMES.length).toBe(17);
+    expect(PROJECT_GM_TOOL_NAMES.length).toBe(23);
     expect(projectGmCfg.tools.map((t) => t.name).sort()).toEqual(
       [...PROJECT_GM_TOOL_NAMES].sort(),
     );
@@ -255,9 +311,10 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(projectGmCfg.tools.map((t) => t.name)).toContain("hq_retire_project_agent");
     expect(projectGmCfg.tools.map((t) => t.name)).toContain("hq_gm_review_task");
     expect(projectGmCfg.tools.map((t) => t.name)).toContain("hq_replan_project_scope");
-    expect(projectGmCfg.tools.map((t) => t.name)).not.toContain("hq_ask_owner_decision");
+    // Its prompts tell it to ask the owner at real owner gates, so it must have the tool.
+    expect(projectGmCfg.tools.map((t) => t.name)).toContain("hq_ask_owner_decision");
     expect(projectGmCfg.tools.map((t) => t.name)).not.toContain("hq_escalate_to_human");
-    expect((projectGmCfg.instructions ?? "").length).toBeLessThanOrEqual(3500);
+    expect((projectGmCfg.instructions ?? "").length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
 
     const researchCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({
@@ -266,7 +323,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     );
     expect(RESEARCH_ADVISOR_TOOL_NAMES.length).toBe(1);
     expect(researchCfg.tools.map((t) => t.name)).toEqual(["hq_submit_research_options"]);
-    expect((researchCfg.instructions ?? "").length).toBeLessThanOrEqual(3500);
+    expect((researchCfg.instructions ?? "").length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
 
     const workerCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({
@@ -339,7 +396,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(JSON.stringify(sent[0])).toContain("[AUTOPILOT]");
 
     // Ask two requirements questions (single + multi) and answer them -> auto-resumes Autopilot
-    const d1 = (await harness.behavior.callRpc("askDecision", {
+    const d1 = (await byHand(harness).askDecision({
       projectId: "proj_alpha",
       prompt: "Billing provider?",
       choices: ["Stripe", "Paddle"],
@@ -350,7 +407,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     const id1 = d1.snapshot.decisions[0]!.id;
     expect(d1.snapshot.projects[0]?.intakeStatus).toBe("awaiting_answers");
 
-    const d2 = (await harness.behavior.callRpc("askDecision", {
+    const d2 = (await byHand(harness).askDecision({
       projectId: "proj_alpha",
       prompt: "Supported currencies?",
       choices: ["USD", "AED", "EUR"],
@@ -361,20 +418,27 @@ describe("Executive GM & pipeline orchestrator", () => {
     })) as { snapshot: { decisions: Array<{ id: string }> } };
     const id2 = d2.snapshot.decisions.find((d) => d.id !== id1)!.id;
 
-    // Answering only one should NOT resume yet
-    const partial = (await harness.behavior.callRpc("submitDecisionAnswers", {
+    // Answering only one reaches the Project GM at once, but does NOT resume yet
+    const partial = (await byHand(harness).submitDecisionAnswers({
       answers: [{ id: id1, selectedChoices: ["Stripe"] }],
     })) as { resumedProjects: string[] };
     expect(partial.resumedProjects).toEqual([]);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]?.threadId).toBe(customGm.threadId);
+    expect(JSON.stringify(sent[1])).toContain("Billing provider?");
+    expect(JSON.stringify(sent[1])).toContain("Stripe");
+    expect(JSON.stringify(sent[1])).not.toContain("Proceed now");
 
     // Answering the last one resumes Autopilot automatically
-    const full = (await harness.behavior.callRpc("submitDecisionAnswers", {
+    const full = (await byHand(harness).submitDecisionAnswers({
       answers: [{ id: id2, selectedChoices: ["USD", "AED"], manualAnswer: "SAR later" }],
     })) as { resumedProjects: string[]; snapshot: { projects: Array<{ intakeStatus: string }> } };
     expect(full.resumedProjects).toEqual(["proj_alpha"]);
     expect(full.snapshot.projects[0]?.intakeStatus).toBe("running");
-    expect(JSON.stringify(sent[1])).toContain("[AUTOPILOT OWNER ANSWERS & DYNAMIC PLAN SYNC]");
-    expect(JSON.stringify(sent[1])).toContain("SAR later");
+    expect(sent).toHaveLength(3);
+    expect(JSON.stringify(sent[2])).toContain("[AUTOPILOT OWNER ANSWERS & DYNAMIC PLAN SYNC]");
+    expect(JSON.stringify(sent[2])).toContain("SAR later");
+    expect(JSON.stringify(sent[2])).not.toContain("Stripe");
 
     // ModelPool fallback: first model throws quota exceeded, second succeeds
     await harness.behavior.callRpc("upsertAgentSeat", {
@@ -388,7 +452,7 @@ describe("Executive GM & pipeline orchestrator", () => {
         { providerId: "claude", model: "good-model", reasoningLevel: "medium" },
       ],
     });
-    const taskRes = (await harness.behavior.callRpc("createTask", {
+    const taskRes = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Build checkout",
       pipelineTemplateId: "pipe_quick",
@@ -402,10 +466,15 @@ describe("Executive GM & pipeline orchestrator", () => {
     ).toBe(true);
     const swarmSpawn = spawned.find((s) => s.model === "good-model")!;
     expect(swarmSpawn.pluginMetadata).toMatchObject({ useSwarm: true, swarmMaxAgents: 4 });
-    expect(String(swarmSpawn.prompt)).toContain("room-cli thread spawn --parent-self");
+    expect(String(swarmSpawn.prompt)).toContain("room-cli thread spawn --parent-self --project");
+    const chosen = { providerId: "codex", model: "gpt-6.3-astra" };
+    const off = { providerId: "claude-code", model: "claude-opus-5-5[1m]", enabled: false };
+    expect(helperChatCommand({ autoModelPlanMode: "strict_allowlist", autoModelPlan: [off, chosen] as never })).toContain(
+      '--parent-self --provider codex --model "gpt-6.3-astra" --project',
+    );
 
     // Task with Swarm disabled omits Swarm metadata flag and Swarm block
-    const soloRes = (await harness.behavior.callRpc("createTask", {
+    const soloRes = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "One-line typo fix",
       pipelineTemplateId: "pipe_quick",
@@ -425,7 +494,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(pub.ok).toBe(false);
     expect(pub.requiresSitesPlugin).toBe(true);
 
-    // Non-blocking design options tool does not pause intakeStatus and notifies GM on override
+    // Without pictures the team chooses at once, and the GM hears when the owner takes another one.
     const gmCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({ pluginMetadata: { boardRole: "gm" } }),
     );
@@ -438,17 +507,18 @@ describe("Executive GM & pipeline orchestrator", () => {
         { id: "d2", title: "Card Grid", concept: "Friendly cards", palette: ["#222224", "#10a37f"], tags: ["cards", "friendly"], recommended: false },
         { id: "d3", title: "Compact Table", concept: "Dense table", palette: ["#111115", "#4d88f7"], tags: ["compact"], recommended: false },
       ],
+      withoutPictures: "There is no screen yet.",
     }, { threadId: "thr_gm", thread: { pluginMetadata: { boardRole: "gm" } }, projectId: "proj_alpha", signal: new AbortController().signal } as never);
     const parsedDesign = JSON.parse(String(rawOut)) as {
       decision: { id: string; blocking: boolean };
       proceedWith: string;
-      nonBlocking: boolean;
+      waitsForOwner: boolean;
     };
-    expect(parsedDesign.nonBlocking).toBe(true);
+    expect(parsedDesign.waitsForOwner).toBe(false);
     expect(parsedDesign.decision.blocking).toBe(false);
     expect(parsedDesign.proceedWith).toBe("Minimal Split");
 
-    const afterDesignPick = (await harness.behavior.callRpc("submitDecisionAnswers", {
+    const afterDesignPick = (await byHand(harness).submitDecisionAnswers({
       answers: [{ id: parsedDesign.decision.id, selectedChoices: ["Card Grid"] }],
     })) as {
       resumedProjects: string[];
@@ -465,7 +535,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     const { harness, spawned } = await setupHost();
 
     // 1. Creating Swarm tasks 1, 2, 3, 4: 1, 2, 3 auto-start immediately, 4 stays queued in backlog
-    const r1 = (await harness.behavior.callRpc("createTask", {
+    const r1 = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Swarm Task 1",
       pipelineTemplateId: "pipe_quick",
@@ -484,7 +554,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     await harness.behavior.callRpc("dispatchTask", { taskId: t1.id, force: true });
     expect(spawned.length).toBe(countAfterT1 + 1);
 
-    const r2 = (await harness.behavior.callRpc("createTask", {
+    const r2 = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Swarm Task 2",
       pipelineTemplateId: "pipe_quick",
@@ -492,7 +562,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     })) as { snapshot: { tasks: Array<{ id: string; title: string; stage: string }> } };
     expect(r2.snapshot.tasks.find((t) => t.title === "Swarm Task 2")?.stage).toBe("doing");
 
-    const r3 = (await harness.behavior.callRpc("createTask", {
+    const r3 = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Swarm Task 3",
       pipelineTemplateId: "pipe_quick",
@@ -500,7 +570,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     })) as { snapshot: { tasks: Array<{ id: string; title: string; stage: string }> } };
     expect(r3.snapshot.tasks.find((t) => t.title === "Swarm Task 3")?.stage).toBe("doing");
 
-    const r4 = (await harness.behavior.callRpc("createTask", {
+    const r4 = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Swarm Task 4",
       pipelineTemplateId: "pipe_quick",
@@ -511,14 +581,14 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(t4.activeThreadId).toBeNull();
 
     // Non-Swarm and Human tasks do NOT auto-start
-    const rSingle = (await harness.behavior.callRpc("createTask", {
+    const rSingle = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Manual Single",
       useSwarm: false,
     })) as { snapshot: { tasks: Array<{ id: string; title: string; stage: string }> } };
     expect(rSingle.snapshot.tasks.find((t) => t.title === "Manual Single")?.stage).toBe("backlog");
 
-    const rHuman = (await harness.behavior.callRpc("createTask", {
+    const rHuman = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Owner Device Check",
       ownerKind: "human",
@@ -547,9 +617,11 @@ describe("Executive GM & pipeline orchestrator", () => {
 
   it("blocks auto-Swarm while blocking requirements are open, ignores non-blocking design cards, and auto-starts on GM idle", async () => {
     const { harness } = await setupHost();
+    await harness.behavior.callRpc("setProjectAutonomy", { projectId: "proj_alpha", autonomyMode: "autopilot_gated" });
+    await letCount(harness);
 
     // Open blocking requirements decision
-    const decRes = (await harness.behavior.callRpc("askDecision", {
+    const decRes = (await byHand(harness).askDecision({
       projectId: "proj_alpha",
       prompt: "Which target OS?",
       choices: ["Windows", "Linux"],
@@ -560,7 +632,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     const reqDecId = decRes.snapshot.decisions[0]!.id;
 
     // Task created while blocking requirement is open waits in backlog
-    const tBlocked = (await harness.behavior.callRpc("createTask", {
+    const tBlocked = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Blocked Swarm Task",
       useSwarm: true,
@@ -568,7 +640,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     const blockedTaskId = tBlocked.snapshot.tasks.find((t) => t.title === "Blocked Swarm Task")!.id;
     expect(tBlocked.snapshot.tasks.find((t) => t.id === blockedTaskId)?.stage).toBe("backlog");
 
-    // Non-blocking design card does NOT prevent auto-start once requirements are answered
+    // A look the team has chosen does NOT prevent auto-start once requirements are answered
     const gmCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({ pluginMetadata: { boardRole: "gm" } }),
     );
@@ -581,10 +653,11 @@ describe("Executive GM & pipeline orchestrator", () => {
         { id: "b", title: "Light", concept: "Light UI", palette: ["#ffffff"], tags: ["light"], recommended: false },
         { id: "c", title: "Slate", concept: "Slate UI", palette: ["#1e293b"], tags: ["slate"], recommended: false },
       ],
+      withoutPictures: "There is no screen yet.",
     }, { threadId: "thr_gm", thread: { pluginMetadata: { boardRole: "gm" } }, projectId: "proj_alpha", signal: new AbortController().signal } as never);
 
     // Answering the blocking requirement immediately kicks the queued Swarm!
-    await harness.behavior.callRpc("submitDecisionAnswers", {
+    await byHand(harness).submitDecisionAnswers({
       answers: [{ id: reqDecId, selectedChoices: ["Windows"] }],
     });
     const afterUnlock = (await harness.behavior.callRpc("getBoardSnapshot", null)) as {
@@ -614,7 +687,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     await harness.lifecycle.dispose();
   });
 
-  it("enforces strict human-only gate on GM tools and supports handoffTaskToAgent + auditAndConvertHumanTasks", async () => {
+  it("enforces strict human-only gate on GM tools and hands his work over to the team, and a manager can hand over what was wrongly his", async () => {
     const { harness } = await setupHost();
     const gmCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({ pluginMetadata: { boardRole: "gm" } }),
@@ -682,7 +755,7 @@ describe("Executive GM & pipeline orchestrator", () => {
       {
         action: "add",
         taskId: validTask.id,
-        title: "تشغيل حزمة Windows العامة من مجلد نظيف واختبار اللعب الحي",
+        title: "تشغيل حزمة Windows من مجلد جديد واختبار الاستخدام الحي",
         ownerKind: "human",
         humanOnlyReason: "physical_device_or_hardware",
         humanOnlyJustification: "Windows desktop verification by user.",
@@ -692,23 +765,44 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(badSub.isError).toBe(true);
     expect(badSub.content?.[0]?.text).toContain("HUMAN_ONLY_REJECTED");
 
-    // 6. Legacy human task with mixed physical + Windows subtasks: handoffTaskToAgent converts task + AI subtask, keeps physical subtask human, and auto-starts Swarm
-    const legacy = (await harness.behavior.callRpc("createTask", {
+    // A step of the owner does not become one that agents can do under another name.
+    const his = await manageSubTool.execute(
+      {
+        action: "add",
+        taskId: validTask.id,
+        title: "تثبيت حزمة Android على هاتفين وجهاز Android TV",
+        ownerKind: "human",
+        humanOnlyReason: "physical_device_or_hardware",
+        humanOnlyJustification: "The phones and the TV stand in the owner's room.",
+      },
+      ctx,
+    );
+    const hisId = (JSON.parse(String(his)) as { subtask: { id: string } }).subtask.id;
+    const renamed = (await manageSubTool.execute(
+      { action: "update", id: hisId, title: "تشغيل حزمة Windows من مجلد جديد واختبار الاستخدام الحي" },
+      ctx,
+    )) as { isError?: boolean; content?: Array<{ text: string }> };
+    expect(renamed.content?.[0]?.text).toContain("HUMAN_ONLY_REJECTED");
+    const finished = await manageSubTool.execute({ action: "update", id: hisId, status: "done" }, ctx);
+    expect((JSON.parse(String(finished)) as { subtask: { status: string } }).subtask.status).toBe("done");
+
+    // 6. Legacy human task with mixed physical + Windows subtasks: handing it over converts task + AI subtask, keeps physical subtask human, and auto-starts Swarm
+    const legacy = (await byHand(harness).createTask({
       projectId: "proj_alpha",
-      title: "T4.1: جولة اختبار الأجهزة الفعلية",
+      title: "B4.1: تجربة على الأجهزة الفعلية",
       ownerKind: "human",
       pipelineTemplateId: "pipe_quick",
     })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
-    const legacyId = legacy.snapshot.tasks.find((t) => t.title.startsWith("T4.1"))!.id;
+    const legacyId = legacy.snapshot.tasks.find((t) => t.title.startsWith("B4.1"))!.id;
 
-    await harness.behavior.callRpc("createSubtask", {
+    await byHand(harness).createSubtask({
       taskId: legacyId,
       title: "تثبيت حزمة Android على هاتفين وجهاز Android TV",
       ownerKind: "human",
     });
-    await harness.behavior.callRpc("createSubtask", {
+    await byHand(harness).createSubtask({
       taskId: legacyId,
-      title: "تشغيل حزمة Windows العامة من مجلد نظيف واختبار اللعب الحي",
+      title: "تشغيل حزمة Windows من مجلد جديد واختبار الاستخدام الحي",
       ownerKind: "human",
     });
 
@@ -716,10 +810,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(cliAudit.exitCode).toBe(0);
     expect(cliAudit.stdout).toContain(legacyId);
 
-    const afterHandoff = (await harness.behavior.callRpc("handoffTaskToAgent", {
-      taskId: legacyId,
-      convertSubtasks: true,
-    })) as {
+    const afterHandoff = (await byHand(harness).handOffTask({ taskId: legacyId })) as {
       snapshot: {
         tasks: Array<{ id: string; ownerKind: string; stage: string }>;
         subtasks: Array<{ taskId: string; title: string; ownerKind: string }>;
@@ -732,8 +823,22 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(legacySubs.find((s) => s.title.includes("هاتفين"))?.ownerKind).toBe("human");
     expect(legacySubs.find((s) => s.title.includes("Windows"))?.ownerKind).toBe("agent");
 
-    // 7. auditAndConvertHumanTasks converts remaining AI-doable human tasks while preserving confirmed physical-device tasks
-    const legacyAi = (await harness.behavior.callRpc("createTask", {
+    // How many agents work on it is his choice; going back to the team does not change it.
+    const single = (await byHand(harness).createTask({
+      projectId: "proj_alpha",
+      title: "Sort the price list",
+      ownerKind: "human",
+      useSwarm: false,
+      pipelineTemplateId: "pipe_quick",
+    })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
+    const singleId = single.snapshot.tasks.find((t) => t.title === "Sort the price list")!.id;
+    const handedBack = (await byHand(harness).handOffTask({ taskId: singleId })) as {
+      snapshot: { tasks: Array<{ id: string; ownerKind: string; useSwarm: boolean }> };
+    };
+    expect(handedBack.snapshot.tasks.find((t) => t.id === singleId)).toMatchObject({ ownerKind: "agent", useSwarm: false });
+
+    // 7. hq_audit_human_tasks converts remaining AI-doable human tasks while preserving confirmed physical-device tasks
+    const legacyAi = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "رفع حزمة ZIP64 إلى OCI Object Storage وفحص 443",
       ownerKind: "human",
@@ -741,23 +846,22 @@ describe("Executive GM & pipeline orchestrator", () => {
     })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
     const legacyAiId = legacyAi.snapshot.tasks.find((t) => t.title.includes("ZIP64"))!.id;
 
-    const auditRes = (await harness.behavior.callRpc("auditAndConvertHumanTasks", {
-      projectId: "proj_alpha",
-      apply: true,
-    })) as {
+    const auditTool = gmCfg.tools.find((t) => t.name === "hq_audit_human_tasks")!;
+    const auditRes = JSON.parse(String(await auditTool.execute({ projectId: "proj_alpha", apply: true }, ctx))) as {
       convertedTasks: number;
-      confirmedHuman: number;
-      snapshot: { tasks: Array<{ id: string; ownerKind: string }> };
     };
     expect(auditRes.convertedTasks).toBeGreaterThanOrEqual(1);
-    expect(auditRes.snapshot.tasks.find((t) => t.id === legacyAiId)?.ownerKind).toBe("agent");
-    expect(auditRes.snapshot.tasks.find((t) => t.id === validTask.id)?.ownerKind).toBe("human");
+    const { snapshot: audited } = (await harness.behavior.callRpc("getBoardSnapshot", null)) as {
+      snapshot: { tasks: Array<{ id: string; ownerKind: string }> };
+    };
+    expect(audited.tasks.find((t) => t.id === legacyAiId)?.ownerKind).toBe("agent");
+    expect(audited.tasks.find((t) => t.id === validTask.id)?.ownerKind).toBe("human");
 
     await harness.lifecycle.dispose();
   });
 
   it("dispatches workers and research advisor using per-project seat overrides vs global defaults before autopilot", async () => {
-    const { harness, spawned } = await setupHost();
+    const { harness, spawned } = await setupHost(["Alpha", "Beta"]);
 
     // Global default Builder custom pool
     await harness.behavior.callRpc("upsertAgentSeat", {
@@ -788,7 +892,7 @@ describe("Executive GM & pipeline orchestrator", () => {
       projectId: "proj_alpha",
       seatId: "seat_builder",
       modelMode: "custom",
-      permissionMode: "full-access",
+      permissionMode: "full",
       modelPool: [
         { providerId: "acp-antigravity", model: "alpha-builder", reasoningLevel: "xhigh" },
       ],
@@ -808,7 +912,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     });
 
     // Create tasks with single-agent quick pipeline so we explicitly dispatch step 0 (Builder)
-    const tA = (await harness.behavior.callRpc("createTask", {
+    const tA = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Build Alpha Feature",
       pipelineTemplateId: "pipe_quick",
@@ -816,7 +920,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
     const taskAId = tA.snapshot.tasks.find((t) => t.title === "Build Alpha Feature")!.id;
 
-    const tB = (await harness.behavior.callRpc("createTask", {
+    const tB = (await byHand(harness).createTask({
       projectId: "proj_beta",
       title: "Build Beta Feature",
       pipelineTemplateId: "pipe_quick",
@@ -824,7 +928,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
     const taskBId = tB.snapshot.tasks.find((t) => t.title === "Build Beta Feature")!.id;
 
-    const tC = (await harness.behavior.callRpc("createTask", {
+    const tC = (await byHand(harness).createTask({
       projectId: "proj_gamma",
       title: "Build Gamma Feature",
       pipelineTemplateId: "pipe_quick",
@@ -843,7 +947,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(spawnA.providerId).toBe("acp-antigravity");
     expect(spawnA.model).toBe("alpha-builder");
     expect(spawnA.reasoningLevel).toBe("xhigh");
-    expect(spawnA.permissionMode).toBe("full-access");
+    expect(spawnA.permissionMode).toBe("full");
 
     // Project B forced Auto (Smart Harness) despite global custom Builder:
     // must NOT use the global custom model, and must now resolve a concrete Smart Harness candidate (F1 fix).
@@ -895,7 +999,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(researchSpawn?.model).toBe("alpha-researcher");
     expect(researchSpawn?.reasoningLevel).toBe("high");
 
-    // Verify resetProjectSeatOverrides reverts to global default
+    // Verify resetProjectSeatOverrides reverts to the models of the global default, and leaves what it may do here
     await harness.behavior.callRpc("resetProjectSeatOverrides", {
       projectId: "proj_alpha",
     });
@@ -904,7 +1008,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     };
     expect(
       afterReset.snapshot.projectSeatOverrides.filter((o) => o.projectId === "proj_alpha"),
-    ).toEqual([]);
+    ).toMatchObject([{ modelMode: "inherit", modelPool: [], permissionMode: "full" }]);
 
     await harness.lifecycle.dispose();
   });
@@ -915,20 +1019,21 @@ describe("Executive GM & pipeline orchestrator", () => {
     // 1x1 valid PNG in base64
     const pngB64 =
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-    const uploadRes = (await harness.behavior.callRpc("uploadProjectReferenceImage", {
+    const uploadRes = (await harness.behavior.callRpc("addProjectReferenceFile", {
       projectId: "proj_alpha",
       label: "Nova Reference",
+      filename: "nova.png",
       mimeType: "image/png",
       dataBase64: pngB64,
     })) as {
-      image: { id: string; filePath: string; mimeType: string };
+      reference: { id: string; filePath: string; mimeType: string };
       snapshot: {
         projects: Array<{ projectId: string; hasDesignReference: boolean }>;
         projectReferenceImages: Array<{ id: string }>;
       };
     };
 
-    expect(uploadRes.image.filePath).toContain("references");
+    expect(uploadRes.reference.filePath).toContain("references");
     expect(
       uploadRes.snapshot.projects.find((p) => p.projectId === "proj_alpha")
         ?.hasDesignReference,
@@ -941,9 +1046,10 @@ describe("Executive GM & pipeline orchestrator", () => {
       "utf8",
     ).toString("base64");
     await expect(
-      harness.behavior.callRpc("uploadProjectReferenceImage", {
+      harness.behavior.callRpc("addProjectReferenceFile", {
         projectId: "proj_alpha",
         label: "Bad SVG",
+        filename: "bad.svg",
         mimeType: "image/svg+xml",
         dataBase64: badSvgB64,
       }),
@@ -952,7 +1058,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     // /preview-image serves real uploaded image (200) with security headers
     const okResp = await harness.behavior.fetchHttp(
       "GET",
-      `/preview-image?path=${encodeURIComponent(uploadRes.image.filePath)}`,
+      `/preview-image?path=${encodeURIComponent(uploadRes.reference.filePath)}`,
     );
     expect(okResp.status).toBe(200);
     expect(okResp.headers.get("content-type")).toBe("image/png");
@@ -969,7 +1075,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     // Missing absolute path -> 404
     const missResp = await harness.behavior.fetchHttp(
       "GET",
-      `/preview-image?path=${encodeURIComponent(path.join(path.dirname(uploadRes.image.filePath), "missing.png"))}`,
+      `/preview-image?path=${encodeURIComponent(path.join(path.dirname(uploadRes.reference.filePath), "missing.png"))}`,
     );
     expect(missResp.status).toBe(404);
 
@@ -983,10 +1089,10 @@ describe("Executive GM & pipeline orchestrator", () => {
     });
     expect(JSON.stringify(sent[sent.length - 1])).toContain("Nova Reference");
     expect(JSON.stringify(sent[sent.length - 1])).toContain(
-      path.basename(uploadRes.image.filePath),
+      path.basename(uploadRes.reference.filePath),
     );
 
-    // Arabic default recommendation for hq_propose_design_options
+    // What the team chose is said in the owner's language
     await harness.behavior.callRpc("setLocale", { locale: "ar" });
     const gmCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({ pluginMetadata: { boardRole: "gm" } }),
@@ -1003,17 +1109,17 @@ describe("Executive GM & pipeline orchestrator", () => {
               { id: "b", title: "الحيوية", concept: "بطاقات ملونة", palette: ["#e07a5f"], tags: ["warm"], recommended: false },
               { id: "c", title: "التركيز", concept: "واجهة كثيفة", palette: ["#1f2937"], tags: ["dense"], recommended: false },
             ],
+            withoutPictures: "There is no screen yet.",
           },
           { threadId: "thr_gm", thread: { pluginMetadata: { boardRole: "gm" } }, projectId: "proj_alpha", signal: new AbortController().signal } as never,
         ),
       ),
     ) as { decision: { recommendation: string } };
-    expect(out.decision.recommendation).toContain("يتابع الفريق");
-    expect(out.decision.recommendation).not.toContain("Proceeding with recommended");
+    expect(out.decision.recommendation).toBe("بدأ الفريق بـ«الهدوء». يمكنك تغييره في أي وقت.");
 
     // Delete reference image removes file and flips hasDesignReference back to false
     const delRes = (await harness.behavior.callRpc("deleteProjectReferenceImage", {
-      id: uploadRes.image.id,
+      id: uploadRes.reference.id,
     })) as {
       snapshot: {
         projects: Array<{ projectId: string; hasDesignReference: boolean }>;
@@ -1028,7 +1134,7 @@ describe("Executive GM & pipeline orchestrator", () => {
 
     const afterDelResp = await harness.behavior.fetchHttp(
       "GET",
-      `/preview-image?path=${encodeURIComponent(uploadRes.image.filePath)}`,
+      `/preview-image?path=${encodeURIComponent(uploadRes.reference.filePath)}`,
     );
     expect(afterDelResp.status).toBe(404);
 
@@ -1043,11 +1149,12 @@ describe("Executive GM & pipeline orchestrator", () => {
       projectId: "proj_alpha",
       autonomyMode: "full_autonomous",
     });
+    await letCount(harness);
 
     // 1. Single-agent backlog task (useSwarm: false) auto-starts in full_autonomous!
-    const created = (await harness.behavior.callRpc("createTask", {
+    const created = (await byHand(harness).createTask({
       projectId: "proj_alpha",
-      title: "S1.1 · جرد مسارات التكلفة والتحقق من الأهلية",
+      title: "B1.1 · قائمة بنود الكلفة والتحقق من الأهلية",
       pipelineTemplateId: "pipe_standard",
       useSwarm: false,
     })) as { snapshot: { tasks: Array<{ id: string; stage: string; activeThreadId: string | null; riskLevel: string }> } };
@@ -1108,35 +1215,12 @@ describe("Executive GM & pipeline orchestrator", () => {
     };
     expect(afterGmAll.snapshot.projects[0]?.gmModel).toBe("gm-all-model");
 
-    await harness.behavior.callRpc("upsertTastePreference", { trait: "weak-zero", weight: 0 });
-    await harness.behavior.callRpc("upsertTastePreference", { trait: "strong-pos", weight: 4 });
-    const pruned = (await harness.behavior.callRpc("pruneWeakTastePreferences", {})) as {
-      removedCount: number;
-      snapshot: { tasteProfile: Array<{ trait: string }> };
-    };
-    expect(pruned.removedCount).toBe(1);
-    expect(pruned.snapshot.tasteProfile.some((x) => x.trait === "strong-pos")).toBe(true);
-
-    // approveTasksBatch
-    const b1 = (await harness.behavior.callRpc("createTask", {
-      projectId: "proj_alpha",
-      title: "Batch A",
-      ownerKind: "human",
-    })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
-    const b1Id = b1.snapshot.tasks.find((x) => x.title === "Batch A")!.id;
-    const batchRes = (await harness.behavior.callRpc("approveTasksBatch", {
-      taskIds: [b1Id],
-      note: "Batch verified",
-    })) as { approvedIds: string[]; failedIds: string[] };
-    expect(batchRes.approvedIds).toEqual([b1Id]);
-    expect(batchRes.failedIds).toEqual([]);
-
     await harness.lifecycle.dispose();
   });
 
   it("computes live swarm elapsedSec from active thread createdAt instead of stale task creation time (v1.0.2)", async () => {
     const { harness } = await setupHost();
-    const created = (await harness.behavior.callRpc("createTask", {
+    const created = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Long-lived task with fresh worker thread",
       useSwarm: false,
@@ -1206,7 +1290,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     expect(refreshed.threadId).not.toBe(alpha1.threadId);
     expect(spawned.some((s) => (s.pluginMetadata as { boardRole?: string })?.boardRole === "seat_agent")).toBe(true);
 
-    // 5. seat_agent agent configuration grants worker + portfolio tools and stays <= 3500 chars
+    // 5. seat_agent agent configuration grants worker + portfolio tools and stays within the limit of the host
     const seatCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({
         pluginMetadata: {
@@ -1218,7 +1302,7 @@ describe("Executive GM & pipeline orchestrator", () => {
     );
     expect(seatCfg.tools.map((t) => t.name)).toContain("hq_portfolio_overview");
     expect(seatCfg.tools.map((t) => t.name)).toContain("hq_worker_progress");
-    expect(seatCfg.instructions?.length ?? 0).toBeLessThanOrEqual(3500);
+    expect(seatCfg.instructions?.length ?? 0).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
 
     await harness.lifecycle.dispose();
   });

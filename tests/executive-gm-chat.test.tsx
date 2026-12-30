@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import Database from "better-sqlite3";
+import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, waitFor, within } from "@testing-library/react";
+import { waitFor } from "@testing-library/react";
 import { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import { CommandCenterDb } from "../src/server/db";
@@ -9,242 +10,136 @@ import { ensureExecutiveGmOpsThread } from "../src/server/orchestrator";
 import { escalateToExecutiveGm } from "../src/server/escalations";
 import {
   buildExecutivePortfolioSummary,
-  buildLiveExecutiveFollowUps,
   formatLivePortfolioPulseForPrompt,
 } from "../src/shared/executive-followups";
 import {
   emptyBoardSnapshot,
   formatGmInstructions,
+  formatProjectGmInstructions,
+  BOARD_RECORD_RULE,
+  INSTRUCTIONS_LIMIT,
+  joinInstructions,
+  PACE_RULE,
   type ProjectProfile,
 } from "../src/shared/model";
-import { GmChatFixedTab } from "../app";
-import { ExecutiveLiveFollowUps } from "../src/app/ExecutiveLiveFollowUps";
+import { formatOwnerGateRule, WHO_DECIDES_RULE } from "../src/shared/owner-gates";
 import { InteractiveLinkBoundary } from "../src/app/InteractiveThreadChat";
-import {
-  applySnapshot,
-  setActiveChatSeatId,
-  setGmChatScope,
-  setLocalLocale,
-  setSelectedProjectId,
-} from "../src/app/store";
+import { setLocalLocale } from "../src/app/store";
 
 function makePortfolioDb(): CommandCenterDb {
   const sqlite = new Database(":memory:");
   const db = new CommandCenterDb(sqlite);
   const names = [
-    "Majalis",
-    "Siraj",
-    "Aryoon",
-    "Tanfeeth",
-    "Barq",
+    "Meridian",
+    "Sable",
+    "Atlas",
+    "Tundra",
+    "Basil",
     "CommandCenter",
-    "Company-Board",
-    "Coolflex",
-    "FalconEye",
-    "Homiva",
-    "Kryptonia",
-    "MIDAS",
-    "MapTilesDownloader",
-    "StoryLens",
-    "Tuno",
-    "ishosting-control",
+    "Cedar-Board",
+    "Copper",
+    "FernHill",
+    "Harbor",
+    "Kestrel",
+    "MAPLE",
+    "MarbleDownloader",
+    "SandStone",
+    "Tulip",
+    "island-control",
   ];
   db.syncProjects(names.map((name) => ({ id: `proj_${name.toLowerCase()}`, name, kind: "standard" })));
-  db.updateProjectProfile({ projectId: "proj_majalis", ultimateGoal: "Ship Majalis 10 games", autonomyMode: "full_autonomous" });
-  db.updateProjectProfile({ projectId: "proj_siraj", ultimateGoal: "Zero fee quality pipeline", autonomyMode: "full_autonomous" });
-  db.updateProjectProfile({ projectId: "proj_aryoon", ultimateGoal: "Ship Aryoon Android", autonomyMode: "full_autonomous" });
-  db.updateProjectProfile({ projectId: "proj_tanfeeth", ultimateGoal: "Ready for shipping", autonomyMode: "full_autonomous" });
+  db.updateProjectProfile({ projectId: "proj_meridian", ultimateGoal: "Ship Meridian 10 games", autonomyMode: "full_autonomous" });
+  db.updateProjectProfile({ projectId: "proj_sable", ultimateGoal: "Zero fee quality pipeline", autonomyMode: "full_autonomous" });
+  db.updateProjectProfile({ projectId: "proj_atlas", ultimateGoal: "Ship Atlas Android", autonomyMode: "full_autonomous" });
+  db.updateProjectProfile({ projectId: "proj_tundra", ultimateGoal: "Ready for shipping", autonomyMode: "full_autonomous" });
 
-  const tM1 = db.createTask({ projectId: "proj_majalis", title: "M1 done" });
+  const tM1 = db.createTask({ projectId: "proj_meridian", title: "M1 done" });
   db.updateTask(tM1.id, { stage: "done" }, "owner");
-  const tM2 = db.createTask({ projectId: "proj_majalis", title: "M2 live" });
+  const tM2 = db.createTask({ projectId: "proj_meridian", title: "M2 live" });
   db.updateTask(tM2.id, { stage: "doing" }, "owner");
 
-  const tS1 = db.createTask({ projectId: "proj_siraj", title: "S1 blocked" });
+  const tS1 = db.createTask({ projectId: "proj_sable", title: "S1 blocked" });
   db.updateTask(tS1.id, { stage: "blocked", blockedKind: "gm_dependency_hold" }, "owner");
-  const tS2 = db.createTask({ projectId: "proj_siraj", title: "S2 doing" });
+  const tS2 = db.createTask({ projectId: "proj_sable", title: "S2 doing" });
   db.updateTask(tS2.id, { stage: "doing" }, "owner");
 
-  const tA1 = db.createTask({ projectId: "proj_aryoon", title: "A1 doing" });
+  const tA1 = db.createTask({ projectId: "proj_atlas", title: "A1 doing" });
   db.updateTask(tA1.id, { stage: "doing" }, "owner");
 
-  const tT1 = db.createTask({ projectId: "proj_tanfeeth", title: "T1 shipped" });
+  const tT1 = db.createTask({ projectId: "proj_tundra", title: "T1 shipped" });
   db.updateTask(tT1.id, { stage: "done" }, "owner");
 
   return db;
 }
 
-describe("Executive GM Chat Redesign & Real-Time Portfolio Coaching", () => {
+describe("what the Executive GM knows, and his chat inside Cloudroom", () => {
   afterEach(() => {
     document.body.innerHTML = "";
     setLocalLocale("ar");
-    setGmChatScope(null);
-    setActiveChatSeatId(null);
-    setSelectedProjectId(null);
   });
 
-  it("renders zero worker/specialist tabs in Executive GM mode, shows live portfolio counts & Ops Log, and keeps tabs for specific projects", async () => {
+  it("sorts all 16 projects by where they stand and names every one without a goal", () => {
     const db = makePortfolioDb();
-    db.setLocale("ar");
-    db.setGmThreadId("thr_exec_main");
-    db.setExecutiveOpsThreadId("thr_exec_ops");
     const snap = db.getSnapshot();
-    setLocalLocale("ar");
-    applySnapshot(snap);
-    setSelectedProjectId("proj_majalis");
-    setGmChatScope("executive");
-    setActiveChatSeatId("executive");
-
-    const view = renderSlot(
-      { component: GmChatFixedTab },
-      {},
-      {
-        rpc: {
-          getBoardSnapshot: () => ({ snapshot: snap }),
-        },
-      },
-    );
-
-    const w = within(view.container);
-    // Clean boardroom header — NO worker tabs!
-    expect(view.container.querySelector(".cc-agent-tabs-strip")).toBeNull();
-    expect(w.queryByText("Architect")).toBeNull();
-    expect(w.queryByText("Builder")).toBeNull();
-    expect(w.queryByText("QA Verifier")).toBeNull();
-    expect(w.queryByText("Researcher")).toBeNull();
-    expect(w.queryByText("Reviewer")).toBeNull();
-
-    // Live portfolio pulse pills & Ops Log button
-    expect(w.getByText("16 مشروعاً")).toBeTruthy();
-    expect(w.getByText("3 نشط")).toBeTruthy();
-    expect(w.getByText("12 بلا هدف")).toBeTruthy();
-    expect(w.getByText("1 مكتمل")).toBeTruthy();
-    expect(w.getByRole("button", { name: "سجل العمليات" })).toBeTruthy();
-    expect(w.getByRole("button", { name: /← فريق Majalis/ })).toBeTruthy();
-    expect(w.getByText("المتابعات الحية")).toBeTruthy();
-    expect(/[٠-٩۰-۹]/.test(view.container.textContent ?? "")).toBe(false);
-
-    // Switching to project team brings back AgentChatTabs
-    fireEvent.click(w.getByRole("button", { name: /← فريق Majalis/ }));
-    await waitFor(() => {
-      expect(view.container.querySelector(".cc-agent-tabs-strip")).not.toBeNull();
-    });
-    expect(w.getByText("GM — Majalis")).toBeTruthy();
-    view.lifecycle.unmount();
-  });
-
-  it("classifies all 16 projects and updates follow-ups reactively as decisions resolve", () => {
-    const db = makePortfolioDb();
-    let snap = db.getSnapshot();
     const summary = buildExecutivePortfolioSummary(snap);
     expect(summary.totalProjects).toBe(16);
     expect(summary.activeProjects).toHaveLength(3);
     expect(summary.completedProjects).toHaveLength(1);
     expect(summary.noGoalProjects).toHaveLength(12);
 
-    // Add open decision -> urgent follow-up appears
-    const dec = db.askDecision({
-      projectId: "proj_majalis",
-      prompt: "Choose launch title?",
-      choices: ["A", "B"],
-      category: "requirements",
-      blocking: true,
-    });
-    snap = db.getSnapshot();
-    const withUrgent = buildLiveExecutiveFollowUps(snap, { locale: "ar", lens: "smart" });
-    expect(withUrgent.some((i) => i.category === "urgent")).toBe(true);
-    expect(withUrgent.some((i) => i.category === "inactive")).toBe(true);
-
-    // Resolve decision -> urgent card disappears immediately!
-    db.answerDecision(dec.id, "A");
-    snap = db.getSnapshot();
-    const afterResolve = buildLiveExecutiveFollowUps(snap, { locale: "ar", lens: "smart" });
-    expect(afterResolve.some((i) => i.category === "urgent")).toBe(false);
-
-    // Vision lens surfaces V2 for completed Tanfeeth
-    const visionItems = buildLiveExecutiveFollowUps(snap, { locale: "ar", lens: "vision" });
-    expect(visionItems.some((i) => i.title.includes("Tanfeeth"))).toBe(true);
-
-    // Inactive lens surfaces goalless projects
-    const inactiveItems = buildLiveExecutiveFollowUps(snap, { locale: "ar", lens: "inactive" });
-    expect(inactiveItems.some((i) => i.title.includes("12 بلا هدف"))).toBe(true);
-
     // Prompt pulse stays compact and lists all 12 goalless projects
     const pulse = formatLivePortfolioPulseForPrompt(snap, "ar");
     expect(pulse.length).toBeLessThanOrEqual(900);
-    expect(pulse).toContain("Barq");
-    expect(pulse).toContain("StoryLens");
+    expect(pulse).toContain("Basil");
+    expect(pulse).toContain("SandStone");
   });
 
-  it("keeps formatGmInstructions <= 3500 chars with 16 projects and lists every goalless & completed project", () => {
+  it("keeps formatGmInstructions within the limit of the host with 16 projects and lists every goalless & completed project", () => {
     const db = makePortfolioDb();
     const snap = db.getSnapshot();
     const instructions = formatGmInstructions(snap, null);
-    expect(instructions.length).toBeLessThanOrEqual(3500);
+    expect(instructions.length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
     expect(instructions).toContain("Strategic Portfolio Coach");
     expect(instructions).toContain("Completed 100%");
-    expect(instructions).toContain("Tanfeeth");
+    expect(instructions).toContain("Tundra");
     expect(instructions).toContain("No Goal Yet (12)");
-    for (const name of ["Barq", "CommandCenter", "Company-Board", "Coolflex", "FalconEye", "Homiva", "Kryptonia", "MIDAS", "MapTilesDownloader", "StoryLens", "Tuno", "ishosting-control"]) {
+    for (const name of ["Basil", "CommandCenter", "Cedar-Board", "Copper", "FernHill", "Harbor", "Kestrel", "MAPLE", "MarbleDownloader", "SandStone", "Tulip", "island-control"]) {
       expect(instructions).toContain(name);
     }
   });
 
-  it("supports ExecutiveLiveFollowUps lens switching, 1-click send, and persisted custom follow-ups", async () => {
+  // On 29 December 2026 the rule about what he is asked stood behind the lists, and with real data no project manager got it.
+  it("gives a project manager every rule whole, however long the lists behind them are", () => {
     const db = makePortfolioDb();
+    const { projectId } = db.getSnapshot().projects[0]!;
+    const many = (what: string) => Array.from({ length: 12 }, (_, i) => `${what} ${i}: ${"word ".repeat(30)}`);
+    db.upsertProjectMemory({ projectId, pinnedOwnerRules: many("Rule").join("\n"), doNotBreak: many("Keep"), userPreferences: many("Wish"), achievedWork: many("Done"), architectureNotes: [], sourceThreads: [], gitHeadSha: null, gitBranch: null, checkpointRef: null, checkpointSha: null, checkpointCreatedAt: null, sourceFingerprint: "test", syncedAt: 1, usedAi: false });
     const snap = db.getSnapshot();
-    const onSend = vi.fn(async () => undefined);
-    const onSave = vi.fn(async () => undefined);
+    const project = snap.projects.find((p) => p.projectId === projectId)!;
+    const text = formatProjectGmInstructions(snap, project, "c".repeat(600), "m".repeat(900), "d".repeat(350));
+    const asSent = joinInstructions([formatOwnerGateRule("hq_ask_owner_decision"), text], "\n\n");
+    expect(asSent).toContain("Project Memory");
+    expect(asSent.length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
+    for (const rule of [WHO_DECIDES_RULE, PACE_RULE, BOARD_RECORD_RULE, "He is no specialist and has not followed the work", "Owner Authority Rule", "never straight to the owner", "Your folder is only for reading"]) {
+      expect(asSent).toContain(rule);
+    }
+  });
 
-    const view = renderSlot(
-      {
-        component: () => (
-          <ExecutiveLiveFollowUps
-            snapshot={snap}
-            locale="ar"
-            onSendPrompt={onSend}
-            onSaveCustomFollowUps={onSave}
-          />
-        ),
-      },
-      {},
-      { rpc: {} },
-    );
-    const w = within(view.container);
-    expect(view.container.querySelectorAll("button button").length).toBe(0);
-
-    // Switch lens to خاملة وبلا هدف
-    fireEvent.click(w.getByRole("tab", { name: /خاملة وبلا هدف/ }));
-    expect(w.getByText(/تفعيل المشاريع الخاملة/)).toBeTruthy();
-
-    // Send first suggestion
-    const sendBtns = w.getAllByRole("button", { name: "إرسال ↵" });
-    fireEvent.click(sendBtns[0]!);
-    await waitFor(() => {
-      expect(onSend).toHaveBeenCalledTimes(1);
-    });
-
-    // Add custom follow-up
-    fireEvent.click(w.getByRole("button", { name: "+ مخصّص" }));
-    fireEvent.change(w.getByPlaceholderText("عنوان المتابعة المختصر..."), {
-      target: { value: "مراجعة أسبوعية للرؤية" },
-    });
-    fireEvent.change(
-      w.getByPlaceholderText("اكتب التوجيه الذي تريد إرساله للمدير التنفيذي بنقرة واحدة..."),
-      { target: { value: "راجع كل المشاريع الـ 16 واقترح أولوية الأسبوع القادم." } },
-    );
-    fireEvent.click(w.getByRole("button", { name: "حفظ" }));
-    await waitFor(() => {
-      expect(onSave).toHaveBeenCalledWith(
-        expect.arrayContaining([
-          expect.objectContaining({
-            title: "مراجعة أسبوعية للرؤية",
-            pinned: true,
-          }),
-        ]),
-      );
-    });
-    view.lifecycle.unmount();
+  it("asks both kinds of managers for small batches, never for a plan in months", () => {
+    const snap = makePortfolioDb().getSnapshot();
+    const project = snap.projects[0]!;
+    // Long digests push the end past the host's limit: the rule has to stand before that.
+    const long = "x".repeat(900);
+    for (const instructions of [
+      formatGmInstructions(snap, null),
+      formatGmInstructions(snap, null, long, "", long),
+      formatGmInstructions(snap, project.projectId, long, "", long),
+      formatProjectGmInstructions(snap, project),
+      formatProjectGmInstructions(snap, project, long, "", long),
+    ]) {
+      expect(instructions).toContain(PACE_RULE);
+      expect(instructions.replace(PACE_RULE, "")).not.toMatch(/\bmonths?\b|\bquarters?\b|long-term/i);
+    }
   });
 
   it("suppresses only Cloudroom static Follow-ups card when hideNativeFollowUps=true", async () => {
@@ -278,6 +173,54 @@ describe("Executive GM Chat Redesign & Real-Time Portfolio Coaching", () => {
     const composer = view.container.querySelector('[data-testid="composer"]');
     expect(composer?.getAttribute("data-cc-native-followups-suppressed")).toBeNull();
     view.lifecycle.unmount();
+  });
+
+  it("hides the whole card of guessed follow-ups, not only its header", async () => {
+    // The markup of the chat-personas plugin, which draws that card.
+    const css = await readFile("app.css", "utf8");
+    const rules = css.match(/^[^{}]*\.cp-fu-banner[^{}]*\{[^}]*\}/gm) ?? [];
+    const style = document.head.appendChild(document.createElement("style"));
+    style.textContent = rules.join("\n");
+    const card = (hides: boolean) =>
+      renderSlot(
+        {
+          component: () => (
+            <InteractiveLinkBoundary locale="ar" hideNativeFollowUps={hides}>
+              <div data-app-composer="" data-promptbox-shell="">
+                <div>
+                  <div className="cp-fu-banner" role="group" aria-label="Suggested follow-ups" data-cp-owned="true">
+                    <div className="cp-fu-header">
+                      <span className="cp-fu-title">Follow-ups</span>
+                      <button type="button" aria-label="Dismiss follow-ups" />
+                    </div>
+                    <ul className="cp-fu-list">
+                      <li>
+                        <button type="button" className="cp-fu-option">
+                          <span className="cp-fu-opt-cta">Send ↵</span>
+                        </button>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+                <textarea placeholder="Reply" />
+              </div>
+            </InteractiveLinkBoundary>
+          ),
+        },
+        {},
+        { rpc: {} },
+      );
+    const displayOf = (view: ReturnType<typeof card>, what: string) =>
+      getComputedStyle(view.container.querySelector(what)!).display;
+    const hidden = card(true);
+    expect(displayOf(hidden, ".cp-fu-banner")).toBe("none");
+    expect(displayOf(hidden, "textarea")).not.toBe("none");
+    hidden.lifecycle.unmount();
+    // The chat with an agent keeps them.
+    const shown = card(false);
+    expect(displayOf(shown, ".cp-fu-banner")).not.toBe("none");
+    shown.lifecycle.unmount();
+    style.remove();
   });
 
   it("never suppresses composer shell, editor, or enhance banners when ProseMirror locks or remounts", async () => {
@@ -372,9 +315,9 @@ describe("Executive GM Chat Redesign & Real-Time Portfolio Coaching", () => {
   it("routes L2 Executive escalations to hidden executiveOpsThreadId without polluting visible gmThreadId", async () => {
     const db = makePortfolioDb();
     db.setGmThreadId("thr_exec_visible");
-    const task = db.getSnapshot().tasks.find((t) => t.projectId === "proj_majalis")!;
+    const task = db.getSnapshot().tasks.find((t) => t.projectId === "proj_meridian")!;
     const esc = db.createEscalation({
-      projectId: "proj_majalis",
+      projectId: "proj_meridian",
       taskId: task.id,
       obstacleSummary: "Build loop failure",
       level: "project_gm",
@@ -387,17 +330,17 @@ describe("Executive GM Chat Redesign & Real-Time Portfolio Coaching", () => {
       realtime: { publish: vi.fn() },
       sdk: {
         projects: {
-          list: vi.fn(async () => [{ id: "proj_majalis", name: "Majalis", kind: "standard" }]),
+          list: vi.fn(async () => [{ id: "proj_meridian", name: "Meridian", kind: "standard" }]),
         },
         threads: {
           get: vi.fn(async ({ threadId }: { threadId: string }) =>
-            makeThreadResponse({ id: threadId, projectId: "proj_majalis", status: "idle" } as never),
+            makeThreadResponse({ id: threadId, projectId: "proj_meridian", status: "idle" } as never),
           ),
           spawn: vi.fn(async (args: { visibility?: string; title?: string; pluginMetadata?: Record<string, unknown> }) => {
             spawned.push(args);
             return makeThreadResponse({
               id: "thr_exec_ops_hidden",
-              projectId: "proj_majalis",
+              projectId: "proj_meridian",
               title: String(args.title ?? ""),
             });
           }),

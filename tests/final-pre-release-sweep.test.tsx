@@ -23,9 +23,9 @@ import {
   resetContextCompactionCooldownForTest,
 } from "../src/server/context-hygiene";
 import { rpcContract } from "../src/server/rpc-contract";
+import { localDayKey } from "../src/shared/local-day";
 import { detectFirstWordDir } from "../src/shared/ui-model";
 import { InteractiveLinkBoundary } from "../src/app/InteractiveThreadChat";
-import { DeskMonitor } from "../src/app/DeskMonitor";
 import { sanitizeSvgMarkup } from "../src/app/design-preview";
 
 describe("Final Pre-Release Deep Sweep Regressions", () => {
@@ -279,15 +279,15 @@ describe("Final Pre-Release Deep Sweep Regressions", () => {
     expect(db.getProject("p1")?.pinned).toBe(false);
     expect(db.getProject("p1")?.updatedAt).toBe(oldTs);
 
-    // Seed daily cost rows for all three projects for today UTC.
-    const dateUtc = new Date().toISOString().slice(0, 10);
+    // Seed daily cost rows for all three projects for the owner's today.
+    const today = localDayKey(Date.now());
     const rawDb = (db as unknown as { db: Database.Database }).db;
     const insertDaily = rawDb.prepare(
-      "INSERT INTO task_cost_daily (date_utc, project_id, model_key, delta_tokens, estimated_credits, updated_at) VALUES (?, ?, 'gpt', ?, 0, ?)",
+      "INSERT INTO task_cost_daily (date_utc, project_id, model_key, new_tokens, estimated_credits, updated_at) VALUES (?, ?, 'gpt', ?, 0, ?)",
     );
-    insertDaily.run(dateUtc, "p1", 1000, oldTs);
-    insertDaily.run(dateUtc, "p2", 2500, oldTs);
-    insertDaily.run(dateUtc, "p3", 9000, oldTs);
+    insertDaily.run(today, "p1", 1000, oldTs);
+    insertDaily.run(today, "p2", 2500, oldTs);
+    insertDaily.run(today, "p3", 9000, oldTs);
 
     // Pin p2 then merge with hideSources: true -> merges daily tokens AND clears pinned.
     db.updateProjectPinOrder({ projectId: "p2", pinned: true });
@@ -373,35 +373,5 @@ describe("Final Pre-Release Deep Sweep Regressions", () => {
     expect(detectFirstWordDir("١٢٣", "ltr")).toBe("ltr");
     expect(detectFirstWordDir("**A3.2 · مهمة عربية**", "ltr")).toBe("rtl");
     expect(detectFirstWordDir("**A3.2 · English task**", "rtl")).toBe("ltr");
-  });
-
-  it("excludes hidden projects from DeskMonitor counts and paused state", () => {
-    const db = createDb();
-    db.updateProjectProfile({ projectId: "vis", name: "VisibleApp", pausedByOwner: false });
-    db.updateProjectProfile({ projectId: "hid", name: "HiddenLegacy", pausedByOwner: true, hidden: true });
-    const snap = db.getSnapshot();
-
-    const slot = renderSlot(
-      {
-        component: () => (
-          <DeskMonitor
-            snapshot={snap}
-            selectedProject={null}
-            locale="en"
-            onInspectTask={() => undefined}
-          />
-        ),
-      },
-      {},
-      {
-        rpc: {
-          getLiveDeskSnapshot: () => ({ swarms: [], updatedAt: Date.now() }),
-        },
-      },
-    );
-
-    expect(slot.container.textContent).toContain("All Projects (1)");
-    expect(slot.container.textContent).not.toContain("HiddenLegacy");
-    slot.lifecycle.unmount();
   });
 });

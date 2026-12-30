@@ -1,4 +1,5 @@
-import { execFile, type ExecFileException } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
@@ -8,7 +9,11 @@ import type {
   TaskItem,
 } from "../shared/ui-model";
 import type { CommandCenterDb } from "./db";
+import { readTreeId, repositoryOf } from "./git";
+import { limitedStart } from "./machine-limit";
 import { redactSensitiveText } from "./redaction";
+import { evidenceThreadKey } from "./review-rounds";
+import { projectSharesOneFolder } from "./task-start";
 
 export const SAFE_VERIFY_BINARIES = new Set([
   "npm",
@@ -201,6 +206,37 @@ export function parseSafeVerifyCommand(
   return { bin, args };
 }
 
+const foundChecksKey = (projectId: string) => `found_verify_commands:${projectId}`;
+
+/**
+ * Gives a project without check commands the ones that are found in it. Nobody has confirmed that they
+ * pass, so they stay marked as found until the owner chooses them.
+ */
+export function adoptFoundChecks(db: CommandCenterDb, projectId: string): string[] {
+  const project = db.getProject(projectId);
+  if (!project || (project.verifyCommands ?? []).length > 0) return [];
+  const found = detectProjectVerifyCommands(project.sourcePath);
+  if (found.length > 0) setFoundChecks(db, projectId, found);
+  return found;
+}
+
+/** For commands that a night or a plan found: they never count as chosen by the owner. */
+export function setFoundChecks(db: CommandCenterDb, projectId: string, found: string[]): void {
+  db.updateProjectProfile({ projectId, verifyCommands: found });
+  db.setMeta(foundChecksKey(projectId), "1");
+}
+
+/** The owner chose these commands himself, so from now on they decide about merges. */
+export function chooseChecks(db: CommandCenterDb, projectId: string, commands: string[]): void {
+  db.updateProjectProfile({ projectId, verifyCommands: commands });
+  db.setMeta(foundChecksKey(projectId), null);
+}
+
+/** The check commands that decide about a merge: only what the owner chose. */
+export function listOwnChecks(db: CommandCenterDb, projectId: string): string[] {
+  return db.getMeta(foundChecksKey(projectId)) ? [] : (db.getProject(projectId)?.verifyCommands ?? []);
+}
+
 /**
  * Auto-detects up to 3 safe verification commands from common project manifests.
  */
@@ -335,9 +371,14 @@ export function detectProjectVerifyCommands(
   return [...new Set(commands)].slice(0, 3);
 }
 
+/** Cloudroom rejects `threads.events.list` calls whose `limit` is above this page size. */
+export const THREAD_EVENTS_PAGE_LIMIT = 100;
+const RECEIPT_EVENT_PAGES = 3;
+const RECEIPT_MAX_COMMANDS = 30;
+
 /**
- * Extracts factual `commandExecution` and `fileChange` items directly from a worker thread's
- * Cloudroom event log.
+ * Extracts the commands and file edits of a worker thread directly from its Cloudroom event log,
+ * newest first, in at most 3 pages of THREAD_EVENTS_PAGE_LIMIT events.
  */
 export async function extractThreadExecutionReceipt(
   room: RoomPluginApi,
@@ -347,31 +388,87 @@ export async function extractThreadExecutionReceipt(
     return { commands: [], changedFiles: [] };
   }
 
-  let rows: unknown[] = [];
-  try {
-    const res = await room.sdk.threads.events.list({
-      threadId,
-      order: "desc",
-      limit: "250",
-      types: ["item/completed"],
-    });
-    rows = Array.isArray(res) ? res : [];
-  } catch {
-    try {
-      const fallback = await room.sdk.threads.events.list({
-        threadId,
-        order: "desc",
-        limit: "200",
-      });
-      rows = Array.isArray(fallback) ? fallback : [];
-    } catch {
-      return { commands: [], changedFiles: [] };
-    }
-  }
-
   const commands: CommandReceiptEntry[] = [];
   const changedSet = new Set<string>();
+  // Reasoning and messages fill most completed items, and one long output can exceed what the host
+  // answers with, so ask for commands and edits only and leave their output out.
+  let filterKinds = true;
+  let beforeSeq: string | undefined;
+  const readPage = () =>
+    room.sdk.threads.events.list({
+      threadId,
+      order: "desc",
+      limit: String(THREAD_EVENTS_PAGE_LIMIT),
+      types: ["item/completed"],
+      ...(filterKinds
+        ? {
+            experimental_itemKinds: ["commandExecution", "fileChange", "toolCall"] as const,
+            experimental_compact: true,
+          }
+        : {}),
+      ...(beforeSeq ? { beforeSeq } : {}),
+    });
 
+  for (let page = 0; page < RECEIPT_EVENT_PAGES && commands.length < RECEIPT_MAX_COMMANDS; page += 1) {
+    let res: unknown;
+    let failure: { error: unknown } | null = null;
+    try {
+      res = await readPage();
+    } catch (err) {
+      failure = { error: err };
+      if (filterKinds) {
+        // Hosts without these two options get plain pages of completed items.
+        filterKinds = false;
+        try {
+          res = await readPage();
+          failure = null;
+        } catch (fallbackErr) {
+          failure = { error: fallbackErr };
+        }
+      }
+    }
+    if (failure) {
+      room.log?.warn?.(
+        `Execution receipt: cannot read events of thread ${threadId} (page ${page + 1}, ${commands.length} command(s) kept): ${redactSensitiveText(String(failure.error)).slice(0, 160)}`,
+      );
+      break;
+    }
+    const rows = Array.isArray(res) ? res : [];
+    collectReceiptItems(rows, commands, changedSet);
+    if (rows.length < THREAD_EVENTS_PAGE_LIMIT) break;
+    const seq = (rows[rows.length - 1] as { seq?: unknown } | null)?.seq;
+    if ((typeof seq !== "number" && typeof seq !== "string") || String(seq) === beforeSeq) break;
+    beforeSeq = String(seq);
+  }
+
+  return {
+    commands,
+    changedFiles: [...changedSet].slice(0, 60),
+  };
+}
+
+/** The command of an item. Claude's PowerShell tool reaches the log as a plain tool call. */
+function readCommand(item: Record<string, unknown>): string | null {
+  const command =
+    item.type === "commandExecution"
+      ? item.command
+      : item.type === "toolCall" && /(?:^|:)powershell$/i.test(String(item.tool))
+        ? (item.arguments as { command?: unknown } | null | undefined)?.command
+        : null;
+  return typeof command === "string" ? command : null;
+}
+
+function readExitCode(item: Record<string, unknown>): number | null {
+  const code = item.exitCode ?? (item.result as { exitCode?: unknown } | null | undefined)?.exitCode;
+  if (typeof code === "number" && Number.isFinite(code)) return Math.round(code);
+  return item.status === "failed" ? 1 : item.status === "completed" ? 0 : null;
+}
+
+function collectReceiptItems(
+  rows: readonly unknown[],
+  commands: CommandReceiptEntry[],
+  changedSet: Set<string>,
+): void {
   for (const raw of rows) {
     if (!raw || typeof raw !== "object") continue;
     const ev = raw as Record<string, unknown>;
@@ -386,29 +483,17 @@ export async function extractThreadExecutionReceipt(
         : null;
     if (!item) continue;
 
-    if (item.type === "commandExecution" && typeof item.command === "string") {
-      if (commands.length < 30) {
-        const exitCode =
-          typeof item.exitCode === "number" && Number.isFinite(item.exitCode)
-            ? Math.round(item.exitCode)
-            : item.status === "failed"
-              ? 1
-              : item.status === "completed"
-                ? 0
-                : null;
-        const output =
-          typeof item.aggregatedOutput === "string"
-            ? item.aggregatedOutput.trim().slice(-400)
-            : undefined;
+    const command = readCommand(item);
+    if (command !== null) {
+      if (commands.length < RECEIPT_MAX_COMMANDS) {
         commands.push({
-          command: redactSensitiveText(item.command).slice(0, 400),
-          exitCode,
+          command: redactSensitiveText(command).slice(0, 400),
+          exitCode: readExitCode(item),
           durationMs:
             typeof item.durationMs === "number" && Number.isFinite(item.durationMs)
               ? Math.round(item.durationMs)
               : null,
           source: "thread",
-          ...(output ? { outputTail: redactSensitiveText(output).slice(-400) } : {}),
         });
       }
     } else if (item.type === "fileChange" && Array.isArray(item.changes)) {
@@ -419,28 +504,220 @@ export async function extractThreadExecutionReceipt(
       }
     }
   }
-
-  return {
-    commands,
-    changedFiles: [...changedSet].slice(0, 60),
-  };
 }
 
 export type HarnessRunResult = {
+  /** The checks reached a verdict. False when none ran, one was stopped, or its tool is missing. */
   ran: boolean;
   passed: boolean;
   results: CommandReceiptEntry[];
   summary: string;
   failureOutput: string;
+  /** The command that failed, so a caller can repeat just that one. */
+  failedCommand?: string;
+  /** What the failed command could not load because it is not installed here yet. */
+  missingPackages?: string[];
+  /** Set when `signal` ended the run, so there is no verdict and a later run is worth it. */
+  stopped?: boolean;
+};
+
+/** Long enough for a whole test suite on a busy PC; a stuck check still ends here. */
+const CHECK_TIMEOUT_MS = 10 * 60_000;
+/** Test suites of many projects at the same time would starve the PC and time each other out. */
+const MAX_CHECK_RUNS = 2;
+type CheckRun = { informs: boolean; repository: string };
+const runningChecks: CheckRun[] = [];
+const waitingChecks: Array<{ run: CheckRun; start: () => void }> = [];
+
+/**
+ * At most one suite that only informs runs, so a check that decides something always finds a place soon.
+ * The deciding checks of one project run one after the other, whichever worktree they run in: they share
+ * its ports, caches and databases.
+ */
+function checkPlaceIsFree(run: CheckRun): boolean {
+  return (
+    runningChecks.length < MAX_CHECK_RUNS &&
+    !runningChecks.some((r) => r.informs === run.informs && (run.informs || r.repository === run.repository))
+  );
+}
+
+/** Waits for a free place. Resolves to false when `signal` ends the wait. */
+function takeCheckPlace(run: CheckRun, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (checkPlaceIsFree(run)) {
+    runningChecks.push(run);
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const entry = {
+      run,
+      start: () => {
+        signal?.removeEventListener("abort", giveUp);
+        runningChecks.push(run);
+        resolve(true);
+      },
+    };
+    const giveUp = () => {
+      waitingChecks.splice(waitingChecks.indexOf(entry), 1);
+      resolve(false);
+    };
+    signal?.addEventListener("abort", giveUp, { once: true });
+    waitingChecks.push(entry);
+  });
+}
+
+function leaveCheckPlace(run: CheckRun): void {
+  runningChecks.splice(runningChecks.indexOf(run), 1);
+  for (const informs of [false, true]) {
+    const next = waitingChecks.findIndex((w) => w.run.informs === informs && checkPlaceIsFree(w.run));
+    if (next >= 0) waitingChecks.splice(next, 1)[0]!.start();
+  }
+}
+
+const CHECK_OUTPUT_TAIL = 64 * 1024;
+/** How long the output of a check that has ended is still read. What it left running may keep it open for ever. */
+const LAST_OUTPUT_MS = 2_000;
+/**
+ * POSIX shells exit with 127 when a tool is missing, cmd.exe with 9009 inside a longer line (`limitedStart`).
+ * A single command of cmd.exe only says so, and tests print such words too.
+ */
+const MISSING_TOOL_EXITS: ReadonlyArray<number | null> = [127, 9009];
+const MISSING_TOOL_RE = /^'[^'\r\n]+' is not recognized as an internal or external command/m;
+
+/** What npm takes as a name. These names reach messages, and agents write the file that has them. */
+const PACKAGE_NAME_RE = /^(?:@[\w.-]+\/)?[\w.-]{1,214}$/;
+
+/**
+ * Node checks need their packages. An isolated worktree often starts without any, and a project folder
+ * lacks the ones that merged work has just added.
+ */
+function findMissingPackages(cwd: string, { bin, args }: { bin: string; args: string[] }): { names: string[]; all: boolean } {
+  const nothing = { names: [], all: false };
+  if (!/^(npm|pnpm|yarn|npx)(\.cmd)?$/.test(bin)) return nothing;
+  const prefix = args[0] === "--prefix" ? args[1] : /^--prefix=(.+)/.exec(args[0] ?? "")?.[1];
+  const root = path.resolve(cwd, prefix ?? "");
+  let declared: string[];
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as {
+      dependencies?: object;
+      devDependencies?: object;
+    };
+    declared = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter((name) => PACKAGE_NAME_RE.test(name));
+  } catch {
+    return nothing;
+  }
+  const places: string[] = [];
+  for (let dir = root; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, ".pnp.cjs"))) return nothing;
+    if (fs.existsSync(path.join(dir, "node_modules"))) places.push(path.join(dir, "node_modules"));
+    if (dir === path.dirname(dir)) break;
+  }
+  return {
+    names: declared.filter((name) => !places.some((place) => fs.existsSync(path.join(place, name)))),
+    all: declared.length > 0 && places.length === 0,
+  };
+}
+
+/** Whether a check says in its output that it could not load this package: always in quotes, at times with a path. */
+function isMissingIn(output: string, name: string): boolean {
+  return ["'", '"', "`"].some((quote) => output.includes(quote + name + quote) || output.includes(`${quote}${name}/`));
+}
+
+/** Stops a command and everything it started: cmd.exe runs npm, and npm runs the actual tests. */
+export function stopProcessTree(child: ChildProcess): void {
+  if (!child.pid) return;
+  if (process.platform === "win32") {
+    // Windows gives the number of a process that has ended to another program.
+    if (child.exitCode !== null) return;
+    execFile("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true }, () => child.kill());
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    child.kill("SIGKILL");
+  }
+}
+
+function runCheckCommand(
+  parsed: { bin: string; args: string[] },
+  cwd: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{
+  exitCode: number | null;
+  output: string;
+  cutOff: "timeout" | "stopped" | null;
+  missingTool: boolean;
+}> {
+  return new Promise((resolve) => {
+    const viaCmd = process.platform === "win32" && /\.(cmd|bat)$/.test(parsed.bin);
+    // `parseSafeVerifyCommand` lets no sign through that cmd.exe would act on.
+    const limited = limitedStart([parsed.bin, ...parsed.args]);
+    const child = spawn(
+      limited?.file ?? (viaCmd ? process.env.ComSpec || "cmd.exe" : parsed.bin),
+      limited?.args ?? (viaCmd ? ["/d", "/s", "/c", parsed.bin, ...parsed.args] : parsed.args),
+      {
+        cwd,
+        windowsHide: true,
+        windowsVerbatimArguments: limited !== null,
+        detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let output = "";
+    let cutOff: "timeout" | "stopped" | null = null;
+    let settled = false;
+    const keep = (chunk: Buffer) => {
+      output = (output + chunk.toString("utf8")).slice(-CHECK_OUTPUT_TAIL);
+    };
+    const finish = (exitCode: number | null, missingTool: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve({ exitCode, output: output.trim(), cutOff, missingTool });
+    };
+    const stop = (why: "timeout" | "stopped") => {
+      cutOff ??= why;
+      stopProcessTree(child);
+      // A process that refuses to die must not hold the merge train.
+      setTimeout(() => finish(null, false), 5_000).unref();
+    };
+    const onAbort = () => stop("stopped");
+    const timer = setTimeout(() => stop("timeout"), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdout.on("data", keep);
+    child.stderr.on("data", keep);
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      output = output || err.message;
+      finish(1, err.code === "ENOENT");
+    });
+    const ended = (code: number | null) => {
+      if (cutOff) finish(null, false);
+      else finish(code ?? 1, MISSING_TOOL_EXITS.includes(code) || (code !== 0 && MISSING_TOOL_RE.test(output.slice(-1200))));
+    };
+    child.on("close", ended);
+    child.on("exit", (code) => setTimeout(ended, LAST_OUTPUT_MS, code).unref());
+  });
+}
+
+type CheckOptions = {
+  timeoutMs?: number;
+  /** Stops the running check and everything it started; the result is then "not verified". */
+  signal?: AbortSignal;
+  /** Nothing waits for this result, so checks that decide something go first. */
+  informs?: boolean;
 };
 
 /**
- * Runs configured safe verification commands sequentially inside `cwd` without a shell.
+ * Runs configured safe verification commands sequentially inside `cwd` without a shell. A check that
+ * could not finish or could not start is reported as "not verified", never as a failed check.
  */
 export async function runProjectVerificationHarness(
   cwd: string,
   commands: readonly string[],
-  opts?: { timeoutMs?: number },
+  opts?: CheckOptions,
 ): Promise<HarnessRunResult> {
   const cleaned = commands.map((c) => c.trim()).filter(Boolean).slice(0, 6);
   if (cleaned.length === 0 || !cwd || !fs.existsSync(cwd)) {
@@ -452,11 +729,46 @@ export async function runProjectVerificationHarness(
       failureOutput: "",
     };
   }
+  const run = { informs: opts?.informs === true, repository: repositoryOf(cwd) };
+  const hasPlace = await takeCheckPlace(run, opts?.signal);
+  try {
+    return await runChecksInOrder(cwd, cleaned, opts);
+  } finally {
+    if (hasPlace) leaveCheckPlace(run);
+  }
+}
 
-  const timeoutMs = opts?.timeoutMs ?? 90_000;
+async function runChecksInOrder(
+  cwd: string,
+  commands: readonly string[],
+  opts?: CheckOptions,
+): Promise<HarnessRunResult> {
+  const timeoutMs = opts?.timeoutMs ?? CHECK_TIMEOUT_MS;
   const results: CommandReceiptEntry[] = [];
+  const notVerified = (command: string, why: string, durationMs: number): HarnessRunResult => {
+    results.push({
+      command: redactSensitiveText(command).slice(0, 400),
+      exitCode: null,
+      durationMs,
+      source: "harness",
+      outputTail: why,
+    });
+    return {
+      ran: false,
+      passed: false,
+      results,
+      summary: `Not verified (${redactSensitiveText(command).slice(0, 80)}): ${why}`,
+      failureOutput: "",
+    };
+  };
 
-  for (const rawCmd of cleaned) {
+  const stopped = (command: string, durationMs: number): HarnessRunResult => ({
+    ...notVerified(command, "stopped before it finished: newer work had to be merged, or the plugin restarted.", durationMs),
+    stopped: true,
+  });
+
+  for (const rawCmd of commands) {
+    if (opts?.signal?.aborted) return stopped(rawCmd, 0);
     const parsed = parseSafeVerifyCommand(rawCmd);
     if (!parsed) {
       results.push({
@@ -472,74 +784,24 @@ export async function runProjectVerificationHarness(
         results,
         summary: `Unsafe verification command blocked: ${rawCmd.slice(0, 120)}`,
         failureOutput: "Command rejected by safe binary allowlist / shell operator guard.",
+        failedCommand: rawCmd,
       };
     }
+    const packages = findMissingPackages(cwd, parsed);
+    if (packages.all) return notVerified(rawCmd, "its packages are not installed in this checkout.", 0);
 
     const startedAt = Date.now();
-    const outcome = await new Promise<{
-      exitCode: number;
-      output: string;
-    }>((resolve) => {
-      const cb = (
-        err: ExecFileException | null,
-        stdout: string | Buffer,
-        stderr: string | Buffer,
-      ) => {
-        const combined = [String(stdout ?? ""), String(stderr ?? "")]
-          .filter(Boolean)
-          .join("\n")
-          .trim();
-        if (!err) {
-          resolve({ exitCode: 0, output: combined });
-          return;
-        }
-        const rawCode = (err as { code?: unknown }).code;
-        const exitCode =
-          typeof rawCode === "number" && Number.isFinite(rawCode) ? Math.round(rawCode) : 1;
-        resolve({
-          exitCode,
-          output: combined || err.message,
-        });
-      };
-      try {
-        const isWinCmd =
-          process.platform === "win32" &&
-          (parsed.bin.endsWith(".cmd") || parsed.bin.endsWith(".bat"));
-        if (isWinCmd) {
-          execFile(
-            process.env.ComSpec || "cmd.exe",
-            ["/d", "/s", "/c", parsed.bin, ...parsed.args],
-            {
-              cwd,
-              timeout: timeoutMs,
-              windowsHide: true,
-              maxBuffer: 2 * 1024 * 1024,
-            },
-            cb,
-          );
-        } else {
-          execFile(
-            parsed.bin,
-            parsed.args,
-            {
-              cwd,
-              timeout: timeoutMs,
-              windowsHide: true,
-              maxBuffer: 2 * 1024 * 1024,
-            },
-            cb,
-          );
-        }
-      } catch (syncErr) {
-        resolve({
-          exitCode: 1,
-          output: syncErr instanceof Error ? syncErr.message : String(syncErr),
-        });
-      }
-    });
+    const outcome = await runCheckCommand(parsed, cwd, timeoutMs, opts?.signal);
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    if (outcome.cutOff === "stopped") return stopped(rawCmd, durationMs);
+    if (outcome.cutOff === "timeout") {
+      return notVerified(rawCmd, `stopped after ${Math.max(1, Math.round(timeoutMs / 60_000))} min without a result.`, durationMs);
+    }
+    if (outcome.missingTool) {
+      return notVerified(rawCmd, "a tool it needs is not available here.", durationMs);
+    }
 
     const safeOutput = redactSensitiveText(outcome.output);
-    const durationMs = Math.max(0, Date.now() - startedAt);
     results.push({
       command: redactSensitiveText(rawCmd).slice(0, 400),
       exitCode: outcome.exitCode,
@@ -549,12 +811,16 @@ export async function runProjectVerificationHarness(
     });
 
     if (outcome.exitCode !== 0) {
+      const missingPackages = packages.names.filter((name) => isMissingIn(outcome.output, name)).slice(0, 5);
+      const missing = missingPackages.length > 0 ? ` Not installed here: ${missingPackages.join(", ")}.` : "";
       return {
         ran: true,
         passed: false,
         results,
-        summary: `Verification failed (${redactSensitiveText(rawCmd).slice(0, 80)}, exit ${outcome.exitCode}).`,
+        summary: `Verification failed (${redactSensitiveText(rawCmd).slice(0, 80)}, exit ${outcome.exitCode}).${missing}`,
         failureOutput: safeOutput.slice(-1800),
+        failedCommand: rawCmd,
+        ...(missing ? { missingPackages } : {}),
       };
     }
   }
@@ -568,42 +834,111 @@ export async function runProjectVerificationHarness(
   };
 }
 
+export function resolveReceiptThreadId(db: CommandCenterDb, task: TaskItem): string | null {
+  // Tournament scoring and winner review each target a specific candidate.
+  if (task.tournamentState?.candidates.some((c) => c.threadId === task.activeThreadId)) {
+    return task.activeThreadId;
+  }
+  return db.getMeta(evidenceThreadKey(task.id)) || task.activeThreadId;
+}
+
+/** Names what a check ran on. Two runs with the same name cannot tell anything different. */
+export function checkedWith(files: string, commands: readonly string[]): string {
+  return createHash("sha256").update(JSON.stringify([files, commands])).digest("hex");
+}
+
+/** True when the review of a task ran the same commands on exactly the files that `cwd` holds now. */
+export async function passedInReview(
+  db: CommandCenterDb,
+  taskId: string,
+  cwd: string,
+  commands: readonly string[],
+): Promise<boolean> {
+  const { checked } = db.getTaskReviewState(taskId);
+  if (!checked || db.getTask(taskId)?.lastExecutionReceipt?.harnessPassed !== true) return false;
+  const files = await readTreeId(cwd);
+  return files !== null && checkedWith(files, commands) === checked;
+}
+
+/** Checks of reviews end with the plugin; the next start reviews the same work again. */
+let reviewChecks = new AbortController();
+
+export function stopReviewChecks(): void {
+  reviewChecks.abort();
+  reviewChecks = new AbortController();
+}
+
+/**
+ * The folder with a task's work, or null when nobody knows it: the project's main folder holds other files,
+ * so a check there says nothing about the task. Without Git worktrees the main folder is the right one.
+ */
+async function resolveTaskFolder(room: RoomPluginApi, db: CommandCenterDb, task: TaskItem): Promise<string | null> {
+  if (task.environmentId && typeof room.sdk?.environments?.get === "function") {
+    try {
+      const { path: folder } = await room.sdk.environments.get({ environmentId: task.environmentId });
+      if (folder && fs.existsSync(folder)) return folder;
+    } catch {
+      // The folder is gone, or Cloudroom cannot say where it is.
+    }
+  }
+  return projectSharesOneFolder(db, task.projectId) ? (db.getProject(task.projectId)?.sourcePath ?? null) : null;
+}
+
 /**
  * Combines real worker thread execution events with optional deterministic verification
- * harness checks and persists the receipt onto the task.
+ * harness checks and persists the receipt onto the task. The checks run once per submission: a review
+ * that is repeated on the same files takes the stored result, unless `fresh` asks for a new run.
  */
 export async function buildTaskExecutionReceipt(
   room: RoomPluginApi,
   db: CommandCenterDb,
   task: TaskItem,
-  opts?: { runHarness?: boolean },
+  opts?: { runHarness?: boolean; evidenceThreadId?: string | null; fresh?: boolean },
 ): Promise<ExecutionReceipt> {
   const project = db.getProject(task.projectId);
-  const threadReceipt = await extractThreadExecutionReceipt(room, task.activeThreadId);
+  const { key } = db.getSubmission(task.id);
+  // Bind the submission before awaiting the SDK. Later checks can run in another step or process.
+  if (opts?.evidenceThreadId) {
+    db.setMeta(evidenceThreadKey(task.id), opts.evidenceThreadId);
+  }
+  const threadId = opts?.evidenceThreadId || resolveReceiptThreadId(db, task);
+  const extracted = await extractThreadExecutionReceipt(room, threadId);
+  const previous = db.getTask(task.id)?.lastExecutionReceipt ?? task.lastExecutionReceipt ?? null;
+  const prevThreadCommands = previous?.commands.filter((c) => c.source === "thread") ?? [];
+  // An empty thread never erases thread commands captured earlier for this task.
+  const threadReceipt =
+    extracted.commands.length === 0 && extracted.changedFiles.length === 0 && previous
+      ? { commands: prevThreadCommands, changedFiles: previous.changedFiles }
+      : extracted;
 
   let harnessPassed: boolean | null = null;
   let harnessSummary = "No configured verification harness commands.";
   let harnessCommands: CommandReceiptEntry[] = [];
+  let checked: string | null = null;
 
   const configured = project?.verifyCommands ?? [];
-  if (opts?.runHarness !== false && configured.length > 0) {
-    let cwd = project?.sourcePath ?? "";
-    if (task.environmentId && typeof room.sdk?.environments?.get === "function") {
-      try {
-        const env = await room.sdk.environments.get({ environmentId: task.environmentId });
-        const envPath = (env as { path?: string | null } | null)?.path;
-        if (envPath && fs.existsSync(envPath)) {
-          cwd = envPath;
-        }
-      } catch {
-        // Fall back to project sourcePath.
+  if (configured.length > 0 && opts?.runHarness === false) {
+    // Whatever an earlier check found says nothing about work that was handed in just now.
+    harnessSummary = "The project's checks have not run on this work yet.";
+  } else if (configured.length > 0) {
+    const cwd = await resolveTaskFolder(room, db, task);
+    if (cwd === null) {
+      harnessSummary = "Not verified: the folder with the work of this task was not found, so its checks did not run.";
+    } else {
+      // Without Git nothing names the files themselves, so the submission and its folder stand for them.
+      checked = checkedWith((await readTreeId(cwd)) ?? `${key} ${cwd}`, configured);
+      const stored = db.getTask(task.id)?.lastExecutionReceipt;
+      if (stored && !opts?.fresh && db.getTaskReviewState(task.id).checked === checked) {
+        harnessCommands = stored.commands.filter((c) => c.source === "harness");
+        harnessPassed = stored.harnessPassed;
+        harnessSummary = stored.harnessSummary;
+      } else {
+        const run = await runProjectVerificationHarness(cwd, configured, { signal: reviewChecks.signal });
+        harnessCommands = run.results;
+        if (run.ran) harnessPassed = run.passed;
+        harnessSummary = run.summary;
+        if (run.stopped) checked = null;
       }
-    }
-    const run = await runProjectVerificationHarness(cwd, configured);
-    harnessCommands = run.results;
-    if (run.ran) {
-      harnessPassed = run.passed;
-      harnessSummary = run.summary;
     }
   }
 
@@ -616,7 +951,11 @@ export async function buildTaskExecutionReceipt(
   };
 
   try {
-    db.updateTask(task.id, { lastExecutionReceipt: receipt }, "owner");
+    // Checks can take many minutes. Work that was handed in meanwhile keeps its own receipt.
+    if (db.getSubmission(task.id).key === key) {
+      db.updateTask(task.id, { lastExecutionReceipt: receipt }, "owner");
+      db.updateTaskReviewState(task.id, { checked });
+    }
   } catch {
     // Task may have been deleted concurrently.
   }

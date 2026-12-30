@@ -1,14 +1,25 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { z } from "zod";
-import type { TaskRuntimeResources } from "../shared/ui-model";
+import type { CapabilityInventory, TaskItem, TaskRuntimeResources } from "../shared/ui-model";
+import { sayInBoardLanguage } from "./board-language";
 import { discoverHostCapabilities } from "./capability-registry";
 import type { CommandCenterDb } from "./db";
 import { redactSensitiveText } from "./redaction";
 
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
+const PAGES_LEFT_OPEN_TIMEOUT_MS = 5_000;
+const LOCAL_HOST_RE = /^(?:(?:.+\.)?localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$/;
+/** Where previews and finished apps are published. The consoles of these services have other addresses. */
+const PREVIEW_HOSTS = [
+  "cloudroom.page", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "run.app",
+  "github.io", "app.github.dev", "onrender.com", "fly.dev", "up.railway.app", "herokuapp.com", "azurewebsites.net",
+  "azurestaticapps.net", "amplifyapp.com", "surge.sh", "trycloudflare.com", "devtunnels.ms", "loca.lt",
+  "ngrok.app", "ngrok.dev", "ngrok-free.app", "ngrok-free.dev",
+];
 
 function pruneBrowserEvidenceDir(dir: string, maxTotalBytes: number): void {
   try {
@@ -35,39 +46,20 @@ function pruneBrowserEvidenceDir(dir: string, maxTotalBytes: number): void {
     // Non-fatal cleanup.
   }
 }
-const SENSITIVE_QUERY_KEYS = new Set([
-  "token",
-  "key",
-  "api_key",
-  "apikey",
-  "secret",
-  "code",
-  "auth",
-  "sig",
-  "signature",
-  "password",
-  "access_token",
-  "session",
-]);
 
-function sanitizeBrowserUrl(rawUrl: unknown): string {
-  if (typeof rawUrl !== "string") return "about:blank";
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed === "about:blank") return "about:blank";
+function parseWebAddress(raw: unknown): URL | null {
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      return "about:blank";
-    }
-    for (const k of [...parsed.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_KEYS.has(k.toLowerCase())) {
-        parsed.searchParams.set(k, "[REDACTED]");
-      }
-    }
-    return parsed.toString().slice(0, 1000);
+    const url = new URL(String(raw));
+    return url.protocol === "https:" || url.protocol === "http:" ? url : null;
   } catch {
-    return "about:blank";
+    return null;
   }
+}
+
+/** Only the site and the path are kept: sign-in pages put tokens behind "?" and "#". */
+function sanitizeBrowserUrl(rawUrl: unknown): string {
+  const url = parseWebAddress(rawUrl);
+  return url ? redactSensitiveText(url.origin + url.pathname).slice(0, 1000) : "about:blank";
 }
 
 export function resolveBrowserEvidenceRoot(db: CommandCenterDb): string {
@@ -78,13 +70,34 @@ export function resolveBrowserEvidenceRoot(db: CommandCenterDb): string {
   return path.join(os.tmpdir(), "cc-evidence");
 }
 
-function normalizeBrowserTab(raw: unknown): {
-  tabId: string;
-  url: string;
-  title: string;
-  controlled: boolean;
-  leaseId: string | null;
-} | null {
+const fileNameOf = (projectId: string) => projectId.replace(/[^\w-]/g, "_");
+const pictureNameOf = (projectId: string) => `browser_${fileNameOf(projectId)}_`;
+
+/**
+ * Where the files that a project's reports show stay when the agent's folder goes away. The size limit for
+ * pictures does not reach in here.
+ */
+export function resolveKeptFilesRoot(db: CommandCenterDb, projectId: string): string {
+  return path.join(resolveBrowserEvidenceRoot(db), "kept", fileNameOf(projectId));
+}
+
+/** The pictures and kept files of a project that are still stored, also those of tasks that no longer exist. */
+export function listBrowserPictures(db: CommandCenterDb, projectId: string): string[] {
+  const list = (root: string, start = "") => {
+    try {
+      return fs.readdirSync(root).flatMap((name) => (name.startsWith(start) ? path.join(root, name) : []));
+    } catch {
+      return []; // Nothing was ever stored there.
+    }
+  };
+  return [...list(resolveBrowserEvidenceRoot(db), pictureNameOf(projectId)), ...list(resolveKeptFilesRoot(db, projectId))];
+}
+
+type BrowserTab = TaskRuntimeResources["browserTabs"][number];
+/** `address` is the page's full address. It may hold secrets, so it stays inside this module. */
+type OpenTab = BrowserTab & { address: string };
+
+function normalizeBrowserTab(raw: unknown): OpenTab | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
   const rawTabId =
@@ -111,10 +124,109 @@ function normalizeBrowserTab(raw: unknown): {
   return {
     tabId,
     url: sanitizeBrowserUrl(r.url),
-    title: typeof r.title === "string" ? r.title.slice(0, 320) : "",
+    title: typeof r.title === "string" ? redactSensitiveText(r.title).slice(0, 320) : "",
     controlled: Boolean(ctrlObj || r.controlled || leaseId || r.controllerLabel),
     leaseId,
+    address: typeof r.url === "string" ? r.url : "",
   };
+}
+
+/** The tabs of an agent's browser, or null when Cloudroom did not say. */
+async function listOpenTabs(
+  room: RoomPluginApi,
+  caps: CapabilityInventory,
+  threadId: string | null,
+): Promise<OpenTab[] | null> {
+  if (
+    !threadId ||
+    !caps.browserWindowAvailable ||
+    !caps.hostId ||
+    !caps.browserInstanceId ||
+    !caps.browserGeneration ||
+    typeof room.sdk?.experimental_desktopBrowsers?.listTabs !== "function"
+  ) {
+    return [];
+  }
+  try {
+    const res: unknown = await room.sdk.experimental_desktopBrowsers.listTabs({
+      hostId: caps.hostId,
+      instanceId: caps.browserInstanceId,
+      generation: caps.browserGeneration,
+      threadId,
+    });
+    const rows = Array.isArray(res) ? res : ((res as { tabs?: unknown } | null)?.tabs ?? []);
+    return Array.isArray(rows)
+      ? rows.map(normalizeBrowserTab).filter((t): t is OpenTab => t !== null)
+      : [];
+  } catch {
+    return null; // The window was closed or replaced meanwhile.
+  }
+}
+
+const pageKey = (tab: OpenTab) =>
+  createHash("sha256").update(`${tab.tabId}\n${tab.address}`).digest("hex").slice(0, 16);
+
+/**
+ * Notes which pages are open when the owner gives the browser back: none of them is photographed
+ * before the agent has moved on. What cannot be found out in time counts as unknown.
+ */
+export async function notePagesLeftOpen(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  takeover: { id: string; projectId: string },
+  threadId: string | null,
+): Promise<void> {
+  const listed = discoverHostCapabilities(room, { projectId: takeover.projectId, force: true })
+    .then((caps) => listOpenTabs(room, caps, threadId))
+    .catch(() => null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tooLate = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), PAGES_LEFT_OPEN_TIMEOUT_MS);
+  });
+  const tabs = await Promise.race([listed, tooLate]);
+  clearTimeout(timer);
+  db.savePagesLeftOpen(takeover.id, tabs?.map(pageKey) ?? null);
+}
+
+/** The app itself: on this PC, or published as a preview or a finished site. */
+function isAppPage({ hostname }: URL): boolean {
+  return LOCAL_HOST_RE.test(hostname) || PREVIEW_HOSTS.some((host) => hostname.endsWith(`.${host}`));
+}
+
+/** True when the text names this page, or a page above it. */
+function isPageNamedIn(text: string, page: URL): boolean {
+  const host = page.host.replace(/^www\./, "").replace(/[^\w-]/g, "\\$&");
+  const named = new RegExp(`(?<![\\w.@-])(?:www\\.)?${host}(?!\\.?[\\w-]|:\\d)(/[^\\s"'<>()*،؛?#]*)?`, "gi");
+  return [...text.matchAll(named)].some((m) => {
+    const path = parseWebAddress(page.origin + (m[1] ?? "").replace(/[.,:!/]+$/, ""))?.pathname;
+    return path === "/" || path === page.pathname || page.pathname.startsWith(`${path}/`);
+  });
+}
+
+/**
+ * The page that is photographed without a question: the app itself, or an address that the task names.
+ * After a takeover the owner's own pages may be open. Then only the app counts, and only a page that
+ * the agent opened after the hand-back.
+ */
+function pickPageOfTheWork(db: CommandCenterDb, task: TaskItem, tabs: OpenTab[]): OpenTab | null {
+  if (db.findOpenTakeoverByTask(task.id)) return null;
+  const takeovers = db.listPagesLeftOpen(task.id);
+  // Another chat has a browser of its own.
+  if (takeovers.some((t) => t.pages === null && t.threadId === task.activeThreadId)) return null;
+  const leftOpen = new Set(takeovers.flatMap((t) => t.pages ?? []));
+  const pages = tabs.flatMap((tab) => {
+    const page = leftOpen.has(pageKey(tab)) ? null : parseWebAddress(tab.address);
+    return page ? [{ tab, page }] : [];
+  });
+  const app = pages.find(({ page }) => isAppPage(page));
+  if (app || takeovers.length > 0) return app?.tab ?? null;
+  const text = [
+    task.title,
+    task.targetOutcome,
+    task.description,
+    ...db.listSubtasksForTask(task.id).map((s) => s.title),
+  ].join("\n");
+  return pages.find(({ page }) => isPageNamedIn(text, page))?.tab ?? null;
 }
 
 /**
@@ -134,35 +246,9 @@ export async function inspectTaskRuntimeResources(
   const envId = task.environmentId ?? null;
   const caps = await discoverHostCapabilities(room, { projectId: task.projectId });
 
-  const browserTabs: TaskRuntimeResources["browserTabs"] = [];
-  if (
-    threadId &&
-    caps.browserWindowAvailable &&
-    caps.hostId &&
-    caps.browserInstanceId &&
-    caps.browserGeneration &&
-    typeof room.sdk?.experimental_desktopBrowsers?.listTabs === "function"
-  ) {
-    try {
-      const res = await room.sdk.experimental_desktopBrowsers.listTabs({
-        hostId: caps.hostId,
-        instanceId: caps.browserInstanceId,
-        generation: caps.browserGeneration,
-        threadId,
-      });
-      const rawTabs = Array.isArray((res as { tabs?: unknown[] })?.tabs)
-        ? (res as { tabs: unknown[] }).tabs
-        : Array.isArray(res)
-          ? res
-          : [];
-      for (const raw of rawTabs) {
-        const mapped = normalizeBrowserTab(raw);
-        if (mapped) browserTabs.push(mapped);
-      }
-    } catch {
-      // Browser window may have changed generation or have no tabs.
-    }
-  }
+  const browserTabs: BrowserTab[] = ((await listOpenTabs(room, caps, threadId)) ?? []).map(
+    ({ address: _, ...tab }) => tab,
+  );
 
   const terminals: TaskRuntimeResources["terminals"] = [];
   const seenTermIds = new Set<string>();
@@ -200,7 +286,8 @@ export async function inspectTaskRuntimeResources(
             try {
               const out = (await room.sdk.terminals.output({
                 terminalId: tid,
-                tailBytes: 1200,
+                // More than is shown, so that a secret at the cut is still recognised as one.
+                tailBytes: 8000,
               })) as unknown;
               const chunks = (out as { chunks?: Array<Record<string, unknown>> })?.chunks;
               if (Array.isArray(chunks)) {
@@ -211,10 +298,9 @@ export async function inspectTaskRuntimeResources(
                     }
                     return String(c.data ?? c.text ?? "");
                   })
-                  .join("")
-                  .slice(-1200);
+                  .join("");
               } else if (typeof (out as { output?: unknown })?.output === "string") {
-                tailText = String((out as { output: string }).output).slice(-1200);
+                tailText = String((out as { output: string }).output);
               }
             } catch {
               tailText = "";
@@ -224,7 +310,7 @@ export async function inspectTaskRuntimeResources(
             terminalId: tid.slice(0, 200),
             title:
               typeof t.title === "string" && t.title
-                ? t.title.slice(0, 160)
+                ? redactSensitiveText(t.title).slice(0, 160)
                 : tid.slice(0, 24),
             status: (typeof t.status === "string" ? t.status : "running").slice(0, 60),
             tailText: redactSensitiveText(tailText).slice(-1200),
@@ -289,7 +375,8 @@ export async function inspectTaskRuntimeResources(
 export async function revealOrReleaseTaskBrowser(
   room: RoomPluginApi,
   db: CommandCenterDb,
-  input: { taskId: string; tabId?: string | null; releaseLease?: boolean },
+  /** `releaseAll` releases every tab of the thread, while `tabId` only picks the one to show. */
+  input: { taskId: string; tabId?: string | null; releaseLease?: boolean; releaseAll?: boolean },
 ): Promise<{ ok: boolean; threadId: string | null }> {
   const task = db.getTask(input.taskId);
   if (!task?.activeThreadId) return { ok: false, threadId: null };
@@ -327,7 +414,7 @@ export async function revealOrReleaseTaskBrowser(
 
   if (input.releaseLease && typeof room.sdk.experimental_desktopBrowsers.releaseControl === "function") {
     for (const tab of resources.browserTabs) {
-      if (tab.leaseId && (!input.tabId || tab.tabId === input.tabId)) {
+      if (tab.leaseId && (input.releaseAll || !input.tabId || tab.tabId === input.tabId)) {
         try {
           await room.sdk.experimental_desktopBrowsers.releaseControl({
             ...scope,
@@ -360,11 +447,12 @@ export async function revealOrReleaseTaskBrowser(
 /**
  * Captures a live JPEG screenshot from a task's built-in browser tab without stealing focus,
  * writes it safely under the project evidence directory, and attaches it to the task.
+ * Only a page that belongs to the work is taken.
  */
 export async function captureTaskBrowserEvidence(
   room: RoomPluginApi,
   db: CommandCenterDb,
-  input: { taskId: string; tabId?: string | null },
+  input: { taskId: string },
 ): Promise<{ ok: boolean; filePath: string | null }> {
   const task = db.getTask(input.taskId);
   if (!task?.activeThreadId) return { ok: false, filePath: null };
@@ -382,10 +470,8 @@ export async function captureTaskBrowserEvidence(
     return { ok: false, filePath: null };
   }
 
-  const resources = await inspectTaskRuntimeResources(room, db, task.id);
-  const targetTab = input.tabId
-    ? resources.browserTabs.find((t) => t.tabId === input.tabId) ?? null
-    : resources.browserTabs[0] ?? null;
+  const tabs = (await listOpenTabs(room, caps, task.activeThreadId)) ?? [];
+  const targetTab = pickPageOfTheWork(db, task, tabs);
   if (!targetTab) return { ok: false, filePath: null };
 
   const capture = await room.sdk.experimental_desktopBrowsers.captureTab({
@@ -401,10 +487,14 @@ export async function captureTaskBrowserEvidence(
   if (bytes.length === 0 || bytes.length > MAX_CAPTURE_BYTES) {
     return { ok: false, filePath: null };
   }
+  // Meanwhile the owner can have opened his own page in this tab, taken over, or deleted the project.
+  const stillTheWork =
+    pickPageOfTheWork(db, task, (await listOpenTabs(room, caps, task.activeThreadId)) ?? [])?.tabId === targetTab.tabId;
+  if (!stillTheWork || !db.getTask(task.id)) return { ok: false, filePath: null };
 
   const baseDir = resolveBrowserEvidenceRoot(db);
   fs.mkdirSync(baseDir, { recursive: true });
-  const filePath = path.join(baseDir, `browser_${task.id}_${Date.now()}.jpg`);
+  const filePath = path.join(baseDir, `${pictureNameOf(task.projectId)}${task.id}_${Date.now()}.jpg`);
   fs.writeFileSync(filePath, bytes);
   pruneBrowserEvidenceDir(baseDir, 200 * 1024 * 1024);
 
@@ -413,6 +503,7 @@ export async function captureTaskBrowserEvidence(
     authorSeatId: task.assignedSeatId,
     kind: "report",
     summary: `Live built-in browser capture: ${targetTab.title || targetTab.url}`.slice(0, 480),
+    origin: "capture",
     attachments: [
       {
         id: `att_br_${Date.now()}`,
@@ -432,7 +523,7 @@ export async function captureTaskBrowserEvidence(
     taskId: task.id,
     actorSeatId: task.assignedSeatId,
     kind: "browser_captured",
-    summary: `Captured live browser evidence (${bytes.length} bytes).`,
+    summary: sayInBoardLanguage(db)("حُفظت صورة مما يعرضه المتصفح.", "A picture of what the browser shows was kept."),
   });
   return { ok: true, filePath };
 }

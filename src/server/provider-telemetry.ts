@@ -1,17 +1,32 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import type {
-  ProviderAccountQuota,
-  ProviderHealthEntry,
-  ProviderHealthStatus,
-  ProviderPacingRegime,
-  ProviderWindowQuota,
-  SmartHarnessPolicy,
+import type { PluginThreadEventPayloads, RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
+import { isolated } from "../shared/isolated";
+import {
+  MAX_CATALOG_MODELS,
+  getModelExclusionReason,
+  getStandardTaskPlan,
+  isCloudCreditsBilledModel,
+  isUncensoredModel,
+  ownerTime,
+  type AutoModelPlanEntry,
+  type ModelExclusionReason,
+  type ModelListProblem,
+  type ModelOffer,
+  type ProviderAccountQuota,
+  type ProviderCatalogGroup,
+  type ProviderCatalogModelItem,
+  type ProviderHealthEntry,
+  type ProviderHealthStatus,
+  type ProviderPacingRegime,
+  type ProviderWindowQuota,
+  type SmartHarnessPolicy,
 } from "../shared/ui-model";
+import { sayInBoardLanguage } from "./board-language";
 import { BoundedMap } from "./bounded-map";
 import type { CommandCenterDb } from "./db";
 import { redactSensitiveText } from "./redaction";
+import { sendScreenNotice } from "./screen-notice";
 import {
   extractCloudroomProviderConfig,
   syncUnifiedModelController,
@@ -75,8 +90,10 @@ export function formatAccountLabel(acc: {
   return acc.id.slice(0, 16);
 }
 
-const accountCooldownByKey = new BoundedMap<string, number>(300);
-const antigravityBucketCooldown = new BoundedMap<"1p" | "3p", number>(8);
+/** Lasts until `until`; only numbers measured after its cause (`since`) can end it earlier. */
+type Pause = { since: number; until: number };
+const accountCooldownByKey = new BoundedMap<string, Pause>(300);
+const antigravityBucketCooldown = new BoundedMap<"1p" | "3p", Pause>(8);
 const lastAccountSwitchAtByProvider = new BoundedMap<string, number>(50);
 let lastBlockedRecheckAt = 0;
 export const BLOCKED_PROVIDER_RECHECK_MS = 5 * 60_000;
@@ -121,6 +138,22 @@ type RawAccountsListEntry = {
   remoteReady?: boolean;
 };
 
+type ProviderModelList = {
+  models: CatalogModelInfo[];
+  /** The provider itself has listed its models: one that is missing here is not offered any more. */
+  complete: boolean;
+  problem: ModelListProblem | null;
+  updatedAt: number;
+};
+const modelListByProvider = new Map<string, ProviderModelList>();
+let modelListsVersion = 0;
+/** Changes whenever a provider offers other models than before: the board marks the ones that are gone. */
+export const getModelListsVersion = (): number => modelListsVersion;
+let catalogLastFullSyncAt = 0;
+export const CATALOG_CACHE_TTL_MS = 5 * 60_000;
+/** For the regular check: most providers start a program of their own to list their models. */
+export const CATALOG_BACKGROUND_TTL_MS = 30 * 60_000;
+
 export function clearAccountTelemetryStateForTest(): void {
   accountCooldownByKey.clear();
   antigravityBucketCooldown.clear();
@@ -128,7 +161,11 @@ export function clearAccountTelemetryStateForTest(): void {
   inFlightAccountSwitchByProvider.clear();
   opaqueToRawAccountId.clear();
   rawToOpaqueAccountId.clear();
+  modelListByProvider.clear();
+  modelListsVersion += 1;
+  catalogLastFullSyncAt = 0;
   lastBlockedRecheckAt = 0;
+  usagePageProblem = "";
 }
 
 export function clearAntigravityBucketCooldown(bucket?: "1p" | "3p"): void {
@@ -182,17 +219,36 @@ export function isAntigravity3pWindow(label: string | null | undefined): boolean
   return /\b3p\b|third[- ]?party|claude|opus|sonnet/i.test(label ?? "");
 }
 
-export function isCloudCreditsBilledModel(
-  providerId: string,
-  model: string,
-  creditsPer1M?: { input: number; output: number } | null,
-): boolean {
-  if (providerId === "cloudroom-agent" || providerId === "uncensored") return true;
-  if (/^(cloudroom|nearai|cloudroom-credits)\//i.test(model)) return true;
-  if (/cloudroom-credits/i.test(model)) return true;
-  if (creditsPer1M != null && (creditsPer1M.input > 0 || creditsPer1M.output > 0)) return true;
-  return false;
+/** Money on top of the plan: when it is used up, the plan itself still runs. */
+const EXTRA_BUDGET = /overage|on[- ]demand/i;
+/** Cloudroom's page says "Weekly · Opus" where a chat's report says "Weekly Opus limit". */
+const FAMILY_IN_LABEL = /·\s*(.+)$|^weekly (opus|sonnet|haiku|fable) limit$/i;
+
+/** The model family that alone uses this window ("opus", "3p"); null when every model does. */
+function windowFamily(w: ProviderWindowQuota): string | null {
+  const named = FAMILY_IN_LABEL.exec(w.label);
+  return (w.model ?? named?.[1] ?? named?.[2])?.trim().toLowerCase() || null;
 }
+
+/** Does a used-up window stop `model`? Without a model: does it stop every model of the provider? */
+function windowCountsFor(w: ProviderWindowQuota, model?: string | null): boolean {
+  if (EXTRA_BUDGET.test(w.label)) return false;
+  const family = windowFamily(w);
+  if (!family) return true;
+  if (!model) return false;
+  if (family === "3p") return isAntigravity3pModel(model);
+  const words = (name: string) => `-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-`;
+  return words(model).includes(words(family));
+}
+
+/** The same quota has different labels, but one family and one length. */
+function windowKey(w: ProviderWindowQuota): string {
+  return EXTRA_BUDGET.test(w.label)
+    ? w.label
+    : `${windowFamily(w) ?? ""}|${w.windowDurationMs ?? w.label}`;
+}
+
+export { isCloudCreditsBilledModel };
 
 export function isFreeUnlimitedModel(
   providerId: string,
@@ -216,6 +272,9 @@ export function isFreeUnlimitedModel(
   );
 }
 
+/** A reset stated by an error counts for at most this long: a bad timestamp must not strand a provider (T9). */
+export const MAX_PROVIDER_BLOCK_MS = 7 * 24 * 60 * 60_000;
+
 export function markAntigravityBucketCooldown(
   bucket: "1p" | "3p",
   resetsAtMs?: number | null,
@@ -224,22 +283,104 @@ export function markAntigravityBucketCooldown(
   const now = Date.now();
   const until =
     resetsAtMs && Number.isFinite(resetsAtMs) && resetsAtMs > now
-      ? resetsAtMs
+      ? Math.min(resetsAtMs, now + MAX_PROVIDER_BLOCK_MS)
       : now + defaultCooldownMs;
-  antigravityBucketCooldown.set(bucket, until);
+  extendPause(antigravityBucketCooldown, bucket, until, now);
+}
+
+function extendPause<K>(pauses: BoundedMap<K, Pause>, key: K, until: number, now: number): void {
+  pauses.set(key, { since: now, until: Math.max(until, pauses.get(key)?.until ?? 0) });
+}
+
+const RESET_UNIT_MS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1_000 };
+
+/** Reset time stated in a rate-limit message ("try again in 2h 5m", "Retry-After: 90", "resets at <ISO>") (T9). */
+export function parseResetsAtFromError(errMsg: string, now = Date.now()): number | null {
+  const s = errMsg.toLowerCase();
+  const rel = s.match(
+    /(?:try again|retry|resets?|available again)\s*(?:after|in)\s*:?\s*((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*(?:and\s+)?)+)/,
+  );
+  if (rel?.[1]) {
+    let ms = 0;
+    for (const [, n, unit] of rel[1].matchAll(/(\d+(?:\.\d+)?)\s*([dhms])[a-z]*/g)) {
+      ms += Number(n) * (RESET_UNIT_MS[unit] ?? 0);
+    }
+    if (ms > 0) return now + ms;
+  }
+  const retryAfter = s.match(/retry-after:?\s*(\d+)\b/);
+  if (retryAfter) return now + Number(retryAfter[1]) * 1_000;
+  const abs = errMsg.match(/(?:resets?|try again|available again)\s+(?:at|on)\s+([^;\n()]+?)(?:\.\s|\.?$)/i);
+  const at = abs ? Date.parse(abs[1].trim()) : Number.NaN;
+  return Number.isFinite(at) && at > now ? at : null;
+}
+
+/** "You've hit your Opus limit", "Opus weekly limit reached": the family whose own limit it was. */
+const FAMILY_IN_ERROR = /\b(opus|sonnet|haiku|fable)\b[^.;\n]{0,30}\blimit\b/i;
+
+/**
+ * Pauses what just hit its limit or went down, until the reset that is known from its numbers or
+ * stated in the error, else for a short default. A limit of one model family or of one of
+ * Antigravity's two quotas (Gemini, Claude) pauses only those models; everything else pauses the
+ * provider.
+ */
+export function pauseFailedProvider(
+  db: CommandCenterDb,
+  input: {
+    providerId: string | null;
+    /** Null when nobody knows which model the chat ran on. */
+    model?: string | null;
+    kind: "limit" | "outage";
+    errorText: string;
+  },
+): void {
+  if (!input.providerId) return;
+  const now = Date.now();
+  const limit = input.kind === "limit";
+  const resetsAtMs = limit ? parseResetsAtFromError(input.errorText, now) : null;
+  if (limit && input.providerId === "acp-antigravity" && input.model) {
+    markAntigravityBucketCooldown(isAntigravity3pModel(input.model) ? "3p" : "1p", resetsAtMs);
+    return;
+  }
+  const h = db.listProviderHealth().find((x) => x.providerId === input.providerId);
+  const windows = windowsInUse(h);
+  if (limit && knownQuotaResetAt(input.providerId, windows, now) === null) {
+    // The chat's report came first and already says which family has run out.
+    if (knownQuotaResetAt(input.providerId, windows, now, input.model) !== null) return;
+    const model = FAMILY_IN_ERROR.exec(input.errorText)?.[1];
+    const [named] = normalizeQuotaWindows(
+      model ? [{ label: `${model} limit`, model, status: "blocked", resetsAtMs: resetsAtMs ?? now + 10 * 60_000 }] : [],
+      now,
+    );
+    if (named && (!input.model || windowCountsFor(named, input.model))) {
+      const others = windows.filter((w) => windowKey(w) !== windowKey(named));
+      db.upsertProviderHealth({
+        providerId: input.providerId,
+        status: h?.status ?? "unknown",
+        reason: h?.reason ?? "",
+        ...withWindowsInUse(h, [...others, { ...named, reportedAtMs: now }]),
+      });
+      return;
+    }
+  }
+  db.recordProviderCooldown({
+    providerId: input.providerId,
+    resetsAtMs,
+    defaultCooldownMs: limit ? 10 * 60_000 : 4 * 60_000,
+    reason: `Auto cooldown (${limit ? "quota or rate limit" : "provider unavailable"}): ${input.errorText.slice(0, 140)}`,
+  });
 }
 
 export function getActiveAntigravityBucketCooldown(
   bucket: "1p" | "3p",
   now = Date.now(),
 ): number | null {
-  const until = antigravityBucketCooldown.get(bucket);
-  if (!until) return null;
-  if (until <= now) {
+  const pause = antigravityBucketCooldown.get(bucket);
+  if (!pause) return null;
+  if (pause.until <= now) {
     antigravityBucketCooldown.delete(bucket);
     return null;
   }
-  return until;
+  return pause.until;
 }
 
 export const clearProviderTelemetryState = clearAccountTelemetryStateForTest;
@@ -256,23 +397,25 @@ export function markAccountCooldown(
     resetsAtMs && Number.isFinite(resetsAtMs) && resetsAtMs > now
       ? resetsAtMs
       : now + defaultCooldownMs;
-  accountCooldownByKey.set(`${providerId}:${accountId}`, until);
+  extendPause(accountCooldownByKey, `${providerId}:${accountId}`, until, now);
 }
 
 function getActiveAccountCooldown(providerId: string, accountId: string, now: number): number | null {
   const key = `${providerId}:${accountId}`;
-  const until = accountCooldownByKey.get(key);
-  if (!until) return null;
-  if (until <= now) {
+  const pause = accountCooldownByKey.get(key);
+  if (!pause) return null;
+  if (pause.until <= now) {
     accountCooldownByKey.delete(key);
     return null;
   }
-  return until;
+  return pause.until;
 }
+
+class TimeoutError extends Error {}
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms`)), ms);
+    const timer = setTimeout(() => reject(new TimeoutError(`Timed out after ${ms}ms`)), ms);
     timer.unref?.();
     promise.then(
       (v) => {
@@ -287,42 +430,71 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+/**
+ * When the numbers of an account were measured; 0 when nobody knows. Cloudroom reads some accounts
+ * again only after minutes, and after a failed reading (`error`) it shows the last good numbers.
+ */
+function numbersMeasuredAt(account: RawAccountsListEntry, readNow: boolean, now: number): number {
+  const checkedAt = Math.max(0, ...(account.windows ?? []).map((w) => w.checkedAt ?? 0));
+  return checkedAt || (readNow && !account.error ? now : 0);
+}
+
 function normalizeAccountListEntries(
   providerId: string,
   rawList: readonly RawAccountsListEntry[],
+  /** The accounts as they are stored, with the limits that chats have reported. */
+  known: readonly ProviderAccountQuota[] | undefined,
   policy: SmartHarnessPolicy,
   now: number,
-  ignoreLocalCooldownIfFresh = false,
+  readNow = false,
 ): ProviderAccountQuota[] {
   const out: ProviderAccountQuota[] = [];
   for (const a of rawList) {
     if (!a || typeof a.id !== "string" || !a.id.trim()) continue;
-    const windows = normalizeQuotaWindows(a.windows, now);
     const publicId = toPublicAccountId(providerId, a.id);
-    const remoteLimit =
+    const windows = keepReportedFamilyLimits(
+      normalizeQuotaWindows(a.windows, now),
+      known?.find((k) => k.id === publicId)?.windows,
+      (w) =>
+        a.windows?.find((raw) => raw.label === w.label)?.checkedAt ||
+        numbersMeasuredAt(a, readNow, now),
+      now,
+    );
+    const deciding = decidingWindows(providerId, windows, now);
+    const markedUntil =
       typeof a.limitedUntil === "number" && Number.isFinite(a.limitedUntil) && a.limitedUntil > now
         ? a.limitedUntil
         : null;
-    const usable =
-      !a.needsSignIn &&
-      !a.signedOut &&
-      !a.localSignedOut &&
-      !a.limitedLogin &&
-      !a.error;
-    const freshWindowsOpen =
+    // Cloudroom marks the whole account, also when only one model family has run out there.
+    const markIsOfOneFamily =
+      markedUntil !== null &&
+      knownQuotaResetAt(providerId, windows, now) === null &&
+      windows.some(
+        (w) =>
+          isUsedUp(w, now) &&
+          !EXTRA_BUDGET.test(w.label) &&
+          Math.abs((w.resetsAtMs ?? 0) - markedUntil) <= 60_000,
+      );
+    const remoteLimit = markIsOfOneFamily ? null : markedUntil;
+    // Turns run on every account that is signed in, also with `limitedLogin` or `error` (only the
+    // last reading of its usage failed). With `needsSignIn` Cloudroom refuses to switch to the
+    // account until the owner has approved it once, but keeps running on it while it is in use.
+    const usable = !a.signedOut && !a.localSignedOut && (Boolean(a.inUse) || !a.needsSignIn);
+    const cooldownKey = `${providerId}:${publicId}`;
+    if (
       usable &&
       !remoteLimit &&
-      windows.length > 0 &&
-      windows.every((w) => w.usedPercent < 98);
-    if (ignoreLocalCooldownIfFresh && freshWindowsOpen) {
-      accountCooldownByKey.delete(`${providerId}:${publicId}`);
-      accountCooldownByKey.delete(`${providerId}:${a.id}`);
+      deciding.length > 0 &&
+      deciding.every((w) => w.usedPercent < 98) &&
+      numbersMeasuredAt(a, readNow, now) >= (accountCooldownByKey.get(cooldownKey)?.since ?? 0)
+    ) {
+      accountCooldownByKey.delete(cooldownKey);
     }
     const localCd = getActiveAccountCooldown(providerId, publicId, now);
     const effectiveLimit =
       localCd && remoteLimit ? Math.max(localCd, remoteLimit) : localCd ?? remoteLimit;
     const baseStatus: ProviderHealthStatus = effectiveLimit ? "blocked" : usable ? "allowed" : "blocked";
-    const pacing = computeProviderPacing(windows, baseStatus, effectiveLimit, policy, now);
+    const pacing = computeProviderPacing(deciding, baseStatus, effectiveLimit, policy, now);
     out.push({
       id: publicId,
       label: formatAccountLabel(a),
@@ -376,6 +548,63 @@ const accountsListOutputSchema = z.array(z.unknown());
 const accountsUseOutputSchema = z.null();
 const providerUsageOutputSchema = z.unknown();
 
+type ProviderUsage = Awaited<ReturnType<RoomPluginApi["sdk"]["system"]["usageLimits"]>>[string];
+/** The part of the usage page's answer that is read here; the SDK does not publish its type. */
+type UsagePageAnswer = {
+  machines?: Array<{
+    id: string;
+    primary?: boolean;
+    /** Set when at least one provider could not be read: its old numbers are shown again. */
+    error?: string | null;
+    providers: Array<{ providerId: string; inUse?: boolean; usage: ProviderUsage | null }>;
+  }>;
+};
+const USAGE_MAX_AGE_MS = 5 * 60_000;
+/** Kept numbers come at once; asking every provider takes longer. */
+const USAGE_KEPT_TIMEOUT_MS = 10_000;
+const USAGE_READ_TIMEOUT_MS = 30_000;
+/** The last failure of the usage page, so that a lasting one is reported once. */
+let usagePageProblem = "";
+/** How long the last numbers are good enough when the usage page is late. */
+const USAGE_KEEP_MS = 10 * 60_000;
+
+/** To say whether a provider is signed in, Cloudroom starts a program of that provider. */
+const READINESS_MAX_AGE_MS = 5 * 60_000;
+type ProviderStates = Awaited<ReturnType<RoomPluginApi["sdk"]["system"]["providerStates"]>>;
+/** What Cloudroom said last, and when. */
+type LastAnswers = { states?: { at: number; answer: ProviderStates }; usageAt?: number };
+const lastAnswers = new WeakMap<object, LastAnswers>();
+
+function lastAnswersOf(room: RoomPluginApi): LastAnswers {
+  let last = lastAnswers.get(room);
+  if (!last) lastAnswers.set(room, (last = {}));
+  return last;
+}
+
+/** Whether the owner is signed out of a provider, as far as Cloudroom has said. One that is missing is not known. */
+export function readSignedOut(room: RoomPluginApi): Map<string, boolean> {
+  const signedOut = new Map<string, boolean>();
+  for (const { providerId, status } of lastAnswersOf(room).states?.answer.providers ?? []) {
+    if (status !== "unknown") signedOut.set(providerId, status === "unauthenticated" || status === "expired");
+  }
+  for (const [providerId, { problem }] of modelListByProvider) {
+    if (problem === "sign_in") signedOut.set(providerId, true);
+  }
+  return signedOut;
+}
+
+/** Asks one provider now whether he is signed in to it. The next look of the watchdog starts what waited for it. */
+export async function askAboutSignIn(room: RoomPluginApi, db: CommandCenterDb, providerId: string): Promise<void> {
+  const { providers } = await room.sdk.system.providerStates({ providerId });
+  const last = lastAnswersOf(room);
+  const others = (last.states?.answer.providers ?? []).filter((p) => p.providerId !== providerId);
+  last.states = { at: last.states?.at ?? 0, answer: { providers: [...others, ...providers] } };
+  cachedTelemetry = null;
+  if (modelListByProvider.get(providerId)?.problem === "sign_in") {
+    await discoverAllProviderCatalogs(room, db, { providerId, force: true });
+  }
+}
+
 async function fetchProviderAccountsSafe(
   room: RoomPluginApi,
   providerId: MultiAccountProviderId,
@@ -404,6 +633,7 @@ export type CatalogModelInfo = {
   providerId: string;
   model: string;
   displayName?: string;
+  description?: string;
   isDefault: boolean;
   defaultReasoningEffort: string | null;
   supportedEfforts: string[];
@@ -414,12 +644,15 @@ export type CatalogModelInfo = {
   localOnly: boolean;
   isFreeUnlimited?: boolean;
   isCloudCreditsBilled?: boolean;
+  /** Missing in the built-in list, which is only a guess until the provider has answered. */
+  offer?: ModelOffer;
 };
 
 export type ProviderTelemetrySnapshot = {
   updatedAt: number;
+  /** Cloudroom itself listed its providers; true for an empty list as well. */
+  hostAnswered?: boolean;
   providers: ProviderHealthEntry[];
-  catalogByProvider: Map<string, CatalogModelInfo[]>;
   readyProviderIds: string[];
   recoveredProviderIds?: string[];
 };
@@ -433,6 +666,7 @@ export const STANDARD_PROVIDER_FALLBACK_ORDER: readonly string[] = [
   "acp-opencode",
 ];
 
+/** Stands in for a provider's list until its first answer. */
 export const BUILTIN_DEFAULT_MODELS: Record<string, readonly CatalogModelInfo[]> = {
   codex: [
     {
@@ -493,7 +727,7 @@ export const BUILTIN_DEFAULT_MODELS: Record<string, readonly CatalogModelInfo[]>
       supportedEfforts: ["low", "medium", "high", "max"],
       creditsPer1M: null,
       contextWindow: null,
-      tier: "standard",
+      tier: "frontier",
       isUncensored: false,
       localOnly: false,
     },
@@ -797,16 +1031,20 @@ export function normalizeQuotaWindows(
   for (const w of rawWindows) {
     if (!w || typeof w !== "object") continue;
     const obj = w as Record<string, unknown>;
+    // A chat reports most used-up windows without a number.
     const rawUsed =
-      typeof obj.usedPercent === "number"
-        ? obj.usedPercent
-        : typeof obj.used_percent === "number"
-          ? obj.used_percent
-          : null;
+      obj.status === "blocked"
+        ? 100
+        : typeof obj.usedPercent === "number"
+          ? obj.usedPercent
+          : typeof obj.used_percent === "number"
+            ? obj.used_percent
+            : null;
     if (rawUsed === null || !Number.isFinite(rawUsed)) continue;
     const usedPercent = Math.max(0, Math.min(100, Math.round(rawUsed)));
     const remainingPct = Math.max(0, 100 - usedPercent);
     const label = String(obj.label ?? obj.name ?? "Quota").trim().slice(0, 60) || "Quota";
+    const model = typeof obj.model === "string" ? obj.model.trim().slice(0, 60) : "";
     const resetsAtMs = parseResetMs(obj.resetsAtMs ?? obj.resetsAt ?? obj.resets_at);
     const windowDurationMs =
       typeof obj.windowDurationMs === "number" && Number.isFinite(obj.windowDurationMs) && obj.windowDurationMs > 0
@@ -819,6 +1057,7 @@ export function normalizeQuotaWindows(
     const daysLeft = hoursLeft !== null ? Math.round((hoursLeft / 24) * 10) / 10 : null;
     out.push({
       label,
+      ...(model ? { model } : {}),
       usedPercent,
       remainingPct,
       resetsAtMs,
@@ -830,8 +1069,92 @@ export function normalizeQuotaWindows(
   return out;
 }
 
+const isUsedUp = (w: ProviderWindowQuota, now: number) =>
+  w.usedPercent >= 98 && (w.resetsAtMs === null || w.resetsAtMs > now);
+
+/** What Cloudroom passes on when the provider of a chat reports its limits. */
+export type RateLimitReport =
+  PluginThreadEventPayloads["experimental_provider.rateLimits"]["rateLimits"];
+
+/** The numbers of the login that chats start on now: its account's, else the provider's own. */
+export function windowsInUse(h: ProviderHealthEntry | undefined): ProviderWindowQuota[] {
+  const own = h?.accounts?.find((a) => a.inUse)?.windows ?? [];
+  return own.length > 0 ? own : h?.windows ?? [];
+}
+
+/** Both places that keep those numbers, for a write to the provider's row. */
+export function withWindowsInUse(
+  h: ProviderHealthEntry | undefined,
+  windows: ProviderWindowQuota[],
+): { windows: ProviderWindowQuota[]; accounts: ProviderAccountQuota[] } {
+  return {
+    windows,
+    accounts: (h?.accounts ?? []).map((a) => (a.inUse ? { ...a, windows } : a)),
+  };
+}
+
+/**
+ * What a chat's report says about its provider. It names only the windows its turn touched, so the
+ * others stay known until their reset. When only a model family has run out, the provider itself is
+ * not blocked: the family's window says until when its models wait.
+ */
+export function readRateLimitReport(
+  known: readonly ProviderWindowQuota[],
+  report: RateLimitReport,
+  reportedAtMs: number,
+): { windows: ProviderWindowQuota[]; status: ProviderHealthStatus; blockedUntilMs: number | null } {
+  const now = reportedAtMs;
+  const windows = new Map(
+    known.filter((w) => w.resetsAtMs === null || w.resetsAtMs > now).map((w) => [windowKey(w), w]),
+  );
+  const blocking: ProviderWindowQuota[] = [];
+  for (const raw of report.windows) {
+    const [w] = normalizeQuotaWindows([{ ...raw, usedPercent: raw.usedPercent ?? 0 }], now);
+    if (!w) continue;
+    const key = windowKey(w);
+    if (raw.status === "blocked") blocking.push(w);
+    if (raw.status === "blocked" || raw.usedPercent !== undefined) {
+      windows.set(key, { ...w, reportedAtMs });
+    } else if (raw.status !== "unknown" && (windows.get(key)?.usedPercent ?? 0) >= 98) {
+      // Open again, without a number: what was known is out of date.
+      windows.delete(key);
+    }
+  }
+  const ofProvider = blocking.filter((w) => EXTRA_BUDGET.test(w.label) || windowFamily(w) === null);
+  return {
+    windows: [...windows.values()],
+    status:
+      report.status === "blocked" && blocking.length > 0 && ofProvider.length === 0
+        ? "allowed"
+        : report.status,
+    blockedUntilMs: Math.max(0, ...ofProvider.map((w) => w.resetsAtMs ?? 0)) || null,
+  };
+}
+
+/**
+ * Cloudroom's own numbers never show some family limits that a chat has reported ("Weekly Opus
+ * limit"). Such a limit stays until its reset, or until newer numbers name the same quota.
+ */
+function keepReportedFamilyLimits(
+  measured: readonly ProviderWindowQuota[],
+  known: readonly ProviderWindowQuota[] | undefined,
+  measuredAt: (w: ProviderWindowQuota) => number,
+  now: number,
+): ProviderWindowQuota[] {
+  const kept = (known ?? []).filter(
+    (w) =>
+      w.reportedAtMs !== undefined &&
+      w.resetsAtMs !== null &&
+      isUsedUp(w, now) &&
+      !windowCountsFor(w) &&
+      !measured.some((m) => windowKey(m) === windowKey(w) && measuredAt(m) >= w.reportedAtMs!),
+  );
+  const keptKeys = new Set(kept.map(windowKey));
+  return [...measured.filter((m) => !keptKeys.has(windowKey(m))), ...kept];
+}
+
 export function computeProviderPacing(
-  windows: readonly ProviderWindowQuota[],
+  storedWindows: readonly ProviderWindowQuota[],
   status: ProviderHealthStatus,
   cooldownResetsAtMs: number | null,
   policy: SmartHarnessPolicy,
@@ -849,6 +1172,8 @@ export function computeProviderPacing(
 } {
   const activeCooldown =
     status === "blocked" && (cooldownResetsAtMs === null || cooldownResetsAtMs > now);
+  // A window whose reset has passed is refilled: its stored percentage says nothing any more.
+  const windows = storedWindows.filter((w) => w.resetsAtMs === null || w.resetsAtMs > now);
 
   const limitingWindow =
     windows.length > 0
@@ -876,12 +1201,14 @@ export function computeProviderPacing(
   const remainingPct =
     primaryWindow?.remainingPct ??
     (usedPercent !== null ? Math.max(0, 100 - usedPercent) : null);
+  // Blocked until the last thing that blocks it is over: the cooldown and every full window.
   const resetsAtMs =
-    activeCooldown && cooldownResetsAtMs !== null
-      ? cooldownResetsAtMs
-      : blockedByQuota && limitingWindow?.resetsAtMs
-        ? limitingWindow.resetsAtMs
-        : primaryWindow?.resetsAtMs ?? cooldownResetsAtMs ?? null;
+    activeCooldown || blockedByQuota
+      ? Math.max(
+          activeCooldown ? cooldownResetsAtMs ?? 0 : 0,
+          ...windows.filter((w) => w.usedPercent >= 98).map((w) => w.resetsAtMs ?? 0),
+        ) || null
+      : primaryWindow?.resetsAtMs ?? cooldownResetsAtMs ?? null;
   const hoursLeft =
     resetsAtMs !== null && resetsAtMs > now
       ? Math.round(((resetsAtMs - now) / 3_600_000) * 10) / 10
@@ -1010,6 +1337,56 @@ export function computeProviderPacing(
   };
 }
 
+/** The windows that count for one of Antigravity's two separate quotas (Gemini 1P, Claude 3P). */
+function antigravityBucketWindows(
+  windows: readonly ProviderWindowQuota[],
+  bucket: "1p" | "3p",
+): ProviderWindowQuota[] {
+  if (bucket === "1p") return windows.filter((w) => !isAntigravity3pWindow(w.label));
+  const isShort = (w: ProviderWindowQuota) =>
+    w.windowDurationMs !== null && w.windowDurationMs <= 6 * 3_600_000;
+  const own = windows.filter((w) => isAntigravity3pWindow(w.label));
+  // Without five hours of their own, the Claude models are judged by Google's as well.
+  return own.some(isShort) ? own : windows.filter((w) => own.includes(w) || isShort(w));
+}
+
+/** The windows that decide whether a provider can work at all, for Antigravity those of its freer quota. */
+function decidingWindows(
+  providerId: string,
+  windows: readonly ProviderWindowQuota[],
+  now: number,
+): ProviderWindowQuota[] {
+  if (providerId !== "acp-antigravity" || !windows.some((w) => isAntigravity3pWindow(w.label))) {
+    return windows.filter((w) => windowCountsFor(w));
+  }
+  const out = (list: readonly ProviderWindowQuota[]) => list.some((w) => isUsedUp(w, now));
+  const gemini = antigravityBucketWindows(windows, "1p");
+  const claude = antigravityBucketWindows(windows, "3p");
+  return out(gemini) && !out(claude) ? claude : gemini;
+}
+
+/**
+ * When quota that is known to be used up comes back, for `model` or without one for the provider as
+ * a whole; null when no full window has a future reset.
+ */
+export function knownQuotaResetAt(
+  providerId: string,
+  windows: readonly ProviderWindowQuota[],
+  now = Date.now(),
+  model?: string | null,
+): number | null {
+  const latestReset = (list: readonly ProviderWindowQuota[]): number =>
+    Math.max(0, ...list.filter((w) => isUsedUp(w, now)).map((w) => w.resetsAtMs ?? 0));
+  if (providerId === "acp-antigravity" && windows.some((w) => isAntigravity3pWindow(w.label))) {
+    // Two separate quotas: the provider is out only while both are, and returns with the first.
+    const p1 = latestReset(antigravityBucketWindows(windows, "1p"));
+    const p3 = latestReset(antigravityBucketWindows(windows, "3p"));
+    if (model) return (isAntigravity3pModel(model) ? p3 : p1) || null;
+    return p1 && p3 ? Math.min(p1, p3) : null;
+  }
+  return latestReset(windows.filter((w) => windowCountsFor(w, model))) || null;
+}
+
 export function computeAntigravityBucketPacing(
   windows: readonly ProviderWindowQuota[],
   baseStatus: ProviderHealthStatus,
@@ -1020,15 +1397,7 @@ export function computeAntigravityBucketPacing(
 ) {
   const has3p = windows.some((w) => isAntigravity3pWindow(w.label));
   const bucketWindows =
-    bucket === "1p"
-      ? windows.filter((w) => !isAntigravity3pWindow(w.label))
-      : has3p
-        ? windows.filter(
-            (w) =>
-              isAntigravity3pWindow(w.label) ||
-              (w.windowDurationMs !== null && w.windowDurationMs <= 6 * 3_600_000),
-          )
-        : windows;
+    bucket === "3p" && !has3p ? windows : antigravityBucketWindows(windows, bucket);
   const bucketCd = getActiveAntigravityBucketCooldown(bucket, now);
   const effectiveCd =
     bucketCd && cooldownResetsAtMs && cooldownResetsAtMs > now
@@ -1074,14 +1443,20 @@ export function computeEffectiveProviderPacing(
     }
     if (p1Blocked && p3Blocked) {
       return {
-        ...p1,
+        ...((p3.resetsAtMs ?? Infinity) < (p1.resetsAtMs ?? Infinity) ? p3 : p1),
         effectiveStatus: "blocked" as ProviderHealthStatus,
         pacingRegime: "blocked" as ProviderPacingRegime,
       };
     }
     return p1;
   }
-  return computeProviderPacing(windows, status, cooldownResetsAtMs, policy, now);
+  return computeProviderPacing(
+    decidingWindows(providerId, windows, now),
+    status,
+    cooldownResetsAtMs,
+    policy,
+    now,
+  );
 }
 
 export function classifyModelTier(
@@ -1097,125 +1472,331 @@ export function classifyModelTier(
   const m = model.toLowerCase();
   if (/big-pickle|nemotron-3\.5-super|deepseek-v4\.1-flash-free/.test(m)) return "frontier";
   if (/muse-ember/.test(m)) return "standard";
-  if (/flash|mini|haiku|luna|hydrogen|helium|6\.1-sol|5\.6/.test(m)) return "economy";
-  if (/opus|astra|neon|pro-orchestrator|glm-5-4|glm-5\.4|kimi-k3-1-pro|kimi-k3\.1-pro|abliterated/.test(m)) {
+  // "mini" counts only as a word of its own: "gemini" is not a small model.
+  if (/flash|(?<![a-z])mini(?![a-z])|haiku|luna|hydrogen|helium|6\.1-sol|5\.6/.test(m)) return "economy";
+  if (/fable|opus|astra|neon|pro-orchestrator|glm-5-4|glm-5\.4|kimi-k3-1-pro|kimi-k3\.1-pro|abliterated/.test(m)) {
     return "frontier";
   }
   if (providerId === "codex" && /6\.2-sol|6\.1-terra/.test(m)) return "standard";
-  if (/sonnet|carbon|terra|fable|glm-5-3/.test(m)) return "standard";
+  if (/sonnet|carbon|terra|glm-5-3/.test(m)) return "standard";
   return "standard";
 }
 
-export function inferSupportedEfforts(
-  providerId: string,
-  model: string,
-  defaultEffort?: string | null,
-): string[] {
-  const pid = providerId.toLowerCase();
-  const m = model.toLowerCase();
-  if (pid === "codex") return ["low", "medium", "high", "xhigh"];
-  if (pid === "claude-code") return ["low", "medium", "high", "max"];
-  if (pid === "acp-antigravity") {
-    if (/orchestrator/.test(m)) return defaultEffort ? [defaultEffort] : ["high"];
-    return ["low", "medium", "high"];
-  }
-  if (pid === "acp-opencode") {
-    return defaultEffort ? [defaultEffort] : ["low", "medium", "high"];
-  }
-  if (pid === "cloudroom-agent" || pid === "uncensored") {
-    return defaultEffort ? [defaultEffort] : [];
-  }
-  return defaultEffort ? [defaultEffort] : ["low", "medium", "high"];
+type ProviderModelsAnswer = Awaited<
+  ReturnType<RoomPluginApi["sdk"]["providers"]["models"]>
+>;
+
+/** The one entry of an agent that does not tell its models. */
+const PLACEHOLDER_MODEL = "acp-default";
+const MAX_MODEL_ID_LENGTH = 160;
+
+function toModelListProblem(
+  error: NonNullable<ProviderModelsAnswer["modelLoadError"]>,
+): ModelListProblem {
+  if (error.hostUnavailable) return "offline";
+  if (error.updateHint) return "outdated";
+  if (error.code === "provider_unavailable") return "unavailable";
+  if (error.code === "missing_executable") return "not_installed";
+  if (error.code === "auth_required") return "sign_in";
+  return error.code === "timeout" ? "timeout" : "unreadable";
 }
 
-function parseCatalogFromSdk(raw: unknown): Map<string, CatalogModelInfo[]> {
-  const map = new Map<string, CatalogModelInfo[]>();
-  const addEntry = (providerId: string, entry: Record<string, unknown>) => {
-    const model = String(entry.id ?? entry.model ?? entry.slug ?? "").trim();
-    if (!providerId || !model) return;
-    const mi =
-      entry.modelInfo && typeof entry.modelInfo === "object"
-        ? (entry.modelInfo as Record<string, unknown>)
-        : null;
-    const creditsRaw =
-      mi?.creditsPer1M && typeof mi.creditsPer1M === "object"
-        ? (mi.creditsPer1M as Record<string, unknown>)
-        : null;
-    const creditsPer1M =
-      creditsRaw &&
-      typeof creditsRaw.input === "number" &&
-      typeof creditsRaw.output === "number"
-        ? { input: creditsRaw.input, output: creditsRaw.output }
-        : null;
-    const defaultReasoningEffort =
-      typeof entry.defaultReasoningEffort === "string" && entry.defaultReasoningEffort.trim()
-        ? entry.defaultReasoningEffort.trim()
-        : null;
-    const explicitEfforts = Array.isArray(entry.reasoningEfforts ?? entry.supportedReasoningEfforts)
-      ? ((entry.reasoningEfforts ?? entry.supportedReasoningEfforts) as unknown[])
-          .map((e) => (typeof e === "string" ? e.trim() : typeof (e as { id?: string })?.id === "string" ? (e as { id: string }).id.trim() : ""))
-          .filter(Boolean)
-      : [];
-    const list = map.get(providerId) ?? [];
-    if (list.some((x) => x.model === model)) return;
-    const displayName = typeof entry.displayName === "string" ? entry.displayName : undefined;
-    const description = typeof entry.description === "string" ? entry.description : undefined;
-    const billed = isCloudCreditsBilledModel(providerId, model, creditsPer1M);
-    const freeUnlimited = isFreeUnlimitedModel(providerId, model, displayName, description, creditsPer1M);
-    list.push({
-      providerId,
-      model,
-      displayName,
-      isDefault: Boolean(entry.isDefault),
-      defaultReasoningEffort,
-      supportedEfforts:
-        explicitEfforts.length > 0
-          ? explicitEfforts
-          : inferSupportedEfforts(providerId, model, defaultReasoningEffort),
-      creditsPer1M,
-      contextWindow:
-        typeof entry.contextWindow === "number"
-          ? entry.contextWindow
-          : typeof mi?.contextWindow === "number"
-            ? mi.contextWindow
-            : null,
-      tier: classifyModelTier(providerId, model, creditsPer1M),
-      isUncensored: providerId === "uncensored" || /uncensored|abliterated/i.test(model),
-      localOnly: Boolean(entry.localOnly),
-      isFreeUnlimited: freeUnlimited,
-      isCloudCreditsBilled: billed,
-    });
-    map.set(providerId, list);
+function toCatalogModel(
+  providerId: string,
+  m: ProviderModelsAnswer["models"][number],
+  offer: ModelOffer,
+): CatalogModelInfo {
+  const price = m.modelInfo?.creditsPer1M;
+  const creditsPer1M = price ? { input: price.input, output: price.output } : null;
+  const displayName = m.displayName.trim().slice(0, 160) || m.model;
+  const description = m.description.trim().slice(0, 240);
+  return {
+    providerId,
+    model: m.model,
+    displayName,
+    description,
+    isDefault: m.isDefault,
+    defaultReasoningEffort: m.defaultReasoningEffort,
+    supportedEfforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+    creditsPer1M,
+    contextWindow: m.modelInfo?.contextWindow ?? null,
+    tier: classifyModelTier(providerId, m.model, creditsPer1M),
+    isUncensored: isUncensoredModel(providerId, m.model),
+    localOnly: m.localOnly === true,
+    isFreeUnlimited: isFreeUnlimitedModel(providerId, m.model, displayName, description, creditsPer1M),
+    isCloudCreditsBilled: isCloudCreditsBilledModel(providerId, m.model, creditsPer1M),
+    offer,
+  };
+}
+
+/** What Cloudroom's answer says about this provider; `models` is empty when it says nothing. */
+function readProviderModels(
+  providerId: string,
+  answer: ProviderModelsAnswer,
+): Omit<ProviderModelList, "updatedAt"> {
+  if (!answer?.providers) return { models: [], complete: false, problem: "unreadable" };
+  // Asked for a provider it does not know, Cloudroom answers with the models of another one.
+  if (!answer.providers.some((p) => p.id === providerId)) {
+    return { models: [], complete: false, problem: "unavailable" };
+  }
+  const error = answer.modelLoadError;
+  // While the computer is unknown only the models are listed that the owner typed in ("private").
+  const fromProvider = answer.models.filter((m) => !m.private);
+  const readable = (m: { model: string }) => m.model.length <= MAX_MODEL_ID_LENGTH;
+  return {
+    models:
+      fromProvider.length === 0
+        ? []
+        : [
+            ...answer.models
+              .filter(readable)
+              // With an error these are Cloudroom's own stand-ins, not the provider's answer.
+              .map((m) => toCatalogModel(providerId, m, error ? "unconfirmed" : "offered")),
+            ...answer.selectedOnlyModels
+              .filter(readable)
+              .map((m) => toCatalogModel(providerId, m, "existing_only")),
+          ],
+    complete: !error && fromProvider.some((m) => m.model !== PLACEHOLDER_MODEL),
+    problem: error ? toModelListProblem(error) : fromProvider.length === 0 ? "unreadable" : null,
+  };
+}
+
+function rememberProviderModels(
+  providerId: string,
+  read: Omit<ProviderModelList, "updatedAt">,
+  askedAt: number,
+): void {
+  const prev = modelListByProvider.get(providerId);
+  if (prev && prev.updatedAt > askedAt) return;
+  // The last list that the provider gave itself stands until it gives another one.
+  const kept = prev?.complete || read.models.length === 0 ? prev : undefined;
+  const { models, complete } = read.complete || !kept ? read : kept;
+  const isKnown =
+    prev?.complete === complete &&
+    prev.models.length === models.length &&
+    prev.models.every((m, i) => m.model === models[i]!.model);
+  if (!isKnown) modelListsVersion += 1;
+  modelListByProvider.set(providerId, { models, complete, problem: read.problem, updatedAt: askedAt });
+}
+
+function toCatalogModelItem(m: CatalogModelInfo): ProviderCatalogModelItem {
+  const billed =
+    m.isCloudCreditsBilled ??
+    isCloudCreditsBilledModel(m.providerId, m.model, m.creditsPer1M);
+  const freeUnlimited =
+    m.isFreeUnlimited ??
+    isFreeUnlimitedModel(m.providerId, m.model, m.displayName, m.description, m.creditsPer1M);
+  return {
+    providerId: m.providerId,
+    model: m.model,
+    displayName: m.displayName || m.model,
+    description: m.description ?? "",
+    isDefault: m.isDefault,
+    defaultReasoningEffort: m.defaultReasoningEffort,
+    supportedEfforts: [...m.supportedEfforts],
+    creditsPer1M: m.creditsPer1M ? { ...m.creditsPer1M } : null,
+    contextWindow: m.contextWindow,
+    tier: m.tier,
+    isUncensored: m.isUncensored,
+    localOnly: m.localOnly,
+    isFreeUnlimited: freeUnlimited,
+    isCloudCreditsBilled: billed,
+    offer: m.offer ?? "unconfirmed",
+  };
+}
+
+export async function discoverAllProviderCatalogs(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  opts?: {
+    force?: boolean;
+    providerId?: string;
+    restartDiscovery?: boolean;
+    /** Nobody is looking: ask rarely, and only the providers that work may go to. */
+    background?: boolean;
+    /** Only the lists read before; asks no provider. */
+    known?: boolean;
+  },
+): Promise<{
+  updatedAt: number;
+  providers: ProviderCatalogGroup[];
+}> {
+  const now = Date.now();
+  const healthList = db.listProviderHealth();
+  const healthMap = new Map(healthList.map((h) => [h.providerId, h]));
+  const policy = db.getSmartHarnessPolicy();
+  const ctrl = db.getUnifiedModelControllerState();
+  const hiddenSet = new Set(ctrl.hiddenCloudroomProviderIds ?? []);
+
+  // Gather every known provider in deterministic order.
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  const displayNames = new Map<string, string>();
+  const pushPid = (pidRaw: unknown, nameRaw?: unknown) => {
+    const pid = typeof pidRaw === "string" ? pidRaw.trim() : "";
+    if (!pid) return;
+    if (typeof nameRaw === "string" && nameRaw.trim()) {
+      displayNames.set(pid, nameRaw.trim().slice(0, 120));
+    }
+    if (!seen.has(pid)) {
+      seen.add(pid);
+      orderedIds.push(pid);
+    }
   };
 
-  if (!raw || typeof raw !== "object") return map;
-  const obj = raw as Record<string, unknown>;
-  if (Array.isArray(obj.providers)) {
-    for (const p of obj.providers) {
-      if (!p || typeof p !== "object") continue;
-      const po = p as Record<string, unknown>;
-      const pid = String(po.providerId ?? po.id ?? "").trim();
-      const models = Array.isArray(po.models) ? po.models : [];
-      for (const m of models) {
-        if (m && typeof m === "object") addEntry(pid, m as Record<string, unknown>);
+  // Prefer live providers.list() ordering first.
+  if (typeof room.sdk?.providers?.list === "function") {
+    try {
+      const listRes = await withTimeout(room.sdk.providers.list(), 4000);
+      const list = Array.isArray(listRes)
+        ? listRes
+        : Array.isArray((listRes as { providers?: unknown[] })?.providers)
+          ? (listRes as { providers: Array<Record<string, unknown>> }).providers
+          : [];
+      for (const p of list) {
+        const po = p as Record<string, unknown>;
+        pushPid(po.providerId ?? po.id, po.displayName ?? po.name);
       }
-    }
-  } else if (Array.isArray(obj.models)) {
-    for (const m of obj.models) {
-      if (!m || typeof m !== "object") continue;
-      const mo = m as Record<string, unknown>;
-      const pid = String(mo.providerId ?? "").trim();
-      if (pid) addEntry(pid, mo);
-    }
-  } else {
-    for (const [pid, val] of Object.entries(obj)) {
-      if (!Array.isArray(val)) continue;
-      for (const m of val) {
-        if (m && typeof m === "object") addEntry(pid, m as Record<string, unknown>);
-      }
+    } catch {
+      // Non-fatal; fall back to providerStates & DB health rows.
     }
   }
-  return map;
+  for (const h of healthList) {
+    pushPid(h.providerId, h.displayName);
+  }
+  for (const pid of Object.keys(BUILTIN_DEFAULT_MODELS)) {
+    pushPid(pid);
+  }
+  for (const e of [...policy.autoModelPlan, ...policy.uncensoredModelPlan]) {
+    pushPid(e.providerId);
+  }
+
+  const targetIds = opts?.providerId
+    ? [opts.providerId.trim()].filter(Boolean)
+    : orderedIds;
+
+  const planned = new Set([...policy.autoModelPlan, ...policy.uncensoredModelPlan].map((e) => e.providerId));
+  const isStale = (pid: string): boolean => {
+    if (opts?.force || opts?.restartDiscovery) return true;
+    const entry = modelListByProvider.get(pid);
+    if (!entry) return true;
+    // A list that the owner's own models are on is asked for again soon when it could not be read.
+    const rarely = opts?.background && !(entry.problem && planned.has(pid));
+    return now - entry.updatedAt > (rarely ? CATALOG_BACKGROUND_TTL_MS : CATALOG_CACHE_TTL_MS);
+  };
+  const isInUse = (pid: string): boolean => {
+    if (planned.has(pid) || pid === "cloudroom-agent") return true;
+    return healthMap.get(pid)?.enabledInCloudroom !== false && !hiddenSet.has(pid);
+  };
+
+  const toFetch = opts?.known
+    ? []
+    : opts?.providerId
+      ? targetIds
+      : orderedIds.filter((pid) => {
+          const h = healthMap.get(pid);
+          if (h?.ready === false) return false;
+          if (opts?.background && !opts.force && !isInUse(pid)) return false;
+          return isStale(pid);
+        });
+
+  const canCallModels = typeof room.sdk?.providers?.models === "function";
+  if (canCallModels && toFetch.length > 0) {
+    const askProvider = async (providerId: string): Promise<ProviderModelsAnswer> => {
+      if (opts?.restartDiscovery && opts.providerId === providerId) {
+        try {
+          return await withTimeout(room.sdk.providers.restartModelDiscovery({ providerId }), 8000);
+        } catch {
+          // Not every provider can start its search again; the normal question remains.
+        }
+      }
+      return room.sdk.providers.models({ providerId });
+    };
+    const fetchOne = async (pid: string) => {
+      const known = modelListByProvider.get(pid)?.problem;
+      const remember = (answer: ProviderModelsAnswer) =>
+        rememberProviderModels(pid, readProviderModels(pid, answer), now);
+      const answer = askProvider(pid);
+      let detail: unknown;
+      try {
+        const res = await withTimeout(answer, opts?.restartDiscovery ? 14_000 : 6000);
+        remember(res);
+        detail = res?.modelLoadError?.detail ?? res?.modelLoadError?.code;
+      } catch (err) {
+        detail = err;
+        const problem = /time(d )?out/i.test(String(err)) ? "timeout" : "unreadable";
+        rememberProviderModels(pid, { models: [], complete: false, problem }, now);
+        // An answer that comes later still counts.
+        void answer.then(remember).catch(() => undefined);
+      }
+      const problem = modelListByProvider.get(pid)?.problem;
+      if (problem && problem !== known) {
+        // Only a list that the owner's plan needs is worth a warning.
+        const isNeeded = planned.size > 0 ? planned.has(pid) : isInUse(pid);
+        room.log?.[isNeeded ? "warn" : "info"]?.(
+          `Model list of ${pid} not read (${problem}): ${redactSensitiveText(String(detail ?? "no list")).slice(0, 200)}`,
+        );
+      }
+    };
+    // Four at a time, and a provider that does not answer holds up nobody but itself.
+    const waiting = [...toFetch];
+    const askNext = async (): Promise<void> => {
+      for (let pid = waiting.shift(); pid !== undefined; pid = waiting.shift()) await fetchOne(pid);
+    };
+    await Promise.all(Array.from({ length: 4 }, askNext));
+    if (!opts?.providerId) catalogLastFullSyncAt = now;
+  }
+
+  const groups: ProviderCatalogGroup[] = [];
+  for (const pid of orderedIds) {
+    const h = healthMap.get(pid);
+    const chosen = new Set(
+      [...policy.autoModelPlan, ...policy.uncensoredModelPlan]
+        .filter((e) => e.providerId === pid)
+        .map((e) => e.model),
+    );
+    const listed = getCatalogModelsForProvider(pid).filter(
+      (m) => m.offer !== "existing_only" || chosen.has(m.model),
+    );
+    // A list that is too long for the settings never loses a model of the owner's own lists.
+    let others = MAX_CATALOG_MODELS - listed.filter((m) => chosen.has(m.model)).length;
+    const enabledInCloudroom = h
+      ? h.enabledInCloudroom !== false
+      : ctrl.cloudroomConfigSynced
+        ? !hiddenSet.has(pid)
+        : true;
+    const ready = h ? h.ready !== false : true;
+    groups.push({
+      providerId: pid,
+      displayName: displayNames.get(pid) || h?.displayName || pid,
+      ready,
+      enabledInCloudroom,
+      pickerOrder: h?.pickerOrder ?? null,
+      status: h?.status ?? "unknown",
+      remainingPct: h?.remainingPct ?? null,
+      hoursLeft: h?.hoursLeft ?? null,
+      daysLeft: h?.daysLeft ?? null,
+      pacingRegime: h?.pacingRegime ?? "unknown",
+      loadError: modelListByProvider.get(pid)?.problem ?? null,
+      models: listed.filter((m) => chosen.has(m.model) || others-- > 0).map(toCatalogModelItem),
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.enabledInCloudroom !== b.enabledInCloudroom) {
+      return a.enabledInCloudroom ? -1 : 1;
+    }
+    const pa = a.pickerOrder ?? 999;
+    const pb = b.pickerOrder ?? 999;
+    if (pa !== pb) return pa - pb;
+    if (a.ready !== b.ready) return a.ready ? -1 : 1;
+    return a.displayName.localeCompare(b.displayName);
+  });
+
+  return {
+    updatedAt: catalogLastFullSyncAt || now,
+    providers: groups,
+  };
 }
 
 export function emitRedeemSurplusBannerIfNeeded(
@@ -1225,21 +1806,21 @@ export function emitRedeemSurplusBannerIfNeeded(
 ): void {
   const policy = db.getSmartHarnessPolicy();
   if (!policy.notifyOnUncensoredAndRedeem) return;
-  if (entry.pacingRegime !== "redeem_surplus") return;
-  const cycleKey = `${entry.resetsAtMs ?? "none"}`;
+  const { resetsAtMs, remainingPct } = entry;
+  if (entry.pacingRegime !== "redeem_surplus" || !resetsAtMs || typeof remainingPct !== "number") return;
+  const cycleKey = `${resetsAtMs}`;
   if (notifiedRedeemCycles.get(entry.providerId) === cycleKey) return;
   notifiedRedeemCycles.set(entry.providerId, cycleKey);
 
-  const label = entry.displayName || entry.providerId;
-  const hrs = entry.hoursLeft !== null && entry.hoursLeft !== undefined ? Math.max(1, Math.round(entry.hoursLeft)) : null;
-  const rem = entry.remainingPct !== null && entry.remainingPct !== undefined ? Math.round(entry.remainingPct) : null;
-  const ar = db.getLocale() === "ar";
-  const title = ar
-    ? `استثمار فائض الرصيد — ${label}`
-    : `Surplus credit redemption — ${label}`;
-  const reason = ar
-    ? `متبقٍ ${hrs ?? "?"} ساعة و${rem ?? "?"}% من الرصيد — تم رفع مستوى الوكلاء تلقائيًا للاستفادة قبل التجديد.`
-    : `${hrs ?? "?"}h and ${rem ?? "?"}% remaining — auto-upgraded agents to redeem expiring quota.`;
+  const name = isolated(entry.displayName || entry.providerId);
+  const left = Math.round(remainingPct);
+  const now = Date.now();
+  const say = sayInBoardLanguage(db);
+  const title = say(`تتجدد حصة ${name} قريباً`, `The allowance of ${name} renews soon`);
+  const reason = say(
+    `بقي منها ${left}% حتى ${ownerTime(resetsAtMs, now, "ar")}، فتعمل فرقك إلى ذلك الوقت بنماذج أقوى.`,
+    `${left}% of it is left until ${ownerTime(resetsAtMs, now, "en")}. Until then your teams use stronger models.`,
+  );
 
   db.logActivity({
     projectId: null,
@@ -1249,7 +1830,8 @@ export function emitRedeemSurplusBannerIfNeeded(
     summary: reason,
   });
   try {
-    room.realtime.publish("owner-attention", {
+    sendScreenNotice(room, {
+      key: null,
       kind: "harness",
       projectId: null,
       projectName: "Command Center",
@@ -1267,11 +1849,12 @@ export function recomputeProviderPacingInDb(db: CommandCenterDb): void {
   const policy = db.getSmartHarnessPolicy();
   const now = Date.now();
   for (const h of db.listProviderHealth()) {
+    const blockedUntil = db.providerBlockedUntil(h.providerId, now);
     const pacing = computeEffectiveProviderPacing(
       h.providerId,
       h.windows ?? [],
-      h.status,
-      h.resetsAtMs,
+      h.status === "blocked" && blockedUntil === null ? "unknown" : h.status,
+      blockedUntil ?? h.resetsAtMs,
       policy,
       now,
     );
@@ -1282,9 +1865,8 @@ export function recomputeProviderPacingInDb(db: CommandCenterDb): void {
           : acc.usable
             ? "allowed"
             : "blocked";
-      const ap = computeEffectiveProviderPacing(
-        h.providerId,
-        acc.windows ?? [],
+      const ap = computeProviderPacing(
+        decidingWindows(h.providerId, acc.windows ?? [], now),
         baseAccStatus,
         acc.limitedUntilMs,
         policy,
@@ -1370,12 +1952,22 @@ export async function refreshProviderTelemetry(
         creditsRemaining: number | null;
         creditsLimit: number | null;
         source: string;
+        /** 0 for numbers that may have been kept from an earlier reading. */
+        measuredAt: number;
       }
     >();
 
+    const last = lastAnswersOf(room);
     // Source 1: Ready provider states
+    let hostAnswered = false;
     try {
-      const statesRes = await room.sdk?.system?.providerStates?.();
+      const kept = opts?.force ? undefined : last.states;
+      const isKeptGood = kept && now >= kept.at && now - kept.at < READINESS_MAX_AGE_MS;
+      const statesRes = isKeptGood ? kept.answer : await room.sdk?.system?.providerStates?.();
+      if (!isKeptGood) {
+        last.states = statesRes?.providers?.length ? { at: now, answer: statesRes } : undefined;
+      }
+      hostAnswered = Array.isArray(statesRes?.providers);
       const providers = Array.isArray(statesRes?.providers) ? statesRes.providers : [];
       for (const p of providers) {
         if (!p?.providerId) continue;
@@ -1409,9 +2001,11 @@ export async function refreshProviderTelemetry(
           const pid = String(po.providerId ?? po.id ?? "").trim();
           if (!pid) continue;
           const st = String(po.status ?? "ready").toLowerCase();
+          hostAnswered = true;
           readyMap.set(pid, {
             displayName: String(po.displayName ?? po.name ?? pid),
-            ready: st !== "missing" && st !== "unavailable" && st !== "error",
+            ready:
+              po.available !== false && st !== "missing" && st !== "unavailable" && st !== "error",
           });
         }
       } catch {
@@ -1419,107 +2013,82 @@ export async function refreshProviderTelemetry(
       }
     }
 
-    // Source 2: Model catalog
-    let catalogByProvider = new Map<string, CatalogModelInfo[]>();
+    // Source 2: Model catalog (per-provider live discovery with bounded concurrency)
     try {
-      const modelsRes = await room.sdk?.providers?.models?.();
-      catalogByProvider = parseCatalogFromSdk(modelsRes);
+      await discoverAllProviderCatalogs(room, db, { force: Boolean(opts?.force), background: true });
     } catch {
       // Use built-in catalog fallback cleanly.
     }
 
-    // Source 3a: provider-usage RPC (preferred rich source)
+    const addUsage = (
+      pid: string,
+      usage: ProviderUsage | null | undefined,
+      source: string,
+      measuredAt: number,
+    ): void => {
+      if (usage?.status !== "ok" || usageByProvider.has(pid)) return;
+      const windows = normalizeQuotaWindows(usage.windows, now);
+      if (windows.length === 0 && !usage.credits) return;
+      const used = Math.max(0, ...decidingWindows(pid, windows, now).map((w) => w.usedPercent));
+      usageByProvider.set(pid, {
+        windows,
+        status: used >= 98 ? "blocked" : used >= 80 ? "warning" : "allowed",
+        reason: "",
+        creditsRemaining: null,
+        creditsLimit: null,
+        source,
+        measuredAt,
+      });
+    };
+
+    // Source 3a: Cloudroom's own usage page, for the computer that Cloudroom runs on. It answers
+    // with kept numbers and renews old ones by itself, unless it is told to read now.
+    let isLateOnce = false;
     try {
-      const rpcRes = (await room.sdk?.plugins?.callRpc?.({
-        pluginId: "provider-usage",
-        method: "getUsage",
-        input: {},
-        outputSchema: providerUsageOutputSchema,
-      })) as {
-        machines?: Array<{
-          primary?: boolean;
-          providers?: Array<{
-            providerId?: string;
-            usage?: {
-              status?: string;
-              windows?: unknown[];
-              credits?: { remaining?: number; limit?: number } | null;
-              error?: string;
-            };
-          }>;
-        }>;
-      } | null;
-      const machines = Array.isArray(rpcRes?.machines) ? rpcRes!.machines : [];
-      const machine = machines.find((m) => m.primary) ?? machines[0];
-      const provList = Array.isArray(machine?.providers) ? machine!.providers : [];
-      for (const entry of provList) {
-        const pid = entry?.providerId;
-        if (!pid || !entry.usage) continue;
-        // Skip individually failed provider fetches so other providers remain intact (F12).
-        const stRaw = String(entry.usage.status ?? "").toLowerCase();
-        if (stRaw === "error" || /fetch failed/i.test(String(entry.usage.error ?? ""))) {
-          continue;
-        }
-        const windows = normalizeQuotaWindows(entry.usage.windows, now);
-        if (windows.length === 0 && !entry.usage.credits) continue;
-        const status: ProviderHealthStatus =
-          windows.some((w) => w.usedPercent >= 98)
-            ? "blocked"
-            : windows.some((w) => w.usedPercent >= 80)
-              ? "warning"
-              : "allowed";
-        usageByProvider.set(pid, {
-          windows,
-          status,
-          reason: "",
-          creditsRemaining:
-            typeof entry.usage.credits?.remaining === "number"
-              ? entry.usage.credits.remaining
-              : null,
-          creditsLimit:
-            typeof entry.usage.credits?.limit === "number" ? entry.usage.credits.limit : null,
-          source: "provider-usage",
-        });
+      const hostId = (systemConfig as { primaryHostId?: string | null } | null)?.primaryHostId ?? null;
+      const answer = (await withTimeout(
+        room.sdk.plugins.callRpc({
+          pluginId: "provider-usage",
+          method: "getUsage",
+          input: {
+            force: activeBlockedProbe,
+            machineIds: hostId ? [hostId] : null,
+            providerId: null,
+            maxAgeMs: USAGE_MAX_AGE_MS,
+          },
+          outputSchema: providerUsageOutputSchema,
+        }),
+        activeBlockedProbe ? USAGE_READ_TIMEOUT_MS : USAGE_KEPT_TIMEOUT_MS,
+      )) as UsagePageAnswer | null;
+      const machine = answer?.machines?.find((m) => (hostId ? m.id === hostId : m.primary));
+      const measuredAt = activeBlockedProbe && !machine?.error ? now : 0;
+      for (const entry of machine?.providers ?? []) {
+        // A provider with several accounts has one entry for each.
+        if (entry.inUse !== false) addUsage(entry.providerId, entry.usage, "provider-usage", measuredAt);
       }
-    } catch {
-      // Fall through cleanly to system.usageLimits().
+      usagePageProblem = "";
+    } catch (err) {
+      isLateOnce = err instanceof TimeoutError && last.usageAt !== undefined && now - last.usageAt < USAGE_KEEP_MS;
+      const problem = redactSensitiveText(String(err)).slice(0, 200);
+      if (!isLateOnce) {
+        if (problem !== usagePageProblem) {
+          room.log.warn(`Cloudroom's usage page did not answer; asking the providers directly: ${problem}`);
+        }
+        usagePageProblem = problem;
+      }
     }
 
-    // Source 3b: system.usageLimits() fallback for missing providers
-    try {
-      const limitsRes = await room.sdk?.system?.usageLimits?.();
-      if (limitsRes && typeof limitsRes === "object") {
-        for (const [pid, rawUsage] of Object.entries(limitsRes)) {
-          if (usageByProvider.has(pid)) continue;
-          const usage = rawUsage as {
-            status?: string;
-            windows?: unknown[];
-            credits?: { remaining?: number; limit?: number } | null;
-          } | null;
-          if (!usage || typeof usage !== "object") continue;
-          if (String(usage.status ?? "").toLowerCase() === "error") continue;
-          const windows = normalizeQuotaWindows(usage.windows, now);
-          if (windows.length === 0 && !usage.credits) continue;
-          const status: ProviderHealthStatus =
-            windows.some((w) => w.usedPercent >= 98)
-              ? "blocked"
-              : windows.some((w) => w.usedPercent >= 80)
-                ? "warning"
-                : "allowed";
-          usageByProvider.set(pid, {
-            windows,
-            status,
-            reason: "",
-            creditsRemaining:
-              typeof usage.credits?.remaining === "number" ? usage.credits.remaining : null,
-            creditsLimit: typeof usage.credits?.limit === "number" ? usage.credits.limit : null,
-            source: "usageLimits",
-          });
-        }
+    // Source 3b: the providers themselves, when that page had nothing. A late page waits for them too.
+    if (usageByProvider.size === 0 && !isLateOnce) {
+      try {
+        const limits = await room.sdk.system.usageLimits();
+        for (const [pid, usage] of Object.entries(limits ?? {})) addUsage(pid, usage, "usageLimits", now);
+      } catch {
+        // Non-fatal.
       }
-    } catch {
-      // Non-fatal.
     }
+
+    if (usageByProvider.size > 0) last.usageAt = now;
 
     // Source 3c: Cloud Credits via sdk.cloudroom.status() -> cloudroom-agent & uncensored
     try {
@@ -1557,6 +2126,7 @@ export async function refreshProviderTelemetry(
               creditsRemaining: remaining,
               creditsLimit: limit,
               source: "cloudroom-credits",
+              measuredAt: now,
             });
           }
         }
@@ -1566,7 +2136,7 @@ export async function refreshProviderTelemetry(
     }
 
     // Source 3d: Multi-account quotas via builtin `accounts` plugin RPC (safe per-provider timeout)
-    const accountsByProvider = new Map<string, ProviderAccountQuota[]>();
+    const accountLists = new Map<string, { list: RawAccountsListEntry[]; readNow: boolean }>();
     if (typeof room.sdk?.plugins?.callRpc === "function") {
       await Promise.all(
         MULTI_ACCOUNT_PROVIDERS.map(async (pid) => {
@@ -1587,22 +2157,23 @@ export async function refreshProviderTelemetry(
           const checkMode: "manual" | "stale" =
             opts?.force || (dueForBlockedRecheck && provBlockedOrCooled) ? "manual" : "stale";
           const rawAccs = await fetchProviderAccountsSafe(room, pid, checkMode);
-          if (!rawAccs || rawAccs.length === 0) return;
-          const normalized = normalizeAccountListEntries(
-            pid,
-            rawAccs,
-            policy,
-            now,
-            activeBlockedProbe,
-          );
-          if (normalized.length > 0) {
-            accountsByProvider.set(pid, normalized);
-          }
+          if (rawAccs?.length) accountLists.set(pid, { list: rawAccs, readNow: checkMode === "manual" });
         }),
       );
     }
 
+    // Read only now: while Cloudroom answered, a chat may have reported a limit.
     const existingById = new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
+    const accountsByProvider = new Map<string, ProviderAccountQuota[]>();
+    const accountsMeasuredAt = new Map<string, number>();
+    for (const [pid, { list, readNow }] of accountLists) {
+      const known = existingById.get(pid)?.accounts;
+      const normalized = normalizeAccountListEntries(pid, list, known, policy, now, readNow);
+      if (normalized.length === 0) continue;
+      accountsByProvider.set(pid, normalized);
+      const inUse = list.find((a) => a.inUse) ?? list[0]!;
+      accountsMeasuredAt.set(pid, numbersMeasuredAt(inUse, readNow, now));
+    }
     const allProviderIds = new Set<string>([
       ...readyMap.keys(),
       ...usageByProvider.keys(),
@@ -1618,26 +2189,40 @@ export async function refreshProviderTelemetry(
       const existing = existingById.get(pid);
       const accounts = accountsByProvider.get(pid) ?? existing?.accounts ?? [];
       const activeAccount = accounts.find((a) => a.inUse) ?? accounts[0] ?? null;
-      const hasFreshAccounts = accountsByProvider.has(pid) && accounts.length > 0;
-      const windows =
-        activeAccount && activeAccount.windows.length > 0
-          ? activeAccount.windows
-          : usage?.windows ?? existing?.windows ?? [];
+      const pausedUntil = db.providerBlockedUntil(pid, now);
+      // Numbers from before a pause do not end it. The last write of a blocked row is later than the
+      // cause of the block, so what was measured after that write is proof.
+      const pauseSeenAt = pausedUntil === null ? 0 : existing?.updatedAt ?? 0;
+      const accountsAt = accountsMeasuredAt.get(pid) ?? 0;
+      const usageAt = activeAccount?.error ? 0 : usage?.measuredAt ?? 0;
+      const hasFreshAccounts = accountsByProvider.has(pid) && accountsAt >= pauseSeenAt;
+      const hasFreshUsage = Boolean(usage) && usageAt >= pauseSeenAt;
+      // Numbers that say something about the whole provider, not only about one model family.
+      const hasNumbers = (list: readonly ProviderWindowQuota[] | undefined) =>
+        decidingWindows(pid, list ?? [], now).length > 0;
+      const windows = hasNumbers(activeAccount?.windows)
+        ? activeAccount!.windows
+        : usage
+          ? keepReportedFamilyLimits(usage.windows, existing?.windows, () => usage.measuredAt, now)
+          : existing?.windows ?? [];
       const freshActiveAccountOpen = Boolean(
         hasFreshAccounts &&
           activeAccount &&
           activeAccount.usable &&
-          activeAccount.windows.length > 0 &&
+          hasNumbers(activeAccount.windows) &&
           activeAccount.pacingRegime !== "blocked" &&
           !(activeAccount.limitedUntilMs && activeAccount.limitedUntilMs > now),
       );
-      const freshUsageOpen = Boolean(usage && usage.windows.length > 0 && usage.status !== "blocked");
+      const freshUsageOpen = Boolean(
+        hasFreshUsage && usage && hasNumbers(usage.windows) && usage.status !== "blocked",
+      );
       let ag1pRecovered = false;
-      if (pid === "acp-antigravity" && (hasFreshAccounts || usage)) {
-        const freshWins =
-          hasFreshAccounts && activeAccount && activeAccount.windows.length > 0
-            ? activeAccount.windows
-            : usage?.windows ?? [];
+      if (pid === "acp-antigravity" && (accountsByProvider.has(pid) || usage)) {
+        const fromAccount =
+          accountsByProvider.has(pid) && activeAccount !== null && activeAccount.windows.length > 0;
+        const freshWins = fromAccount ? activeAccount.windows : usage?.windows ?? [];
+        const isProofFor = (bucket: "1p" | "3p") =>
+          (fromAccount ? accountsAt : usageAt) >= (antigravityBucketCooldown.get(bucket)?.since ?? 0);
         const prev1pBlocked =
           getActiveAntigravityBucketCooldown("1p", now) !== null ||
           (existing?.windows ?? []).some(
@@ -1645,27 +2230,25 @@ export async function refreshProviderTelemetry(
           );
         const w1p = freshWins.filter((w) => !isAntigravity3pWindow(w.label));
         const w3p = freshWins.filter((w) => isAntigravity3pWindow(w.label));
-        if (w1p.length > 0 && w1p.every((w) => w.usedPercent < 98)) {
+        if (w1p.length > 0 && w1p.every((w) => w.usedPercent < 98) && isProofFor("1p")) {
           clearAntigravityBucketCooldown("1p");
           if (prev1pBlocked) ag1pRecovered = true;
         }
-        if (w3p.length > 0 && w3p.every((w) => w.usedPercent < 98)) {
+        if (w3p.length > 0 && w3p.every((w) => w.usedPercent < 98) && isProofFor("3p")) {
           clearAntigravityBucketCooldown("3p");
         }
       }
       const freshClear = freshActiveAccountOpen || freshUsageOpen;
+      const cooldownReset = freshClear ? null : pausedUntil;
+      // A stored block that has ended is not evidence of a new one.
+      const storedStatus = existing?.status === "blocked" ? "unknown" : existing?.status;
       const baseStatus: ProviderHealthStatus = freshClear
         ? usage?.status === "warning"
           ? "warning"
           : "allowed"
-        : existing?.status === "blocked" && existing.resetsAtMs && existing.resetsAtMs > now
+        : cooldownReset !== null
           ? "blocked"
-          : usage?.status ?? existing?.status ?? "unknown";
-      const cooldownReset = freshClear
-        ? null
-        : existing?.status === "blocked" && existing.resetsAtMs && existing.resetsAtMs > now
-          ? existing.resetsAtMs
-          : null;
+          : usage?.status ?? storedStatus ?? "unknown";
       let pacing = computeEffectiveProviderPacing(
         pid,
         windows,
@@ -1677,8 +2260,10 @@ export async function refreshProviderTelemetry(
       let effectiveWindows = windows;
       let effectiveReason = freshClear
         ? ""
-        : existing?.status === "blocked" && cooldownReset
-          ? existing.reason
+        : existing?.status === "blocked"
+          ? cooldownReset !== null
+            ? existing.reason
+            : usage?.reason ?? ""
           : usage?.reason ?? existing?.reason ?? "";
 
       // Multi-account aggregation: keep provider allowed if ANY usable sibling account is healthy,
@@ -1716,10 +2301,17 @@ export async function refreshProviderTelemetry(
             if (pacing.effectiveStatus !== "blocked") effectiveReason = "";
           }
         } else if (usableAccounts.length > 0) {
+          // The provider is back as soon as its first account is.
+          const backAt = (a: ProviderAccountQuota) =>
+            a.resetsAtMs && a.resetsAtMs > now ? a.resetsAtMs : Number.MAX_SAFE_INTEGER;
+          const first = usableAccounts.reduce((x, y) => (backAt(y) < backAt(x) ? y : x));
+          const known = backAt(first) < Number.MAX_SAFE_INTEGER;
+          if (known) effectiveWindows = first.windows;
           pacing = {
             ...pacing,
             pacingRegime: "blocked",
             effectiveStatus: "blocked",
+            resetsAtMs: known ? first.resetsAtMs : pacing.resetsAtMs,
           };
         }
       }
@@ -1742,7 +2334,8 @@ export async function refreshProviderTelemetry(
         usedPercent: pacing.usedPercent,
         resetsAtMs: pacing.resetsAtMs,
         reason: effectiveReason,
-        updatedAt: now,
+        // Never earlier than a limit that a chat reported while Cloudroom answered.
+        updatedAt: Math.max(now, existing?.updatedAt ?? 0),
         windows: effectiveWindows,
         pacingRegime: pacing.pacingRegime,
         creditsRemaining: usage?.creditsRemaining ?? existing?.creditsRemaining ?? null,
@@ -1765,8 +2358,10 @@ export async function refreshProviderTelemetry(
       updatedEntries.push(saved);
       const nowBlocked =
         saved.status === "blocked" || saved.pacingRegime === "blocked";
-      if ((wasBlocked && !nowBlocked && saved.ready !== false) || ag1pRecovered) {
-        recoveredProviderIds.push(pid);
+      const released = (wasBlocked && !nowBlocked && saved.ready !== false) || ag1pRecovered;
+      if (released) recoveredProviderIds.push(pid);
+      // Without a fresh measurement only the block has ended; the quota itself is unknown.
+      if (released && (hasFreshAccounts || hasFreshUsage)) {
         const remText =
           saved.remainingPct !== null && saved.remainingPct !== undefined
             ? ` (${Math.round(saved.remainingPct)}% left)`
@@ -1779,18 +2374,21 @@ export async function refreshProviderTelemetry(
           summary: `Provider ${saved.displayName || pid} quota recovered${remText} — returning models to planned priority.`,
         });
         if (policy.notifyOnUncensoredAndRedeem) {
-          const ar = db.getLocale() === "ar";
-          const label = saved.displayName || pid;
+          const say = sayInBoardLanguage(db);
+          const name = isolated(saved.displayName || pid);
+          const left = typeof saved.remainingPct === "number" ? Math.round(saved.remainingPct) : null;
           try {
-            room.realtime.publish("owner-attention", {
+            sendScreenNotice(room, {
+              key: null,
               kind: "harness",
               projectId: null,
               projectName: "Command Center",
               taskId: null,
-              title: ar ? `عودة رصيد المزوّد — ${label}` : `Provider quota recovered — ${label}`,
-              reason: ar
-                ? `عاد رصيد ${label}${saved.remainingPct !== null && saved.remainingPct !== undefined ? ` (${Math.round(saved.remainingPct)}% متبقٍ)` : ""} — جارٍ إعادة النماذج تلقائيًا للترتيب المخطط.`
-                : `${label} quota is back${remText} — automatically returning models to planned priority.`,
+              title: say(`عادت نماذج ${name} إلى العمل`, `The models of ${name} work again`),
+              reason: say(
+                `تعود إليها فرقك وحدها.${left === null ? "" : ` بقي من حصتها ${left}%.`}`,
+                `Your teams go back to them by themselves.${left === null ? "" : ` ${left}% of the allowance is left.`}`,
+              ),
               createdAt: now,
             });
           } catch {
@@ -1810,8 +2408,8 @@ export async function refreshProviderTelemetry(
       .map((e) => e.providerId);
     const snapshot: ProviderTelemetrySnapshot = {
       updatedAt: now,
+      hostAnswered,
       providers: updatedEntries,
-      catalogByProvider,
       readyProviderIds,
       recoveredProviderIds,
     };
@@ -1832,9 +2430,61 @@ export async function refreshProviderTelemetry(
 }
 
 export function getCatalogModelsForProvider(providerId: string): readonly CatalogModelInfo[] {
-  const fromCache = cachedTelemetry?.catalogByProvider.get(providerId);
-  if (fromCache && fromCache.length > 0) return fromCache;
+  const list = modelListByProvider.get(providerId);
+  // The built-in list stands in for an answer, not for a provider that Cloudroom does not have.
+  if (list && (list.models.length > 0 || list.problem === "unavailable")) return list.models;
   return BUILTIN_DEFAULT_MODELS[providerId] ?? [];
+}
+
+/** What an automatic choice may pick: models kept only for existing choices are left out. */
+export function getOfferedModelsForProvider(providerId: string): CatalogModelInfo[] {
+  return getCatalogModelsForProvider(providerId).filter((m) => m.offer !== "existing_only");
+}
+
+/** "opus" or "opus[1m]" always means the newest model of that family, so it is never gone. */
+const MODEL_FAMILY_NAME = /^[a-z]+(\[1m\])?$/;
+
+/**
+ * The provider has listed its models and this one is not among them. Cloudroom would still accept a
+ * start with it, which then fails in its first turn.
+ */
+export function isNoLongerOffered(choice: { providerId: string; model?: string | null }): boolean {
+  const model = choice.model?.trim() ?? "";
+  const list = modelListByProvider.get(choice.providerId);
+  if (!list?.complete || !model || MODEL_FAMILY_NAME.test(model)) return false;
+  // A name without a context suffix such as "[1m]" also stands for the variants that have one.
+  return !list.models.some((m) => m.model === model || m.model.startsWith(`${model}[`));
+}
+
+/** Those of the saved models that are gone, each once, for the marks beside them in the settings. */
+export function listNoLongerOffered(
+  saved: ReadonlyArray<{ providerId?: string | null; model?: string | null }>,
+): Array<{ providerId: string; model: string }> {
+  const gone = new Map<string, { providerId: string; model: string }>();
+  for (const { providerId, model } of saved) {
+    if (!providerId || !model || !isNoLongerOffered({ providerId, model })) continue;
+    gone.set(`${providerId}/${model}`, { providerId, model });
+  }
+  return [...gone.values()];
+}
+
+const creditPriceOf = (choice: { providerId: string; model: string }) =>
+  getCatalogModelsForProvider(choice.providerId).find((m) => m.model === choice.model)?.creditsPer1M;
+
+/** The models of the owner's list that may do ordinary work now, best first. */
+export function getOrdinaryWorkPlan(policy: SmartHarnessPolicy): AutoModelPlanEntry[] {
+  return getStandardTaskPlan(policy, creditPriceOf).filter((e) => !isNoLongerOffered(e));
+}
+
+/** Why this model does no ordinary work: the owner's settings or its provider; null when it may. */
+export function getOrdinaryWorkExclusion(
+  policy: SmartHarnessPolicy,
+  choice: { providerId: string; model: string },
+): ModelExclusionReason | null {
+  return (
+    getModelExclusionReason(policy, choice.providerId, choice.model, creditPriceOf(choice)) ??
+    (isNoLongerOffered(choice) ? "no_longer_offered" : null)
+  );
 }
 
 function applyActiveAccountSelectionInDb(
@@ -1850,6 +2500,12 @@ function applyActiveAccountSelectionInDb(
   }));
   const chosen = updatedAccounts.find((a) => a.id === activeAccountId) ?? updatedAccounts[0];
   const prev = db.listProviderHealth().find((h) => h.providerId === providerId);
+  // Another account can have other models: until the provider lists them again, none counts as gone.
+  const list = modelListByProvider.get(providerId);
+  if (list) {
+    modelListByProvider.set(providerId, { ...list, complete: false, updatedAt: 0 });
+    modelListsVersion += 1;
+  }
   return db.upsertProviderHealth({
     providerId,
     status:
@@ -1858,12 +2514,13 @@ function applyActiveAccountSelectionInDb(
         : chosen?.usedPercent !== null && chosen?.usedPercent !== undefined && chosen.usedPercent >= 80
           ? "warning"
           : "allowed",
-    usedPercent: chosen?.usedPercent ?? prev?.usedPercent ?? null,
-    resetsAtMs: chosen?.resetsAtMs ?? prev?.resetsAtMs ?? null,
+    // What is stored so far belongs to the other account.
+    usedPercent: chosen?.usedPercent ?? null,
+    resetsAtMs: chosen?.resetsAtMs ?? null,
     reason: "",
     updatedAt: now,
-    windows: chosen && chosen.windows.length > 0 ? chosen.windows : prev?.windows ?? [],
-    pacingRegime: chosen?.pacingRegime ?? prev?.pacingRegime ?? "unknown",
+    windows: chosen?.windows ?? [],
+    pacingRegime: chosen?.pacingRegime ?? "unknown",
     displayName: prev?.displayName ?? providerId,
     ready: prev?.ready ?? true,
     source: prev?.source ?? "accounts",
@@ -1884,6 +2541,8 @@ export async function tryRotateProviderAccount(
     excludeAccountIds?: readonly string[];
     mode: "failover" | "redeem_surplus" | "balance";
     bypassThrottle?: boolean;
+    /** The model that needs an account; one where only its family has run out is left for the others. */
+    model?: string | null;
     projectId?: string | null;
     taskId?: string | null;
   },
@@ -1911,21 +2570,27 @@ export async function tryRotateProviderAccount(
   }
 
   const run = (async (): Promise<AccountRotationResult> => {
+    const liveRaw = await fetchProviderAccountsSafe(room, providerId, "stale");
     const prevEntry = db.listProviderHealth().find((h) => h.providerId === providerId);
     let accounts: ProviderAccountQuota[] = prevEntry?.accounts ?? [];
-    const liveRaw = await fetchProviderAccountsSafe(room, providerId, "stale");
     if (liveRaw && liveRaw.length > 0) {
-      accounts = normalizeAccountListEntries(providerId, liveRaw, policy, now);
+      accounts = normalizeAccountListEntries(providerId, liveRaw, accounts, policy, now);
     }
     if (accounts.length <= 1) {
       return { switched: false, allAccountsExhausted: false };
     }
 
     const active = accounts.find((a) => a.inUse) ?? null;
-    const exclude = new Set<string>(opts.excludeAccountIds ?? []);
+    const isOutFor = (a: ProviderAccountQuota, model?: string | null) =>
+      knownQuotaResetAt(providerId, a.windows, now, model) !== null;
+    const exclude = new Set<string>([
+      ...(opts.excludeAccountIds ?? []),
+      ...accounts.filter((a) => isOutFor(a, opts.model)).map((a) => a.id),
+    ]);
     if (active) {
       exclude.add(active.id);
-      if (opts.mode === "failover") {
+      const worksForOtherModels = isOutFor(active, opts.model) && !isOutFor(active);
+      if (opts.mode === "failover" && !worksForOtherModels) {
         markAccountCooldown(
           providerId,
           active.id,
@@ -1967,29 +2632,35 @@ export async function tryRotateProviderAccount(
     applyActiveAccountSelectionInDb(db, providerId, accounts, best.id, Date.now());
 
     const providerLabel = prevEntry?.displayName || providerId;
-    const ar = db.getLocale() === "ar";
-    const remText = best.remainingPct !== null ? `${Math.round(best.remainingPct)}%` : "?";
-    const reasonText = ar
-      ? `تم التحويل من ${active?.label ?? "الحساب السابق"} إلى ${best.label} (${remText} متبقٍ)`
-      : `Switched ${active?.label ?? "previous account"} → ${best.label} (${remText} left)`;
+    const say = sayInBoardLanguage(db);
+    const [from, to] = [active && isolated(active.label), isolated(best.label)];
+    const left = best.remainingPct === null ? null : Math.round(best.remainingPct);
+    const reasonText = say(
+      `${from ? `من ${from} إلى` : "إلى"} ${to}.${left === null ? "" : ` بقي من حصته ${left}%.`}`,
+      `${from ? `From ${from} to` : "To"} ${to}.${left === null ? "" : ` ${left}% of its allowance is left.`}`,
+    );
+
+    const moved = say(
+      `انتقلت فرقك إلى حساب آخر في ${isolated(providerLabel)}`,
+      `Your teams moved to another account of ${isolated(providerLabel)}`,
+    );
 
     db.logActivity({
       projectId: opts.projectId ?? null,
       taskId: opts.taskId ?? null,
       actorSeatId: "seat_gm",
       kind: "provider_account_rotated",
-      summary: `[${opts.mode}] ${providerLabel}: ${reasonText}`,
+      summary: `${moved}. ${reasonText}`,
     });
     if (policy.notifyOnUncensoredAndRedeem) {
       try {
-        room.realtime.publish("owner-attention", {
+        sendScreenNotice(room, {
+          key: null,
           kind: "harness",
           projectId: opts.projectId ?? null,
           projectName: providerLabel,
           taskId: opts.taskId ?? null,
-          title: ar
-            ? `تبديل تلقائي لحساب ${providerLabel}`
-            : `Auto-switched ${providerLabel} account`,
+          title: moved,
           reason: reasonText,
           createdAt: Date.now(),
         });
@@ -2025,7 +2696,7 @@ export async function ensureOptimalProviderAccount(
   room: RoomPluginApi,
   db: CommandCenterDb,
   providerId: string,
-  ctx?: { projectId?: string | null; taskId?: string | null },
+  ctx?: { projectId?: string | null; taskId?: string | null; model?: string | null },
 ): Promise<AccountRotationResult> {
   const policy = db.getSmartHarnessPolicy();
   if (!policy.enabled || !policy.autoSwitchAccounts || !isMultiAccountProvider(providerId)) {
@@ -2039,26 +2710,22 @@ export async function ensureOptimalProviderAccount(
   const active = accounts.find((a) => a.inUse);
   if (!active) return { switched: false };
 
-  const activeBlocked =
-    !active.usable ||
-    active.pacingRegime === "blocked" ||
-    Boolean(active.limitedUntilMs && active.limitedUntilMs > now);
-  if (activeBlocked) {
+  const isOpen = (a: ProviderAccountQuota) =>
+    a.usable &&
+    a.pacingRegime !== "blocked" &&
+    !(a.limitedUntilMs && a.limitedUntilMs > now) &&
+    knownQuotaResetAt(providerId, a.windows, now, ctx?.model) === null;
+  if (!isOpen(active)) {
     return tryRotateProviderAccount(room, db, providerId, {
       reason: "Active account rate-limited or blocked",
       mode: "failover",
+      model: ctx?.model,
       projectId: ctx?.projectId,
       taskId: ctx?.taskId,
     });
   }
 
-  const others = accounts.filter(
-    (a) =>
-      a.id !== active.id &&
-      a.usable &&
-      a.pacingRegime !== "blocked" &&
-      !(a.limitedUntilMs && a.limitedUntilMs > now),
-  );
+  const others = accounts.filter((a) => a.id !== active.id && isOpen(a));
   if (others.length === 0) return { switched: false };
 
   if (
@@ -2069,6 +2736,7 @@ export async function ensureOptimalProviderAccount(
     return tryRotateProviderAccount(room, db, providerId, {
       reason: "Sibling account has expiring surplus quota",
       mode: "redeem_surplus",
+      model: ctx?.model,
       projectId: ctx?.projectId,
       taskId: ctx?.taskId,
     });
@@ -2080,6 +2748,7 @@ export async function ensureOptimalProviderAccount(
     return tryRotateProviderAccount(room, db, providerId, {
       reason: "Balancing quota across provider accounts",
       mode: "balance",
+      model: ctx?.model,
       projectId: ctx?.projectId,
       taskId: ctx?.taskId,
     });
@@ -2112,7 +2781,7 @@ export async function switchProviderAccountManual(
     let existingAccounts = prev?.accounts ?? [];
     const liveRaw = await fetchProviderAccountsSafe(room, providerId, "stale");
     if (liveRaw && liveRaw.length > 0) {
-      existingAccounts = normalizeAccountListEntries(providerId, liveRaw, policy, now);
+      existingAccounts = normalizeAccountListEntries(providerId, liveRaw, existingAccounts, policy, now);
     }
     const matched = existingAccounts.find(
       (a) => a.id === accountId || resolveRawAccountId(providerId, a.id) === accountId,

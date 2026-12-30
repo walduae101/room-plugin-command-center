@@ -3,15 +3,22 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-import type {
-  ProjectMemory,
-  ProjectMemorySourceThread,
+import { cutAtWord } from "../shared/cut-text";
+import {
+  formatOwnerRulesForPrompt,
+  type ProjectMemory,
+  type ProjectMemorySourceThread,
 } from "../shared/model";
+import { sayInBoardLanguage } from "./board-language";
 import type { CommandCenterDb } from "./db";
+import { completeWithAiServicesFailover } from "./critic";
 import { isPathWithinPolicy, isSensitiveLocalFile } from "./evidence-media";
+import { publishSnapshot } from "./orchestrator";
+import { asHeMeant } from "./owner-answers";
 import { redactSensitiveText } from "./redaction";
 
 export { redactSensitiveText };
+export { createProjectSafetyCheckpoint, type SafetyCheckpointResult } from "./safety-copies";
 
 const PROJECT_MEMORY_SCHEMA = {
   type: "object",
@@ -46,127 +53,9 @@ function runGit(
   });
 }
 
-function formatCheckpointTimestamp(now = new Date()): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
-}
-
-export type SafetyCheckpointResult = {
-  ok: boolean;
-  checkpointRef: string | null;
-  checkpointSha: string | null;
-  dirtyCheckpointRef: string | null;
-  dirtyFileCount: number;
-  error?: string;
-};
-
-/**
- * Creates a non-destructive private Git ref pointing to HEAD under
- * `refs/command-center/checkpoints/<ts>` without polluting `git branch` or `git tag`.
- * When uncommitted changes exist, also saves them via `git stash create` under
- * `refs/command-center/dirty-checkpoints/<ts>` without touching the working tree.
- */
-export async function createProjectSafetyCheckpoint(
-  room: RoomPluginApi,
-  db: CommandCenterDb,
-  projectId: string,
-  reason = "manual",
-): Promise<SafetyCheckpointResult> {
-  const project = db.getProject(projectId);
-  if (!project || !project.sourcePath || !fs.existsSync(project.sourcePath)) {
-    return {
-      ok: false,
-      checkpointRef: null,
-      checkpointSha: null,
-      dirtyCheckpointRef: null,
-      dirtyFileCount: 0,
-      error: "Project has no accessible local directory.",
-    };
-  }
-
-  const cwd = project.sourcePath;
-  const inside = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
-  if (!inside.ok || inside.stdout !== "true") {
-    return {
-      ok: false,
-      checkpointRef: null,
-      checkpointSha: null,
-      dirtyCheckpointRef: null,
-      dirtyFileCount: 0,
-      error: "Project directory is not a Git repository.",
-    };
-  }
-
-  const headRes = await runGit(cwd, ["rev-parse", "HEAD"]);
-  if (!headRes.ok || !headRes.stdout) {
-    return {
-      ok: false,
-      checkpointRef: null,
-      checkpointSha: null,
-      dirtyCheckpointRef: null,
-      dirtyFileCount: 0,
-      error: "Repository has no HEAD commit yet.",
-    };
-  }
-
-  const headSha = headRes.stdout.slice(0, 64);
-  const stamp = formatCheckpointTimestamp();
-  const checkpointRef = `refs/command-center/checkpoints/${stamp}`;
-  const updateRes = await runGit(cwd, ["update-ref", checkpointRef, headSha]);
-  if (!updateRes.ok) {
-    return {
-      ok: false,
-      checkpointRef: null,
-      checkpointSha: null,
-      dirtyCheckpointRef: null,
-      dirtyFileCount: 0,
-      error: updateRes.stderr.slice(0, 200) || "Could not create checkpoint ref.",
-    };
-  }
-
-  let dirtyFileCount = 0;
-  let dirtyCheckpointRef: string | null = null;
-  const statusRes = await runGit(cwd, ["status", "--porcelain"]);
-  if (statusRes.ok && statusRes.stdout) {
-    const lines = statusRes.stdout.split(/\r?\n/).filter(Boolean);
-    dirtyFileCount = lines.length;
-    if (dirtyFileCount > 0) {
-      const stashRes = await runGit(cwd, ["stash", "create", `command-center checkpoint (${reason})`]);
-      if (stashRes.ok && stashRes.stdout) {
-        const ref = `refs/command-center/dirty-checkpoints/${stamp}`;
-        const dirtyUpdate = await runGit(cwd, ["update-ref", ref, stashRes.stdout]);
-        if (dirtyUpdate.ok) {
-          dirtyCheckpointRef = ref;
-        }
-      }
-    }
-  }
-
-  const now = Date.now();
-  db.updateProjectMemoryCheckpoint(projectId, {
-    ref: checkpointRef,
-    sha: headSha,
-    createdAt: now,
-  });
-  db.logActivity({
-    projectId,
-    taskId: null,
-    actorSeatId: "seat_gm",
-    kind: "git_safety_checkpoint",
-    summary: `Saved Git safety checkpoint ${checkpointRef} (${headSha.slice(0, 8)})${dirtyFileCount > 0 ? ` + ${dirtyFileCount} uncommitted file(s)` : ""} [${reason}].`,
-  });
-  room.realtime?.publish?.("state-changed", db.getSnapshot());
-  return {
-    ok: true,
-    checkpointRef,
-    checkpointSha: headSha,
-    dirtyCheckpointRef,
-    dirtyFileCount,
-  };
-}
-
 type ListedThreadLike = {
   id: string;
+  originPluginId?: string | null;
   title?: string | null;
   visibility?: string | null;
   archivedAt?: number | null;
@@ -200,16 +89,16 @@ async function collectPriorProjectThreads(
   }
 
   const byId = new Map<string, ListedThreadLike>();
-  for (const [archived, limit] of [
-    [false, 30],
-    [true, 15],
-  ] as const) {
+  for (const archived of [false, true]) {
     try {
       const res = await room.sdk.threads.list({
         projectId,
         archived,
         includeHidden: false,
-        limit,
+        // A chat with a parent was opened by an agent for its helper, not by the owner.
+        hasParent: false,
+        // High, because replaced GM and agent rooms can fill many pages before the owner's chats.
+        limit: 500,
       });
       const items = Array.isArray(res)
         ? res
@@ -220,6 +109,8 @@ async function collectPriorProjectThreads(
         const t = raw as ListedThreadLike;
         if (!t?.id || t.deletedAt != null || skipIds.has(t.id)) continue;
         if (t.visibility === "hidden") continue;
+        // Rooms of GMs and agents, old ones too: what they were told is not the owner's own words.
+        if (t.originPluginId && t.originPluginId === room.pluginId) continue;
         byId.set(t.id, t);
       }
     } catch {
@@ -368,35 +259,136 @@ function buildHeuristicMemory(params: {
   };
 }
 
+/** Clean text on one line for the memory. A secret is hidden before the text is shortened. */
+function shortLine(text: string, maxChars: number): string {
+  const clean = redactSensitiveText(text).replace(/\s+/g, " ").trim();
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 3)}...` : clean;
+}
+
+const FINISHED_TASKS_IN_MEMORY = 12;
+const OWNER_ANSWERS_IN_MEMORY = 8;
+
+/**
+ * Brings what the board proves into the project memory: finished and merged tasks, the owner's
+ * answers and his lasting directives. It reads only the plugin's own database and writes nothing
+ * when nothing changed. Notes from chats, Git and docs stay as the last sync left them.
+ */
+export function refreshProjectMemoryFromBoard(db: CommandCenterDb, projectId: string): boolean {
+  const ar = db.getLocale() === "ar";
+  const { finishedTasks, ownerAnswers, ownerDirectives } = db.readBoardFacts(projectId);
+
+  const achievedWork = finishedTasks.slice(0, FINISHED_TASKS_IN_MEMORY).map((task) => {
+    const merge = task.merged
+      ? ar ? " (دخل في المشروع)" : " (in the project)"
+      : task.branchName
+        ? ar ? " (لم يُسجَّل دخوله في المشروع)" : " (not recorded as in the project)"
+        : "";
+    return `${shortLine(task.title, 200)}${merge}`;
+  });
+  const older = finishedTasks.length - achievedWork.length;
+  if (older > 0) achievedWork.push(ar ? `مهام منجزة أقدم: ${older}` : `Older finished tasks: ${older}`);
+
+  const answers = new Map<string, string>();
+  for (const { question, answer, pressed } of ownerAnswers) {
+    const asked = shortLine(question, 110);
+    if (answers.size === OWNER_ANSWERS_IN_MEMORY) break;
+    if (answers.has(asked)) continue;
+    const said = shortLine(asHeMeant((answer ?? "").replace(/^Manual: /gm, "").trim().replace(/\n+/g, "; "), pressed, ar), 150);
+    answers.set(
+      asked,
+      ar ? `قرار المالك: ${said} (السؤال: ${asked})` : `Owner decision: ${said} (question: ${asked})`,
+    );
+  }
+  const directives = ownerDirectives.map(({ actionKind, summary, taskTitle }) => {
+    const label =
+      actionKind === "request_changes"
+        ? ar ? "طلب المالك تعديلاً" : "Owner asked for a change"
+        : ar ? "قرار المالك" : "Owner decision";
+    const task = taskTitle ? ` (${ar ? "المهمة" : "task"}: ${shortLine(taskTitle, 70)})` : "";
+    return `${label}: ${shortLine(summary, 200)}${task}`;
+  });
+  return db.saveBoardFacts(projectId, {
+    achievedWork,
+    userPreferences: [...answers.values(), ...directives],
+  });
+}
+
+const firstSyncs = new Map<string, Promise<unknown>>();
+
+/**
+ * The project memory with the present facts of the board. A project whose chats, Git and docs were
+ * never read gets that first. With a slow host the caller waits `maxWaitMs` at most; the reading
+ * then goes on in the background for the next one.
+ */
+export async function loadProjectMemory(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  projectId: string,
+  maxWaitMs = 60_000,
+): Promise<ProjectMemory | null> {
+  refreshProjectMemoryFromBoard(db, projectId);
+  const stored = db.getProjectMemory(projectId);
+  // `syncedAt` 0: so far only pinned rules, a checkpoint or board facts are stored.
+  if (stored && stored.syncedAt > 0) return stored;
+
+  let sync = firstSyncs.get(projectId);
+  if (!sync) {
+    sync = syncProjectMemory(room, db, projectId)
+      .catch((err) =>
+        room.log.warn(`Project memory sync failed for ${projectId}: ${redactSensitiveText(String(err)).slice(0, 200)}`),
+      )
+      .finally(() => firstSyncs.delete(projectId));
+    firstSyncs.set(projectId, sync);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise((resolve) => (timer = setTimeout(resolve, maxWaitMs)));
+  await Promise.race([sync, limit]);
+  clearTimeout(timer);
+  return db.getProjectMemory(projectId);
+}
+
+/**
+ * Project memory for a message without a hard length limit. The owner's rules and preferences are
+ * always complete; `maxChars` only limits the finished work and the notes behind them.
+ */
 export function formatProjectMemoryForPrompt(
   memory: ProjectMemory | null | undefined,
   opts?: { maxChars?: number },
 ): string {
   if (!memory) return "";
   const maxChars = opts?.maxChars ?? 2000;
-  const parts: string[] = [
+  const rules = [
     `## Existing Project Memory (${memory.sourceThreads.length} prior chats absorbed${memory.gitBranch ? `, branch=${memory.gitBranch}` : ""}${memory.gitHeadSha ? `, HEAD=${memory.gitHeadSha.slice(0, 8)}` : ""})`,
-  ];
-  if (memory.pinnedOwnerRules.trim()) {
-    parts.push(`### Pinned Owner Rules (MUST FOLLOW)\n${memory.pinnedOwnerRules.trim()}`);
-  }
-  if (memory.achievedWork.length > 0) {
-    parts.push(`### Already Achieved (DO NOT REBUILD OR OVERWRITE)\n${memory.achievedWork.map((x) => `- ${x}`).join("\n")}`);
-  }
-  if (memory.userPreferences.length > 0) {
-    parts.push(`### User Preferences & Prior Requests\n${memory.userPreferences.map((x) => `- ${x}`).join("\n")}`);
-  }
-  if (memory.doNotBreak.length > 0) {
-    parts.push(`### Do Not Break\n${memory.doNotBreak.map((x) => `- ${x}`).join("\n")}`);
-  }
-  if (memory.architectureNotes.length > 0) {
-    parts.push(`### Architecture Notes\n${memory.architectureNotes.map((x) => `- ${x}`).join("\n")}`);
-  }
-  parts.push(
-    "CRITICAL BROWNFIELD RULE: Build incrementally on top of existing work. Never rewrite, delete, or overwrite completed features or contradict user preferences above without explicit owner approval via hq_ask_owner_decision.",
-  );
-  const out = parts.join("\n\n");
-  return out.length > maxChars ? `${out.slice(0, maxChars - 3)}...` : out;
+    formatOwnerRulesForPrompt(memory),
+  ].join("\n\n");
+
+  // History gets what the rules leave, but always a third of the limit.
+  let left = Math.max(maxChars - rules.length, Math.floor(maxChars / 3));
+  const history = [
+    {
+      title:
+        "### Already Achieved (DO NOT REBUILD OR OVERWRITE; every finished task: hq_read_project_history action=finished_tasks)",
+      items: memory.achievedWork,
+    },
+    { title: "### Architecture Notes", items: memory.architectureNotes },
+  ].map(({ title, items }) => {
+    const lines: string[] = [];
+    for (const item of items) {
+      if (item.length + 3 > left) break;
+      lines.push(item);
+      left -= item.length + 3;
+    }
+    if (items.length === 0) return "";
+    const more = items.length - lines.length;
+    return [
+      title,
+      ...lines.map((x) => `- ${x}`),
+      more > 0 ? `- (${more} more: hq_read_project_history)` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  });
+  return [rules, ...history].filter(Boolean).join("\n\n");
 }
 
 /**
@@ -414,6 +406,7 @@ export async function syncProjectMemory(
     throw new Error(`Project not found: ${projectId}`);
   }
 
+  refreshProjectMemoryFromBoard(db, projectId);
   const existing = db.getProjectMemory(projectId);
   const priorThreads = await collectPriorProjectThreads(room, db, projectId);
   const topThreads = priorThreads.slice(0, 12);
@@ -425,9 +418,10 @@ export async function syncProjectMemory(
 
   for (const t of topThreads) {
     const info = await readThreadSummaryLines(room, t.id);
+    const title = redactSensitiveText(String(t.title ?? t.id));
     sourceThreads.push({
       threadId: t.id,
-      title: String(t.title ?? t.id).slice(0, 180),
+      title: title.slice(0, 180),
       updatedAt: Number(t.updatedAt ?? t.createdAt ?? 0),
       messageCount: info.messageCount,
       archived: t.archivedAt != null,
@@ -439,7 +433,7 @@ export async function syncProjectMemory(
     }
     if (info.lines.length > 0) {
       transcriptBlocks.push(
-        `Thread "${String(t.title ?? t.id).slice(0, 80)}" (${t.id}):\n${info.lines.join("\n")}`,
+        `Thread "${title.slice(0, 80)}" (${t.id}):\n${info.lines.join("\n")}`,
       );
     }
   }
@@ -514,7 +508,7 @@ export async function syncProjectMemory(
     .slice(0, 16);
 
   if (!opts?.force && existing && existing.sourceFingerprint === sourceFingerprint && existing.syncedAt > 0) {
-    return existing;
+    return db.getProjectMemory(projectId) ?? existing;
   }
 
   let extracted = buildHeuristicMemory({
@@ -550,7 +544,8 @@ export async function syncProjectMemory(
       .join("\n\n");
 
     try {
-      const raw = await aiComplete({
+      const raw = await completeWithAiServicesFailover(room, db, {
+        logLabel: "Project memory synthesis",
         prompt,
         outputSchema: PROJECT_MEMORY_SCHEMA as unknown as Record<string, never>,
         reasoningEffort: "low",
@@ -578,7 +573,7 @@ export async function syncProjectMemory(
 
   // Lightly feed top extracted preferences into adaptive taste profile (max 5 bounded traits).
   for (const pref of extracted.userPreferences.slice(0, 5)) {
-    const trait = pref.replace(/[^\p{L}\p{N}\s_-]/gu, "").trim().slice(0, 60);
+    const trait = cutAtWord(pref.replace(/[^\p{L}\p{N}\s_-]/gu, "").trim(), 60);
     if (trait.length >= 6) {
       db.upsertTastePreference({
         projectId,
@@ -590,19 +585,21 @@ export async function syncProjectMemory(
     }
   }
 
+  // Read again: the owner may have saved new rules, or a checkpoint was made, while this sync ran.
+  const current = db.getProjectMemory(projectId);
   const saved = db.upsertProjectMemory({
     projectId,
     achievedWork: extracted.achievedWork,
     architectureNotes: extracted.architectureNotes,
     userPreferences: extracted.userPreferences,
     doNotBreak: extracted.doNotBreak,
-    pinnedOwnerRules: existing?.pinnedOwnerRules ?? "",
+    pinnedOwnerRules: current?.pinnedOwnerRules ?? "",
     sourceThreads,
     gitHeadSha,
     gitBranch,
-    checkpointRef: existing?.checkpointRef ?? null,
-    checkpointSha: existing?.checkpointSha ?? null,
-    checkpointCreatedAt: existing?.checkpointCreatedAt ?? null,
+    checkpointRef: current?.checkpointRef ?? null,
+    checkpointSha: current?.checkpointSha ?? null,
+    checkpointCreatedAt: current?.checkpointCreatedAt ?? null,
     sourceFingerprint,
     syncedAt: Date.now(),
     usedAi,
@@ -613,10 +610,38 @@ export async function syncProjectMemory(
     taskId: null,
     actorSeatId: "seat_gm",
     kind: "project_memory_synced",
-    summary: `Synced project memory (${sourceThreads.length} prior chats, ${extracted.achievedWork.length} achieved items, usedAi=${usedAi}).`,
+    summary: sayInBoardLanguage(db)(
+      `راجع الفريق ما أُنجز في المشروع من قبل. المحادثات: ${sourceThreads.length}، والأعمال المنجزة: ${extracted.achievedWork.length}.`,
+      `The team went through what was done in the project before. Chats: ${sourceThreads.length}, finished work: ${extracted.achievedWork.length}.`,
+    ),
   });
-  room.realtime?.publish?.("state-changed", db.getSnapshot());
+  publishSnapshot(room, db);
   return saved;
+}
+
+/**
+ * Gives every list of a tool answer its own share of room, takes whole entries from its front, and
+ * says how many are left out. Room that one list does not need goes to the next.
+ */
+function fitLists(
+  lists: ReadonlyArray<readonly [name: string, items: readonly unknown[], maxChars: number]>,
+): Record<string, unknown> {
+  const shown: Record<string, unknown[]> = {};
+  const notShown: Record<string, number> = {};
+  let left = 0;
+  for (const [name, items, maxChars] of lists) {
+    left += maxChars;
+    const taken: unknown[] = [];
+    for (const item of items) {
+      const size = JSON.stringify(item, null, 2).length + 8;
+      if (size > left) break;
+      left -= size;
+      taken.push(item);
+    }
+    shown[name] = taken;
+    if (taken.length < items.length) notShown[name] = items.length - taken.length;
+  }
+  return Object.keys(notShown).length > 0 ? { ...shown, notShown } : shown;
 }
 
 /**
@@ -626,7 +651,11 @@ export async function syncProjectMemory(
 export async function readProjectChatHistoryForTool(
   room: RoomPluginApi,
   db: CommandCenterDb,
-  input: { projectId: string; action: "summary" | "read_thread"; threadId?: string },
+  input: {
+    projectId: string;
+    action: "summary" | "finished_tasks" | "read_thread";
+    threadId?: string;
+  },
 ): Promise<Record<string, unknown>> {
   const project = db.getProject(input.projectId);
   if (!project) {
@@ -634,30 +663,63 @@ export async function readProjectChatHistoryForTool(
   }
 
   if (input.action === "summary") {
-    const memory = db.getProjectMemory(input.projectId) ?? (await syncProjectMemory(room, db, input.projectId));
+    const memory = await loadProjectMemory(room, db, input.projectId);
+    if (!memory) throw new Error("The project memory could not be read right now. Try again later.");
+    // The owner's rules are always whole. Only the lists after them are shortened.
     return {
       ok: true,
       projectId: input.projectId,
       projectName: project.name,
       pinnedOwnerRules: memory.pinnedOwnerRules,
-      achievedWork: memory.achievedWork,
-      architectureNotes: memory.architectureNotes,
-      userPreferences: memory.userPreferences,
       doNotBreak: memory.doNotBreak,
+      userPreferences: memory.userPreferences,
       gitBranch: memory.gitBranch,
       gitHeadSha: memory.gitHeadSha,
       checkpointRef: memory.checkpointRef,
-      recentOwnerDirectives: db.listOwnerDirectives({
-        projectId: input.projectId,
-        limit: 15,
-      }),
-      priorThreads: memory.sourceThreads.map((t) => ({
-        threadId: t.threadId,
-        title: t.title,
-        updatedAt: t.updatedAt,
-        archived: t.archived,
-        messageCount: t.messageCount,
-      })),
+      ...fitLists([
+        ["achievedWork", memory.achievedWork, 3000],
+        [
+          "recentOwnerDirectives",
+          db.listOwnerDirectives({ projectId: input.projectId, limit: 15 }).map((d) => ({
+            id: d.id,
+            actionKind: d.actionKind,
+            taskId: d.taskId,
+            summary: d.summary,
+            details: shortLine(d.details, 300),
+            createdAt: d.createdAt,
+          })),
+          2000,
+        ],
+        ["architectureNotes", memory.architectureNotes, 1500],
+        [
+          "priorThreads",
+          memory.sourceThreads.map((t) => ({
+            threadId: t.threadId,
+            title: t.title,
+            updatedAt: t.updatedAt,
+            archived: t.archived,
+            messageCount: t.messageCount,
+          })),
+          1500,
+        ],
+      ]),
+    };
+  }
+
+  if (input.action === "finished_tasks") {
+    const tasks = db.readBoardFacts(input.projectId).finishedTasks.map((task) => {
+      const merge = task.merged
+        ? " (merged)"
+        : task.branchName
+          ? ` (no merge recorded, branch ${task.branchName})`
+          : "";
+      return `${shortLine(task.title, 200)}${merge}`;
+    });
+    return {
+      ok: true,
+      projectId: input.projectId,
+      order: "newest first",
+      ...fitLists([["finishedTasks", tasks, 14_000]]),
     };
   }
 

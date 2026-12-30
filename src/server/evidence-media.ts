@@ -5,6 +5,8 @@ import { mkdir, open, readdir, realpath, rename, stat, unlink, utimes, writeFile
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { fileError } from "../shared/file-errors";
+import type { CommandCenterDb } from "./db";
 import { isSafeProjectSvg } from "./project-icons";
 
 export const EVIDENCE_TEXT_MAX_BYTES = 512 * 1024;
@@ -205,12 +207,39 @@ const GEMINI_SYSTEM_SUB_RE = /(?:^|\/)\.system_generated(?:\/|$)/i;
 const GEMINI_SCRATCH_SUB_RE = /(?:^|\/)scratch(?:\/|$)/i;
 const SENSITIVE_GIT_FILE_RE =
   /(?:^|[\\/])\.git[\\/](?:config|credentials|(?:worktrees|modules)[\\/][^\\/]+[\\/]config)$/i;
-const SENSITIVE_BASENAME_RE =
-  /^(?:\.env(?:\..+)?|\.envrc|\.npmrc|\.pypirc|\.yarnrc(?:\.yml)?|\.netrc|\.pgpass|\.my\.cnf|\.gitconfig|\.git-credentials|\.(?:bash|zsh|python|node_repl)_history|gradle\.properties|hosts\.yml|auth\.(?:json|toml)|token(?:s)?\.json|oauth.*\.json|adc\.json|firebase-adminsdk-.*\.json|service-account.*\.json|terraform\.tfstate(?:\..+)?|.*\.tfvars|mcp_config\.json|settings\.json|transcript(?:_full)?\.jsonl|local\.properties|keystore\.properties|google-services\.json|local state|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|cloudroom\.(?:db|json)(?:-(?:wal|shm))?|data\.db(?:-(?:wal|shm))?|credentials\.json|secrets?\.(?:json|ya?ml|toml)|\.metadata\.json)$/i;
+/** File names (without their folder) that hold keys, passwords or logins. */
+const SENSITIVE_BASENAMES = [
+  // Environment files and local settings of build tools
+  String.raw`\.env(?:[^a-z].*)?|\.envrc|\.dev\.vars(?:\..+)?`,
+  String.raw`.+\.env(?:\.(?:local|prod(?:uction)?|dev(?:elopment)?|staging|test|bak|backup|old))?`,
+  String.raw`env\.(?:txt|local|prod(?:uction)?|dev(?:elopment)?|staging|bak|backup|old)`,
+  String.raw`(?:gradle|local|key|keystore|signing)\.properties`,
+  String.raw`(?:appsettings.*|local\.settings|settings(?:\.local)?)\.json|wp-config(?!-sample).*\.php`,
+  // Logins of command line tools, package registries and servers
+  String.raw`\.npmrc|\.pypirc|\.yarnrc(?:\.yml)?|[._]netrc|\.pgpass|pgpass\.conf|\.my(?:login)?\.cnf`,
+  String.raw`\.gitconfig|\.git-credentials|\.s3cfg|\.boto|\.dockercfg|\.terraformrc|terraform\.rc|\.sentryclirc|\.clasprc\.json`,
+  String.raw`\.?htpasswd|\.ftp(?:config|pass)|sftp(?:-config)?\.json|(?:sitemanager|recentservers)\.xml|\.?vault[-_](?:pass|token)(?:\.txt)?`,
+  String.raw`\.(?:bash|zsh|python|node_repl|mysql|psql|irb|rediscli)_history|hosts\.yml`,
+  // Keys of services and accounts
+  String.raw`auth\.(?:json|toml)|tokens?\.json|oauth.*\.json|adc\.json|credentials\.json|secrets?\.(?:json|ya?ml|toml)`,
+  String.raw`.*firebase-adminsdk.*\.json|.*service[-_]?account.*\.json|google-services\.json|googleservice-info.*\.plist|pc-api-\d.*\.json`,
+  String.raw`(?:.*[-_.])?api[-_]?keys?\.(?:json|txt|csv|ya?ml)|.*[-_.]key\.(?:json|txt)|(?:rootkey|.*access_?keys?)\.csv`,
+  String.raw`kubeconfig(?!.*\.(?:[cm]?[jt]sx?|go|py|rs|java|kt|cs|rb|md)$).*|.*[-_.]kubeconfig|terraform\.tfstate(?:\..+)?|.*\.tfvars(?:\.json)?`,
+  String.raw`(?:.+_|id_)(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|(?:.*[-_.])?deploy[-_]?key(?:\.(?:pub|txt))?|adbkey(?:\.pub)?`,
+  String.raw`.*(?:recovery|backup)[-_ ]?codes.*\.txt|wallet\.dat`,
+  // Data of browsers, of agents and of Cloudroom itself
+  String.raw`local state|login data(?: for account)?|web data|cookies(?:\.txt)?|logins\.json`,
+  String.raw`\.?mcp(?:[_-]config)?\.json|claude_desktop_config\.json|transcript(?:_full)?\.jsonl|\.metadata\.json`,
+  String.raw`cloudroom\.(?:db|json)(?:-(?:wal|shm))?|data\.db(?:-(?:wal|shm))?`,
+];
+const SENSITIVE_BASENAME_RE = new RegExp(`^(?:${SENSITIVE_BASENAMES.join("|")})$`, "i");
 const SENSITIVE_EXT_RE =
-  /\.(?:pem|key|p8|p12|pfx|jwk|keystore|jks|kdbx|ppk|ovpn|gpg|mobileprovision|sqlite|sqlite3|db|db-wal|db-shm|tfvars)$/i;
+  /\.(?:pem|key|p8|pk8|p12|pfx|pvk|snk|jwk|keystore|jks|keychain(?:-db)?|kdbx?|ppk|ovpn|gpg|mobileprovision|publishsettings|sqlite|sqlite3|db|db-wal|db-shm|tfstate|tfvars)$/i;
 const SENSITIVE_TOKEN_RE =
-  /(?:^|[^a-z0-9])(?:secrets?|credentials?|apikeys?|api_keys?|private_keys?|access_keys?|auth_tokens?|passwords?|passwds?)(?:[^a-z0-9]|$)/i;
+  /(?:^|[^a-z0-9])(?:secrets?|credentials?|apikeys?|api_keys?|private_keys?|access_keys?|auth_tokens?)(?:[^a-z0-9]|$)/i;
+/** Not for pictures and videos: "forgot-password.png" shows a page of the app. */
+const PASSWORD_TOKEN_RE =
+  /(?:^|[^a-z0-9])(?:passwords?|passwds?)(?:[^a-z0-9]|$)|كلم(?:ة|ات)[\s_-]*(?:ال)?(?:سر|مرور)(?![\u0621-\u064a])/i;
 const SAFE_DELIVERABLE_EXTENSIONS = new Set([
   "apk",
   "aab",
@@ -248,7 +277,7 @@ function isCacheableEvidenceExtension(ext: string): boolean {
   );
 }
 
-function isSafeArtifactExtension(ext: string): boolean {
+export function isSafeArtifactExtension(ext: string): boolean {
   return isCacheableEvidenceExtension(ext) || SAFE_DELIVERABLE_EXTENSIONS.has(ext);
 }
 
@@ -268,6 +297,7 @@ export function isSensitiveLocalFile(filePath: string): boolean {
   if (SENSITIVE_BASENAME_RE.test(base)) return true;
   if (SENSITIVE_EXT_RE.test(base)) return true;
   if (SENSITIVE_TOKEN_RE.test(base)) return true;
+  if (PASSWORD_TOKEN_RE.test(base) && !NON_SVG_VISUAL_MEDIA_EXTENSIONS.has(extractFileExtension(base))) return true;
 
   if (GUI_CLOUDROOM_SEG_RE.test(norm)) {
     const inSafePluginData = SAFE_PLUGIN_DATA_RE.test(norm);
@@ -362,6 +392,15 @@ export function getCachedEvidenceFilePath(
   if (!canon) return null;
   const hash = crypto.createHash("sha256").update(canon).digest("hex").slice(0, 32);
   return path.join(cacheRoot, `evc_${hash}.${ext}`);
+}
+
+export function resolveEvidenceCacheRoot(db: CommandCenterDb): string {
+  const dbPath = db.getDbFilePath();
+  const baseDir =
+    dbPath && dbPath !== ":memory:"
+      ? path.dirname(path.resolve(dbPath))
+      : path.join(os.tmpdir(), "cloudroom-command-center-evidence-cache");
+  return path.join(baseDir, "evidence-cache");
 }
 
 const ORPHAN_TMP_MAX_AGE_MS = 5 * 60_000;
@@ -787,6 +826,13 @@ export async function buildEvidenceMediaResponse(
   return new Response(stream, { status: 200, headers });
 }
 
+/** Why the policy refuses a path: it may hold secrets, or it lies outside the project folders. */
+function refusedPathError(target: string): string {
+  return isSensitiveLocalFile(target)
+    ? fileError("FILE_PROTECTED", "Sensitive file blocked.")
+    : fileError("FILE_OUTSIDE_PROJECTS", "Path outside allowed project roots.");
+}
+
 /**
  * Reads local text/report evidence safely (<= 512 KiB, non-binary).
  */
@@ -795,11 +841,14 @@ export async function buildEvidenceTextResponse(
   policy?: EvidencePathPolicy,
 ): Promise<Response> {
   if (!rawPath || !isSafeAbsoluteLocalPath(rawPath)) {
-    return jsonResponse(400, { ok: false, error: "Valid absolute local path required" });
+    return jsonResponse(400, {
+      ok: false,
+      error: fileError("FILE_PATH_INVALID", "Valid absolute local path required"),
+    });
   }
   const normalizedTarget = normalizeForPlatform(rawPath);
   if (!isPathWithinPolicy(normalizedTarget, policy)) {
-    return jsonResponse(403, { ok: false, error: "Path outside allowed project roots" });
+    return jsonResponse(403, { ok: false, error: refusedPathError(normalizedTarget) });
   }
 
   let real: string;
@@ -811,7 +860,10 @@ export async function buildEvidenceTextResponse(
   } catch {
     const fallback = await resolveCachedEvidenceFallback(normalizedTarget, policy);
     if (!fallback) {
-      return jsonResponse(404, { ok: false, error: "Report file not found" });
+      return jsonResponse(404, {
+        ok: false,
+        error: fileError("FILE_NOT_FOUND", "Report file not found"),
+      });
     }
     real = fallback.real;
     info = fallback.info;
@@ -819,15 +871,21 @@ export async function buildEvidenceTextResponse(
   }
 
   if (!info.isFile()) {
-    return jsonResponse(400, { ok: false, error: "Target is not a file" });
+    return jsonResponse(400, {
+      ok: false,
+      error: fileError("FILE_TYPE_NOT_SHOWN", "Target is not a file"),
+    });
   }
   if (!servedFromCache && !isPathWithinPolicy(real, policy)) {
-    return jsonResponse(403, { ok: false, error: "Path outside allowed project roots" });
+    return jsonResponse(403, { ok: false, error: refusedPathError(real) });
   }
 
   const ext = extractFileExtension(real);
   if (!TEXT_REPORT_EXTENSIONS.has(ext)) {
-    return jsonResponse(403, { ok: false, error: "File type not allowed for text preview" });
+    return jsonResponse(403, {
+      ok: false,
+      error: fileError("FILE_TYPE_NOT_SHOWN", "File type not allowed for text preview"),
+    });
   }
 
   if (!servedFromCache) {
@@ -840,17 +898,26 @@ export async function buildEvidenceTextResponse(
   try {
     const readRes = await readBoundedFileNoFollow(real, EVIDENCE_TEXT_MAX_BYTES);
     if (!readRes.ok) {
-      return jsonResponse(400, { ok: false, error: "Target is not a file" });
+      return jsonResponse(400, {
+        ok: false,
+        error: fileError("FILE_TYPE_NOT_SHOWN", "Target is not a file"),
+      });
     }
     sizeBytes = readRes.size;
     truncated = readRes.truncated;
     buf = readRes.buf;
   } catch {
-    return jsonResponse(500, { ok: false, error: "Could not read report file" });
+    return jsonResponse(500, {
+      ok: false,
+      error: fileError("FILE_UNREADABLE", "Could not read report file"),
+    });
   }
 
   if (buf.includes(0)) {
-    return jsonResponse(415, { ok: false, error: "Binary file cannot be previewed as text" });
+    return jsonResponse(415, {
+      ok: false,
+      error: fileError("FILE_TYPE_NOT_SHOWN", "Binary file cannot be previewed as text"),
+    });
   }
 
   return jsonResponse(200, {
@@ -870,6 +937,28 @@ export type LocalOpenResult = {
   error?: string;
 };
 
+/** From this length on Explorer shows the Documents or Desktop folder instead and reports nothing. */
+const EXPLORER_MAX_PATH = 260;
+
+/**
+ * Explorer splits its command line at commas and shows the Documents folder for a path it cannot
+ * read, so callers quote the path themselves (a Windows path cannot contain a quote).
+ */
+function runExplorer(commandLine: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    execFile(
+      "explorer.exe",
+      [commandLine],
+      { timeout: 10_000, windowsVerbatimArguments: true },
+      (err) => {
+        // explorer.exe exits with code 1 even when it showed the folder.
+        if (!err || Number((err as { code?: unknown }).code) === 1) resolve();
+        else reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Opens safe media/report files in the default app, or safely reveals packages/executables
  * (such as `.apk`, `.zip`, `.exe`) in Explorer/Finder without ever executing them.
@@ -881,11 +970,15 @@ export async function openOrRevealLocalAsset(
   policy?: EvidencePathPolicy,
 ): Promise<LocalOpenResult> {
   if (!isSafeAbsoluteLocalPath(rawPath)) {
-    return { ok: false, action: "reveal", error: "Path must be an absolute local path." };
+    return {
+      ok: false,
+      action: "reveal",
+      error: fileError("FILE_PATH_INVALID", "Path must be an absolute local path."),
+    };
   }
   const normalizedTarget = normalizeForPlatform(rawPath);
   if (!isPathWithinPolicy(normalizedTarget, policy)) {
-    return { ok: false, action: "reveal", error: "Path outside allowed project roots." };
+    return { ok: false, action: "reveal", error: refusedPathError(normalizedTarget) };
   }
 
   let real: string;
@@ -897,48 +990,39 @@ export async function openOrRevealLocalAsset(
   } catch {
     const fallback = await resolveCachedEvidenceFallback(normalizedTarget, policy);
     if (!fallback) {
-      return { ok: false, action: "reveal", error: "File not found on disk." };
+      return {
+        ok: false,
+        action: "reveal",
+        error: fileError("FILE_NOT_FOUND", "File not found on disk."),
+      };
     }
     real = fallback.real;
     info = fallback.info;
     servedFromCache = true;
   }
   if (!servedFromCache && !isPathWithinPolicy(real, policy)) {
-    return { ok: false, action: "reveal", error: "Path outside allowed project roots." };
+    return { ok: false, action: "reveal", error: refusedPathError(real) };
   }
 
   const ext = extractFileExtension(real);
+  const isFolder = info.isDirectory();
+  // On macOS an application is a folder (`Tool.app`), and opening it would start it.
+  const isProgramFolder = isFolder && platform === "darwin" && ext !== "";
   const action: "open" | "reveal" =
-    reveal || info.isDirectory()
-      ? reveal
-        ? "reveal"
-        : "open"
-      : SAFE_OPEN_EXTENSIONS.has(ext)
-        ? "open"
-        : "reveal";
+    !reveal && !isProgramFolder && (isFolder || SAFE_OPEN_EXTENSIONS.has(ext)) ? "open" : "reveal";
 
   if (platform === "win32") {
     const winPath = path.win32.normalize(real.replaceAll("/", "\\"));
+    if ((action === "reveal" || isFolder) && winPath.length >= EXPLORER_MAX_PATH) {
+      return { ok: false, action };
+    }
     if (action === "reveal") {
-      // Avoid explorer.exe comma argument splitting when a filename/folder contains `,`.
-      const explorerArgs = winPath.includes(",")
-        ? [path.win32.dirname(winPath)]
-        : [`/select,${winPath}`];
-      await new Promise<void>((resolve, reject) => {
-        execFile("explorer.exe", explorerArgs, { timeout: 10_000 }, (err) => {
-          if (!err) {
-            resolve();
-            return;
-          }
-          const code = (err as { code?: unknown }).code;
-          // explorer.exe often exits with code 1 even on success.
-          if ((code === 1 || code === "1") && !err.message.includes("ENOENT")) {
-            resolve();
-            return;
-          }
-          reject(err);
-        });
-      });
+      await runExplorer(`/select,"${winPath}"`);
+      return { ok: true, action };
+    }
+    if (isFolder) {
+      // Never through a shell: asked for the folder `build`, it starts a `build.cmd` beside it.
+      await runExplorer(`"${winPath}"`);
       return { ok: true, action };
     }
 
@@ -985,10 +1069,13 @@ export async function openExternalHttpUrl(
   try {
     parsed = new URL(rawUrl.trim());
   } catch {
-    return { ok: false, error: "Invalid URL." };
+    return { ok: false, error: fileError("LINK_NOT_A_WEB_PAGE", "Invalid URL.") };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, error: "Only http:// and https:// URLs are allowed." };
+    return {
+      ok: false,
+      error: fileError("LINK_NOT_A_WEB_PAGE", "Only http:// and https:// URLs are allowed."),
+    };
   }
   const safeHref = parsed.toString();
 
@@ -1427,29 +1514,29 @@ export async function resolveAndPreviewChatFile(
 ): Promise<ChatFilePreviewResult> {
   const { pathText, line } = stripFileFragmentAndLine(rawHref);
   if (!pathText || pathText.includes("\0") || /^[\\/]{2}/.test(pathText)) {
-    return { ok: false, kind: "external", resolvedPath: "", name: "", ext: "", line: null, error: "Network UNC or invalid file path blocked." };
+    return { ok: false, kind: "external", resolvedPath: "", name: "", ext: "", line: null, error: fileError("FILE_PATH_INVALID", "Network UNC or invalid file path blocked.") };
   }
 
   let candidate = pathText;
   if (!isSafeAbsoluteLocalPath(candidate)) {
     const cleanRel = candidate.replace(/^\.\//, "");
     if (/^[\\/]{2}/.test(cleanRel) || /^\\/.test(cleanRel)) {
-      return { ok: false, kind: "external", resolvedPath: "", name: "", ext: "", line: null, error: "Network UNC paths are blocked." };
+      return { ok: false, kind: "external", resolvedPath: "", name: "", ext: "", line: null, error: fileError("FILE_PATH_INVALID", "Network UNC paths are blocked.") };
     }
     if (opts.projectSourcePath && opts.projectSourcePath.trim()) {
       candidate = path.resolve(opts.projectSourcePath.trim(), cleanRel);
     } else if (opts.policy.allowedRoots && opts.policy.allowedRoots.length > 0) {
       candidate = path.resolve(opts.policy.allowedRoots[0]!, cleanRel);
     } else {
-      return { ok: false, kind: "external", resolvedPath: "", name: "", ext: "", line, error: "Cannot resolve relative path without project folder." };
+      return { ok: false, kind: "external", resolvedPath: "", name: "", ext: "", line, error: fileError("FILE_PATH_INVALID", "Cannot resolve relative path without project folder.") };
     }
   }
   const normCandidate = normalizeForPlatform(candidate);
   if (!isSafeAbsoluteLocalPath(normCandidate)) {
-    return { ok: false, kind: "external", resolvedPath: "", name: "", ext: "", line: null, error: "Network UNC or invalid file path blocked." };
+    return { ok: false, kind: "external", resolvedPath: "", name: "", ext: "", line: null, error: fileError("FILE_PATH_INVALID", "Network UNC or invalid file path blocked.") };
   }
   if (isSensitiveLocalFile(normCandidate)) {
-    return { ok: false, kind: "external", resolvedPath: "", name: path.basename(candidate), ext: extractFileExtension(candidate), line, error: "Sensitive file blocked." };
+    return { ok: false, kind: "external", resolvedPath: "", name: path.basename(candidate), ext: extractFileExtension(candidate), line, error: fileError("FILE_PROTECTED", "Sensitive file blocked.") };
   }
   const verifiedPolicy: EvidencePathPolicy | null = opts.allowVerifiedThreadFile
     ? {
@@ -1461,7 +1548,7 @@ export async function resolveAndPreviewChatFile(
       }
     : null;
   if (!opts.allowVerifiedThreadFile && !isPathWithinPolicy(normCandidate, opts.policy)) {
-    return { ok: false, kind: "external", resolvedPath: "", name: path.basename(candidate), ext: extractFileExtension(candidate), line, error: "Path outside allowed project roots or sensitive file blocked." };
+    return { ok: false, kind: "external", resolvedPath: "", name: path.basename(candidate), ext: extractFileExtension(candidate), line, error: fileError("FILE_OUTSIDE_PROJECTS", "Path outside allowed project roots or sensitive file blocked.") };
   }
 
   let real: string;
@@ -1470,17 +1557,17 @@ export async function resolveAndPreviewChatFile(
     real = await realpath(normCandidate);
     info = await stat(real);
   } catch {
-    return { ok: false, kind: "external", resolvedPath: candidate, name: path.basename(candidate), ext: extractFileExtension(candidate), line, error: "File not found on disk." };
+    return { ok: false, kind: "external", resolvedPath: candidate, name: path.basename(candidate), ext: extractFileExtension(candidate), line, error: fileError("FILE_NOT_FOUND", "File not found on disk.") };
   }
 
   if (isSensitiveLocalFile(real)) {
-    return { ok: false, kind: "external", resolvedPath: "", name: path.basename(real), ext: extractFileExtension(real), line, error: "Sensitive file blocked." };
+    return { ok: false, kind: "external", resolvedPath: "", name: path.basename(real), ext: extractFileExtension(real), line, error: fileError("FILE_PROTECTED", "Sensitive file blocked.") };
   }
   const insidePrimaryPolicy = isPathWithinPolicy(real, opts.policy);
   const insideVerifiedRoots =
     insidePrimaryPolicy || (verifiedPolicy ? isPathWithinPolicy(real, verifiedPolicy) : false);
   if (!opts.allowVerifiedThreadFile && !insidePrimaryPolicy) {
-    return { ok: false, kind: "external", resolvedPath: "", name: path.basename(real), ext: extractFileExtension(real), line, error: "Path outside allowed project roots or sensitive file blocked." };
+    return { ok: false, kind: "external", resolvedPath: "", name: path.basename(real), ext: extractFileExtension(real), line, error: fileError("FILE_OUTSIDE_PROJECTS", "Path outside allowed project roots or sensitive file blocked.") };
   }
   if (!info.isFile()) {
     return { ok: true, kind: "external", isDirectory: info.isDirectory(), resolvedPath: real, name: path.basename(real), ext: "", line };
@@ -1544,11 +1631,27 @@ export async function resolveAndPreviewChatFile(
         truncated: readRes.truncated,
       };
     } catch {
-      return { ok: false, kind: "external", resolvedPath: real, name, ext, line, error: "Could not read file." };
+      return { ok: false, kind: "external", resolvedPath: real, name, ext, line, error: fileError("FILE_UNREADABLE", "Could not read file.") };
     }
   }
 
   return { ok: true, kind: "external", isDirectory: false, resolvedPath: real, name, ext, line };
+}
+
+const DOCUMENT_PREVIEW_EXTENSIONS = new Set(["pdf", "docx", "xlsx", "pptx"]);
+
+/**
+ * Whether Cloudroom's own file preview shows this answer. Packages, scripts, folders and files
+ * outside the projects are shown in their place on the disk instead.
+ */
+export function fitsCloudroomPreview(res: ChatFilePreviewResult): boolean {
+  if (!res.ok || !res.resolvedPath || res.isDirectory || res.revealOnly) return false;
+  return (
+    res.kind !== "external" ||
+    DOCUMENT_PREVIEW_EXTENSIONS.has(res.ext) ||
+    VIDEO_EXTENSIONS.has(res.ext) ||
+    AUDIO_EXTENSIONS.has(res.ext)
+  );
 }
 
 /**

@@ -1,46 +1,75 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
+import { isolated } from "../shared/isolated";
+import { putOffByManager, sayInBoardLanguage, stoodStill } from "./board-language";
 import type { CommandCenterDb } from "./db";
 import {
   breakAutonomousProjectDeadlock,
   checkGmWaitingHoldsForProject,
   clearProviderHealthRotationCooldowns,
-  dispatchTaskStep,
+  describeUnmergedWork,
   ensureProjectGmThread,
-  evaluateAndRouteReviewTask,
   healFullAutonomousProjects,
+  isComparing,
+  isExplicitlyStoppedTask,
+  isTaskAtWork,
   kickAutoSwarmQueue,
+  isPlanWaiting,
+  planProjectWithoutPlan,
   publishSnapshot,
   reconcileActiveWorkersWithModelController,
   resolveStaleExecutiveReviews,
+  reviewWaitingWork,
   rotateStaleGmThreadsIfIdle,
+  settleLostStarts,
+  settleTournament,
+  startOrQueueTask,
   verifyGoalCompletionOrContinue,
 } from "./orchestrator";
+import { startingTaskIds } from "./task-start";
 import { syncUnifiedModelController } from "./unified-model-controller";
 import { raiseWorkerObstacle, sweepTimedOutEscalations } from "./escalations";
 import { maybeCompactThreadContext } from "./context-hygiene";
-import { checkSilentStall, handleLoopGuardIntervention } from "./loop-guard";
+import { findSilentStall, handleLoopGuardIntervention, noteLoopGuardSweep } from "./loop-guard";
+import { MISSED_TURN_AFTER_MS, checkWorker } from "./missed-turns";
+import { followFinalApproval } from "./final-approval";
+import { goOnWithDesigns } from "./design-choice";
+import { judgeOpenQuestions, sendBackConfusingQuestions } from "./owner-question";
+import { isStillWanted } from "./team-orchestrator";
+import { goOnWithoutTestDevice } from "./test-devices";
+import { retryQuarantinedTasks } from "./quarantine";
 import {
   hydrateTaskEnvironmentFromThread,
-  processMergeQueueForProject,
   recoverStaleConflictResolvers,
+  runChecksAfterMerges,
+  startMergeTrain,
 } from "./merge-train";
-import { extractAndRecordSupportThreadTokenUsage } from "./cost-governor";
+import { endBudgetPause, extractAndRecordSupportThreadTokenUsage, stopForBudget } from "./cost-governor";
 import { tickOvernightMissionLifecycle } from "./overnight-mission";
-import { classifyBlockedTaskHandling } from "../shared/model";
-import { publishBoardSite } from "./site-publisher";
+import { classifyBlockedTaskHandling, isMergeUnderWay, type TaskItem } from "../shared/model";
+import { refreshProjectMemoryFromBoard } from "./project-memory";
+import { repairLimit } from "./review-rounds";
+import { refreshBoardSite } from "./site-publisher";
 import { discoverHostCapabilities } from "./capability-registry";
 import { refreshProviderTelemetry } from "./provider-telemetry";
 import {
   autoResolveAutonomousInteractions,
   syncAllActivePendingInteractions,
 } from "./interaction-bridge";
-import { sendPhonePushAlert } from "./phone-push";
-import {
-  detectProjectVerifyCommands,
-  runProjectVerificationHarness,
-} from "./verification-harness";
+import { sendHeldPhoneAlerts, sendPhonePushAlert } from "./phone-push";
+import { repeatStops } from "./project-stop";
+import { bringBackPutOff, tellManagersOfPutOff } from "./put-off";
+import { redactSensitiveText } from "./redaction";
+import { endRestingSessions } from "./resting-agents";
+import { sendScreenNotice } from "./screen-notice";
+import { readThreadOverview } from "./thread-overview";
+import { detectProjectVerifyCommands } from "./verification-harness";
 
 export const STALE_WORKER_MS = 15 * 60 * 1000;
+/** A task may be marked as running without an agent this long, e.g. while a seat's chat works on it. */
+const NO_AGENT_MS = 5 * 60_000;
+/** Starting and merging work can take minutes: after this long the list of chats is read again. */
+const MAX_CHAT_LIST_AGE_MS = 20_000;
 const qaInFlightByProject = new Set<string>();
 
 export function clearWatchdogState(): void {
@@ -71,7 +100,7 @@ export async function checkAndCloseCompletedMilestones(
   for (const ms of milestones) {
     const tasks = snap.tasks.filter((t) => t.milestoneId === ms.id);
     if (tasks.length === 0) continue;
-    const allDone = tasks.every((t) => t.stage === "done");
+    const allDone = tasks.every((t) => t.stage === "done" && !isMergeUnderWay(t.mergeStatus));
     if (!allDone) continue;
 
     db.upsertMilestone({
@@ -83,30 +112,31 @@ export async function checkAndCloseCompletedMilestones(
       targetDate: ms.targetDate,
       status: "done",
     });
+    const say = sayInBoardLanguage(db);
+    const title = say(`اكتملت مرحلة: ${ms.title}`, `A stage is finished: ${ms.title}`);
+    const reason = say(`أُنجزت كل أعمالها: ${tasks.length}`, `All of its work is done: ${tasks.length}`);
     db.logActivity({
       projectId,
       taskId: null,
       actorSeatId: "seat_gm",
       kind: "milestone_completed",
-      summary: `Milestone closed autonomously: ${ms.title}`,
+      summary: title,
     });
-    const ar = db.getLocale() === "ar";
-    room.realtime.publish("owner-attention", {
+    sendScreenNotice(room, {
+      key: null,
       kind: "milestone",
       projectId,
       projectName: project.name,
       taskId: null,
-      title: ar ? `اكتمل المعلم: ${ms.title}` : `Milestone completed: ${ms.title}`,
-      reason: ar
-        ? `تم إنهاء جميع المهام (${tasks.length})`
-        : `All tasks finished (${tasks.length})`,
+      title,
+      reason,
       createdAt: Date.now(),
     });
     void sendPhonePushAlert(room, db, {
       category: "milestone",
       threadId: project.gmThreadId ?? db.getGmThreadId(),
-      title: ar ? `اكتمل المعلم: ${ms.title}` : `Milestone completed: ${ms.title}`,
-      text: `${project.name} (${tasks.length} tasks done)`,
+      title,
+      text: `${project.name}. ${reason}`,
     }).catch(() => undefined);
     closed.push(ms.id);
 
@@ -118,19 +148,17 @@ export async function checkAndCloseCompletedMilestones(
       try {
         const retired = db.retireProjectAgent({
           seatId: seat.id,
-          reason: `Milestone completed: ${ms.title}`,
+          reason: title,
           retiredBy: "watchdog",
         });
-        const ar = db.getLocale() === "ar";
-        room.realtime.publish("owner-attention", {
+        sendScreenNotice(room, {
+          key: null,
           kind: "team",
           projectId,
           projectName: project.name,
           taskId: null,
-          title: ar
-            ? `تقاعد تلقائي لوكيل: ${retired.name}`
-            : `Agent auto-retired: ${retired.name}`,
-          reason: ar ? `اكتمل المعلم: ${ms.title}` : `Milestone completed: ${ms.title}`,
+          title: say(`غادر ${isolated(retired.name)} الفريق`, `${isolated(retired.name)} left the team`),
+          reason: retired.retireReason,
           createdAt: Date.now(),
         });
       } catch {
@@ -145,11 +173,12 @@ export async function checkAndCloseCompletedMilestones(
         .milestones.filter((m) => m.projectId === projectId && m.status !== "done");
       const msg = [
         `[AUTONOMOUS MILESTONE AUDIT] Project: ${project.name} (${projectId})`,
-        `Milestone completed: ${ms.title} (${tasks.length} tasks done).`,
+        `Milestone completed: ${ms.title} (tasks done: ${tasks.length}).`,
+        describeUnmergedWork(tasks),
         project.ultimateGoal ? `Ultimate goal: ${project.ultimateGoal}` : "",
         remainingMs.length > 0
           ? `Remaining milestones: ${remainingMs.map((m) => m.title).join(", ")}. Verify deliverables, dynamically refine remaining backlog tasks/subtasks via hq_replan_project_scope if needed (never alter done tasks), and advance queued work.`
-          : "All milestones appear complete. Verify the ultimate goal against factual evidence and prepare Final Owner Sign-Off (never mark critical/external launches done without owner confirmation).",
+          : "All milestones appear complete. Verify the ultimate goal against factual evidence. Create tasks for what is missing; if nothing is missing and all tasks are done, call hq_set_project_goal with status='completed' and completionSummary to ask the owner for his final approval (never mark critical/external launches done without owner confirmation).",
       ]
         .filter(Boolean)
         .join("\n");
@@ -161,22 +190,16 @@ export async function checkAndCloseCompletedMilestones(
     } catch (err) {
       room.log.warn(`Could not send milestone audit to GM for ${projectId}: ${String(err)}`);
     }
-
-    if (project.autoPublishSiteOnMilestone) {
-      try {
-        const existingSite = db.getPublishedSite();
-        await publishBoardSite(room, db, {
-          slug: existingSite?.slug,
-          isPublic: existingSite?.isPublic ?? false,
-        });
-      } catch (err) {
-        room.log.warn(`Auto-publish site failed after milestone ${ms.id}: ${String(err)}`);
-      }
-    }
   }
 
   if (closed.length > 0) {
     publishSnapshot(room, db);
+    if (project.autoPublishSiteOnMilestone) {
+      // Not awaited: an upload can take a minute, and the schedules of all plugins wait for each other.
+      void refreshBoardSite(room, db).catch((err) => {
+        room.log.warn(`The board page could not be updated after a milestone: ${redactSensitiveText(String(err)).slice(0, 200)}`);
+      });
+    }
     const lastClosedTitle =
       milestones.find((m) => m.id === closed[closed.length - 1])?.title ?? closed[0]!;
     try {
@@ -193,6 +216,20 @@ export async function checkAndCloseCompletedMilestones(
     }
   }
   return closed;
+}
+
+/** Nobody works on it although it is marked as running, so it blocks a work slot for nothing. */
+function hasNoAgent(db: CommandCenterDb, task: TaskItem, now: number): boolean {
+  return (
+    task.stage === "doing" &&
+    task.ownerKind === "agent" &&
+    !task.activeThreadId &&
+    !isComparing(task) &&
+    !startingTaskIds.has(task.id) &&
+    now - Math.max(task.updatedAt, task.lastHeartbeatAt ?? 0) >= NO_AGENT_MS &&
+    !db.findOpenTakeoverByTask(task.id) &&
+    !db.findOpenEscalationByTask(task.id)
+  );
 }
 
 /**
@@ -232,7 +269,8 @@ export async function runWatchdogSweep(
       rotatedGmThreads: [],
     };
   }
-  db.setLastWatchdogRunAt(now);
+  const say = sayInBoardLanguage(db);
+  noteLoopGuardSweep(now);
 
   // 0a. Clear expired provider rate-limit blocks FIRST so elapsed cooldowns never mask live telemetry.
   const clearedProviders = db.clearExpiredProviderBlocks(now);
@@ -278,11 +316,17 @@ export async function runWatchdogSweep(
 
   // 0b2. Keep Cloudroom + New Thread default provider & active worker models synced with Unified Model Controller.
   await syncUnifiedModelController(room, db, { now }).catch(() => undefined);
-  await reconcileActiveWorkersWithModelController(room, db, now).catch(() => []);
+  let chats = await readThreadOverview(room);
+  const chatsReadAt = Date.now();
+  // Not awaited: ending an agent takes up to two minutes, and everything else goes on meanwhile.
+  void repeatStops(room, db, chats).catch((err) => {
+    if (!isDisposed()) room.log.warn(`Not everybody could be stopped: ${redactSensitiveText(String(err)).slice(0, 240)}`);
+  });
+  await reconcileActiveWorkersWithModelController(room, db, now, chats).catch(() => []);
 
   // 0c. Rotate any idle GM/Ops/seat threads whose tool fingerprint is outdated, provider is unhealthy,
   //     or a higher-priority provider has recovered / been reordered by the owner.
-  const rotatedGmThreads = await rotateStaleGmThreadsIfIdle(room, db);
+  const rotatedGmThreads = await rotateStaleGmThreadsIfIdle(room, db, chats);
   if (isDisposed()) {
     return {
       recoveredTasks: [],
@@ -297,6 +341,9 @@ export async function runWatchdogSweep(
     };
   }
 
+  // Agents whose start got lost in a reload, also in projects the loop below skips.
+  await settleLostStarts(room, db);
+
   const snap = db.getSnapshot();
   const recoveredTasks: string[] = [];
   const kickedTasks: string[] = [];
@@ -306,8 +353,17 @@ export async function runWatchdogSweep(
   const deadlockBrokenProjects: string[] = [];
   const deadlockEscalatedToHuman: string[] = [];
 
+  // All of Cloudroom stands still while this check computes, so it lets others in between its steps.
   for (const project of snap.projects) {
-    if (project.pausedByOwner) continue;
+    await nextTurn();
+    if (isDisposed()) break;
+    refreshProjectMemoryFromBoard(db, project.projectId);
+    if (project.pausedByOwner) {
+      if (!endBudgetPause(room, db, project.projectId, now)) continue;
+      project.pausedByOwner = false;
+    } else if (!project.hidden && (await stopForBudget(room, db, project.projectId, { now }))) {
+      continue;
+    }
     if (project.status === "paused" && project.autonomyMode === "full_autonomous") {
       db.updateProjectProfile({
         projectId: project.projectId,
@@ -328,95 +384,128 @@ export async function runWatchdogSweep(
     }
     if (project.status !== "active") continue;
 
-    // 1. Stale worker recovery
-    const activeTasks = snap.tasks.filter(
-      (t) =>
-        t.projectId === project.projectId &&
-        t.stage === "doing" &&
-        t.ownerKind === "agent" &&
-        t.activeThreadId !== null,
-    );
+    if (isPlanWaiting(db, project.projectId) || !snap.tasks.some((t) => t.projectId === project.projectId)) {
+      planProjectWithoutPlan(room, db, project, now, isDisposed);
+    }
 
-    for (const task of activeTasks) {
-      if (db.findOpenTakeoverByTask(task.id)) continue;
-      if (!task.environmentId && task.activeThreadId) {
+    // 1. Stale worker recovery
+    const doing = db
+      .listProjectTasks(project.projectId)
+      .filter((t) => t.stage === "doing" && t.ownerKind === "agent");
+
+    for (const { id } of doing) {
+      if (isDisposed()) break;
+      // Earlier tasks can take minutes here, so look at this one as it is now.
+      const task = db.getTask(id);
+      if (!task || db.findOpenTakeoverByTask(id)) continue;
+      if (isComparing(task)) {
+        // In the background: its checks can take minutes, and the sweep holds up the schedules of every plugin.
+        void settleTournament(room, db, task).catch((err) =>
+          room.log.warn(`Comparing two agents failed for ${id}: ${redactSensitiveText(String(err)).slice(0, 240)}`),
+        );
+        continue;
+      }
+      if (hasNoAgent(db, task, now)) {
+        db.updateTask(id, { stage: "backlog" }, "owner");
+        db.logActivity({
+          projectId: project.projectId,
+          taskId: id,
+          actorSeatId: task.assignedSeatId,
+          kind: "watchdog_requeued",
+          summary: say(
+            `لم يكن أحد يعمل على هذا، فعاد ينتظر دوره: ${task.title.slice(0, 80)}`,
+            `Nobody was working on this, so it waits for its turn again: ${task.title.slice(0, 80)}`,
+          ),
+        });
+        continue;
+      }
+      if (task.stage !== "doing" || !task.activeThreadId) continue;
+      if (!task.environmentId || !task.branchName) {
         await hydrateTaskEnvironmentFromThread(room, db, task.id, task.activeThreadId).catch(
           () => undefined,
         );
       }
       const lastSeen = task.lastHeartbeatAt ?? task.updatedAt;
-      if (now - lastSeen < staleMs) {
-        if (project.autonomyMode !== "supervised" && task.activeThreadId) {
-          const stall = checkSilentStall(task.activeThreadId, lastSeen, now);
-          if (stall) {
-            await handleLoopGuardIntervention(room, db, task, stall, {
-              onEscalateOrRetry: async (tid, reason) => {
-                await raiseWorkerObstacle(room, db, {
-                  taskId: tid,
-                  summary: reason,
-                  source: "watchdog",
-                });
-              },
-            });
-          }
+      if (project.autonomyMode !== "supervised") {
+        const stall = await findSilentStall(room, task.activeThreadId, lastSeen, now);
+        if (stall) {
+          await handleLoopGuardIntervention(room, db, task, stall, {
+            onEscalateOrRetry: async (tid, reason, details) => {
+              await raiseWorkerObstacle(room, db, {
+                taskId: tid,
+                summary: reason,
+                details,
+                source: "watchdog",
+              });
+            },
+          });
+          continue;
         }
+      }
+      if (now - lastSeen < Math.min(staleMs, MISSED_TURN_AFTER_MS)) continue;
+
+      const worker = await checkWorker(room, db, task, now);
+      if (worker === "missed") {
+        recoveredTasks.push(task.id);
+        db.logActivity({
+          projectId: project.projectId,
+          taskId: task.id,
+          actorSeatId: task.assignedSeatId,
+          kind: "watchdog_recovered",
+          summary: say(`أنهى الوكيل عمله ولم ينتبه أحد، ويكمل الفريق الآن: ${task.title}`, `The agent was done and nobody had noticed. The team goes on now: ${task.title}`),
+        });
         continue;
       }
-
-      let inactive = false;
-      try {
-        const thread = await room.sdk.threads.get({ threadId: task.activeThreadId! });
-        const status = (thread as unknown as { status?: string }).status;
-        if (
-          !thread ||
-          thread.archivedAt != null ||
-          thread.deletedAt != null ||
-          status === "idle" ||
-          status === "error" ||
-          status === "stopped"
-        ) {
-          inactive = true;
-        }
-      } catch {
-        inactive = true;
-      }
-
-      if (!inactive) continue;
+      if (worker === "working" || worker === "unknown") continue;
+      // An open question goes on with its answer: asking it again would only use up the managers' attempts.
+      if (db.findOpenEscalationByTask(task.id)) continue;
+      // The normal flow gets its time after the end of a turn.
+      if (worker === "ended" && now - lastSeen < staleMs) continue;
+      const fresh = db.getTask(id);
+      if (fresh?.stage !== "doing" || fresh.activeThreadId !== task.activeThreadId) continue;
+      // The owner may have stepped in while the host answered.
+      if (db.findOpenTakeoverByTask(id)) continue;
 
       if (
         project.autonomyMode !== "supervised" &&
-        task.autoRevisionCount < project.maxAutoRevisions
+        task.autoRevisionCount < repairLimit(project)
       ) {
-        db.updateTask(
-          task.id,
-          { autoRevisionCount: task.autoRevisionCount + 1 },
-          "owner",
-        );
+        db.updateTask(task.id, { autoRevisionCount: task.autoRevisionCount + 1 }, "owner");
         try {
-          await dispatchTaskStep(room, db, task.id, {
+          const result = await startOrQueueTask(room, db, task.id, {
             force: true,
+            respectExplicitStop: true,
             feedback:
               "Watchdog recovery: previous worker became inactive before finishing. Verify state and submit factual evidence.",
           });
+          if (!isTaskAtWork(result)) {
+            // It waits in the queue: nothing was recovered, and no attempt was used.
+            db.updateTask(task.id, { autoRevisionCount: task.autoRevisionCount }, "owner");
+            continue;
+          }
           recoveredTasks.push(task.id);
           db.logActivity({
             projectId: project.projectId,
             taskId: task.id,
             actorSeatId: task.assignedSeatId,
             kind: "watchdog_recovered",
-            summary: `Watchdog recovered inactive worker: ${task.title}`,
+            summary: say(`توقف الوكيل عن العمل، فبدأ وكيل من جديد: ${task.title}`, `The agent had stopped working, so an agent started again: ${task.title}`),
           });
         } catch (err) {
+          room.log.warn(`No new start for the silent work ${task.id}: ${redactSensitiveText(String(err)).slice(0, 260)}`);
           db.updateTask(
             task.id,
-            { stage: "blocked", lastError: `Watchdog recovery failed: ${String(err).slice(0, 260)}` },
+            { stage: "blocked", lastError: say("توقف الوكيل عن العمل، وتعذّر تشغيله من جديد.", "The agent stopped working and could not be started again.") },
             "owner",
           );
         }
       } else if (project.autonomyMode !== "supervised") {
         await raiseWorkerObstacle(room, db, {
           taskId: task.id,
-          summary: "Worker became inactive past stale threshold after automatic retries.",
+          summary: say(
+            "لم يعطِ الوكيل أي إشارة منذ مدة، ولم ينفع تشغيله من جديد.",
+            "The agent gave no sign of life for a long time, and starting it again did not help.",
+          ),
           source: "watchdog",
         });
       } else {
@@ -424,7 +513,7 @@ export async function runWatchdogSweep(
           task.id,
           {
             stage: "blocked",
-            lastError: "Worker became inactive past stale threshold. Owner review or retry needed.",
+            lastError: say("توقف الوكيل عن العمل قبل أن يكمله.", "The agent stopped working before it was finished."),
           },
           "owner",
         );
@@ -433,7 +522,7 @@ export async function runWatchdogSweep(
           taskId: task.id,
           actorSeatId: task.assignedSeatId,
           kind: "watchdog_blocked",
-          summary: `Watchdog flagged stale worker as blocked: ${task.title}`,
+          summary: say(`توقف الوكيل عن العمل قبل أن يكمله: ${task.title}`, `The agent stopped working before it was finished: ${task.title}`),
         });
       }
     }
@@ -448,6 +537,8 @@ export async function runWatchdogSweep(
           !db.findOpenEscalationByTask(t.id),
       );
       for (const blocked of orphanedBlocked) {
+        // Explicitly stopped (owner `owner_hold` or GM stop): only an explicit redispatch resumes it.
+        if (isExplicitlyStoppedTask(blocked)) continue;
         const mode = classifyBlockedTaskHandling({
           task: blocked,
           project,
@@ -461,10 +552,7 @@ export async function runWatchdogSweep(
               {
                 blockedKind: "gm_dependency_hold",
                 blockedReason: (
-                  latestEsc?.resolutionSummary?.trim() ||
-                  (db.getLocale() === "ar"
-                    ? "مؤجلة بانتظار اكتمال المتطلبات بإشراف GM"
-                    : "Deferred pending prerequisites under GM watch")
+                  latestEsc?.resolutionSummary?.trim() || putOffByManager(say)
                 ).slice(0, 400),
               },
               "owner",
@@ -480,7 +568,7 @@ export async function runWatchdogSweep(
             taskId: blocked.id,
             summary:
               blocked.lastError?.trim() ||
-              `Blocked task needs recovery: ${blocked.title}`,
+              stoodStill(say, blocked.title),
             details: blocked.lastError ?? "",
             source: "watchdog",
           });
@@ -492,66 +580,31 @@ export async function runWatchdogSweep(
       }
     }
 
+    // 2b. Tasks whose repairs did not work: one new attempt when there is news, otherwise one a day.
+    if (project.autonomyMode !== "supervised") {
+      kickedTasks.push(...(await retryQuarantinedTasks(room, db, project.projectId, now)));
+    }
+
     // 3. Kick queued Swarms (and single-agent backlog tasks in autonomous modes)
     const kicked = await kickAutoSwarmQueue(room, db, project.projectId);
     kickedTasks.push(...kicked);
 
+    await nextTurn();
+    if (isDisposed()) break;
+
     // 4. Autonomous milestone closure audit
     const closed = await checkAndCloseCompletedMilestones(room, db, project.projectId);
     auditedMilestones.push(...closed);
+    if (followFinalApproval(room, db, project.projectId, now)) publishSnapshot(room, db);
 
-    // 5. Auto-evaluate unreviewed tasks in autonomous modes (fixes critic=none bypass)
-    //    and escalate stale gm_review tasks (> 4m) to executive_review.
+    // 5. Start the reviews that nobody started or that could not be done yet, without waiting for them,
+    //    and bring the ones that wait for a GM to a decision.
     if (project.autonomyMode === "autopilot_gated" || project.autonomyMode === "full_autonomous") {
-      const reviewQueue = db
-        .getSnapshot()
-        .tasks.filter((t) => t.projectId === project.projectId && t.stage === "review");
-      for (const rev of reviewQueue) {
-        if (rev.criticVerdict === "none") {
-          try {
-            await evaluateAndRouteReviewTask(room, db, rev.id);
-          } catch (err) {
-            room.log.warn(`Watchdog critic evaluation failed for ${rev.id}: ${String(err)}`);
-          }
-          continue;
-        }
-        if (
-          rev.reviewLane === "gm_review" &&
-          rev.reviewLaneEnteredAt !== null &&
-          now - rev.reviewLaneEnteredAt >= 4 * 60 * 1000
-        ) {
-          db.updateTask(
-            rev.id,
-            { reviewLane: "executive_review", reviewLaneEnteredAt: now },
-            "owner",
-          );
-          db.logActivity({
-            projectId: project.projectId,
-            taskId: rev.id,
-            actorSeatId: "seat_gm",
-            kind: "routed_to_gm_review",
-            summary: `Escalated stale gm_review to executive_review: ${rev.title}`,
-          });
-          try {
-            const gm = await ensureProjectGmThread(room, db, project.projectId);
-            await room.sdk.threads.send({
-              threadId: gm.threadId,
-              mode: "auto",
-              input: [
-                {
-                  type: "text",
-                  text: `[PROJECT GM TECHNICAL REVIEW] Review ${rev.id} (${rev.title}) stalled in gm_review over 4m. Call hq_gm_review_task (approve_technical / request_revision / defer_waiting / escalate_owner_decision).`,
-                  mentions: [],
-                },
-              ],
-            });
-          } catch (err) {
-            room.log.warn(`Could not escalate gm_review ${rev.id} to Project GM: ${String(err)}`);
-          }
-        }
-      }
+      reviewWaitingWork(room, db, project.projectId, now);
 
       if (project.autonomyMode === "full_autonomous") {
+        await nextTurn();
+        if (isDisposed()) break;
         const healed = await healFullAutonomousProjects(room, db, {
           projectId: project.projectId,
           now,
@@ -589,6 +642,8 @@ export async function runWatchdogSweep(
         }
       }
 
+      await nextTurn();
+      if (isDisposed()) break;
       try {
         const dl = await breakAutonomousProjectDeadlock(room, db, project.projectId, {
           now,
@@ -602,7 +657,18 @@ export async function runWatchdogSweep(
         }
         if (dl.startedIds.length > 0) kickedTasks.push(...dl.startedIds);
         if (dl.escalatedTaskId) deadlockEscalatedToHuman.push(dl.escalatedTaskId);
+        // A stuck project hears about its tasks on hold from the deadlock breaker.
+        if (dl.action === "none") {
+          await checkGmWaitingHoldsForProject(room, db, project.projectId, "Hourly reminder", { hourly: true, now });
+        }
       } catch (err) {
+        // After shutdown the DB is closed; this is expected, not a warning.
+        if (isDisposed() || /database connection is not open/i.test(String(err))) {
+          room.log.debug(
+            `Autonomous deadlock breaker skipped after shutdown for ${project.projectId}: ${String(err)}`,
+          );
+          break;
+        }
         room.log.warn(
           `Autonomous deadlock breaker failed for ${project.projectId}: ${String(err)}`,
         );
@@ -611,26 +677,24 @@ export async function runWatchdogSweep(
 
     // 6. Auto-retire idle dynamic GM-hired project seats (never owner-created seats)
     const idleDynamicSeats = db.findIdleAutoRetirableSeats(project.projectId, now);
+    const team = idleDynamicSeats.length > 0 ? db.getSnapshot() : null;
     for (const seat of idleDynamicSeats) {
+      if (team && isStillWanted(project, team.tasks, team.seats, seat)) continue;
       try {
         const retired = db.retireProjectAgent({
           seatId: seat.id,
-          reason: "Idle after completing all assigned tasks.",
+          reason: say("أنهى كل أعماله.", "It finished all its work."),
           retiredBy: "watchdog",
         });
         retiredSeats.push(retired.id);
-        const ar = db.getLocale() === "ar";
-        room.realtime.publish("owner-attention", {
+        sendScreenNotice(room, {
+          key: null,
           kind: "team",
           projectId: project.projectId,
           projectName: project.name,
           taskId: null,
-          title: ar
-            ? `تقاعد تلقائي لوكيل: ${retired.name}`
-            : `Agent auto-retired: ${retired.name}`,
-          reason: ar
-            ? "أنهى جميع مهامه الموكلة"
-            : "Completed all assigned tasks",
+          title: say(`غادر ${isolated(retired.name)} الفريق`, `${isolated(retired.name)} left the team`),
+          reason: retired.retireReason,
           createdAt: now,
         });
       } catch {
@@ -640,7 +704,9 @@ export async function runWatchdogSweep(
   }
 
   // 6. Promote timed-out L1 -> L2 -> L3 escalations
-  const escSweep = await sweepTimedOutEscalations(room, db, now);
+  const escSweep = isDisposed()
+    ? { escalatedToL2: [], escalatedToHuman: [] }
+    : await sweepTimedOutEscalations(room, db, now);
 
   // 7. Process Merge Train queues + Context Hygiene + Capabilities & Interactions sync
   if (isDisposed()) {
@@ -657,7 +723,15 @@ export async function runWatchdogSweep(
     };
   }
   await discoverHostCapabilities(room).catch(() => undefined);
-  await syncAllActivePendingInteractions(room, db).catch(() => undefined);
+  if (Date.now() - chatsReadAt > MAX_CHAT_LIST_AGE_MS) chats = await readThreadOverview(room);
+  void endRestingSessions(room, db, chats).catch(() => undefined);
+  // Not awaited: an AI reads the questions, up to 40 seconds each, and the agents have to be looked after meanwhile.
+  void judgeOpenQuestions(room, db)
+    .then(() => sendBackConfusingQuestions(room, db))
+    .catch(() => undefined);
+  await goOnWithDesigns(room, db).catch(() => 0);
+  await goOnWithoutTestDevice(room, db).catch(() => undefined);
+  await syncAllActivePendingInteractions(room, db, chats).catch(() => undefined);
   await autoResolveAutonomousInteractions(room, db).catch(() => undefined);
   await maybeCompactThreadContext(room, db, {
     threadId: db.getGmThreadId(),
@@ -665,6 +739,7 @@ export async function runWatchdogSweep(
     role: "gm",
     thresholdPct: 75,
     now,
+    chats,
   });
   await maybeCompactThreadContext(room, db, {
     threadId: db.getExecutiveOpsThreadId(),
@@ -672,10 +747,19 @@ export async function runWatchdogSweep(
     role: "gm",
     thresholdPct: 75,
     now,
+    chats,
   });
   const freshSnap = db.getSnapshot();
+  // Also in a completed project: its last work may still be on the way into the folder.
+  for (const project of freshSnap.projects) {
+    if (project.pausedByOwner || project.status === "paused") continue;
+    await nextTurn();
+    await recoverStaleConflictResolvers(room, db, project.projectId, now).catch(() => undefined);
+    startMergeTrain(room, db, project.projectId);
+  }
   for (const project of freshSnap.projects) {
     if (project.pausedByOwner || project.status !== "active") continue;
+    await nextTurn();
     if (project.gmThreadId) {
       await maybeCompactThreadContext(room, db, {
         threadId: project.gmThreadId,
@@ -683,12 +767,14 @@ export async function runWatchdogSweep(
         role: "project_gm",
         thresholdPct: project.autoCompactPct ?? 75,
         now,
+        chats,
       });
       await extractAndRecordSupportThreadTokenUsage(room, db, {
         projectId: project.projectId,
         threadId: project.gmThreadId,
         modelKey: "project_gm",
         now,
+        activityAt: chats?.get(project.gmThreadId)?.lastActivityAt,
       }).catch(() => undefined);
     }
     // Expand context compaction & token visibility to persistent seat threads + long-running workers
@@ -702,12 +788,14 @@ export async function runWatchdogSweep(
         role: "seat_agent",
         thresholdPct: project.autoCompactPct ?? 75,
         now,
+        chats,
       });
       await extractAndRecordSupportThreadTokenUsage(room, db, {
         projectId: project.projectId,
         threadId: st.threadId,
         modelKey: "seat_agent",
         now,
+        activityAt: chats?.get(st.threadId)?.lastActivityAt,
       }).catch(() => undefined);
     }
     const longWorkers = freshSnap.tasks.filter(
@@ -725,86 +813,114 @@ export async function runWatchdogSweep(
         role: "worker",
         thresholdPct: project.autoCompactPct ?? 75,
         now,
+        chats,
       });
     }
-    await recoverStaleConflictResolvers(room, db, project.projectId, now).catch(() => undefined);
-    await processMergeQueueForProject(room, db, project.projectId).catch((err) =>
-      room.log.warn(`Merge train sweep failed for ${project.projectId}: ${String(err)}`),
-    );
     const qaHours = project.scheduledQaIntervalHours ?? 0;
     if (
       qaHours > 0 &&
       project.sourcePath &&
-      !qaInFlightByProject.has(project.projectId) &&
+      // One project at a time: test suites of several projects together would starve the PC.
+      qaInFlightByProject.size === 0 &&
       now - (project.lastScheduledQaAt ?? 0) >= qaHours * 3_600_000
     ) {
       const qaCommands =
         project.verifyCommands && project.verifyCommands.length > 0
           ? project.verifyCommands
           : detectProjectVerifyCommands(project.sourcePath);
-      if (qaCommands.length > 0) {
-        db.updateProjectProfile({
+      db.updateProjectProfile({
+        projectId: project.projectId,
+        lastScheduledQaAt: now,
+      });
+      if (qaCommands.length === 0) {
+        db.logActivity({
           projectId: project.projectId,
-          lastScheduledQaAt: now,
+          taskId: null,
+          actorSeatId: "seat_qa",
+          kind: "scheduled_qa_skipped",
+          summary: say("لم يجرِ الفحص الدوري لأن هذا المشروع بلا فحوص.", "The regular check did not run, because this project has no checks."),
         });
+      } else {
         qaInFlightByProject.add(project.projectId);
         const qaProjId = project.projectId;
         const qaProjName = project.name;
         const qaSourcePath = project.sourcePath;
         const qaAutonomy = project.autonomyMode;
         // Detach Scheduled QA so long npm/flutter tests never block watchdog recovery loops.
-        void runProjectVerificationHarness(qaSourcePath, qaCommands)
+        void runChecksAfterMerges(qaProjId, qaSourcePath, qaCommands)
           .then(async (harness) => {
             if (isDisposed()) return;
-            if (harness && harness.ran && !harness.passed) {
+            if (!harness.ran || harness.passed) {
+              db.logActivity({
+                projectId: qaProjId,
+                taskId: null,
+                actorSeatId: "seat_qa",
+                kind: harness.ran ? "scheduled_qa_passed" : "scheduled_qa_inconclusive",
+                summary: harness.ran
+                  ? say("نجح الفحص الدوري.", "The regular check passed.")
+                  : say("لم يعطِ الفحص الدوري نتيجة.", "The regular check gave no result."),
+              });
+              publishSnapshot(room, db);
+              return;
+            }
+            {
+              room.log.warn(`The scheduled checks of ${qaProjId} failed: ${harness.summary.slice(0, 240)}`);
+              const command = isolated(redactSensitiveText(harness.failedCommand ?? qaCommands.join(", ")).slice(0, 80));
               db.logActivity({
                 projectId: qaProjId,
                 taskId: null,
                 actorSeatId: "seat_qa",
                 kind: "scheduled_qa_failed",
-                summary: `Scheduled QA failed: ${harness.summary.slice(0, 240)}`,
+                summary: say(`لم ينجح الفحص الدوري: ${command}`, `The regular check did not pass: ${command}`),
               });
               if (qaAutonomy === "full_autonomous") {
+                const titles = {
+                  ar: `إصلاح ما وجده الفحص الدوري في ${qaProjName}`,
+                  en: `Put right what the regular check of ${qaProjName} found`,
+                };
                 const existingFix = db
                   .getSnapshot()
                   .tasks.find(
                     (t) =>
                       t.projectId === qaProjId &&
                       t.stage !== "done" &&
-                      t.title.startsWith("[Auto QA Fix]"),
+                      (t.title.startsWith("[Auto QA Fix]") || Object.values(titles).includes(t.title)),
                   );
                 if (!existingFix) {
                   const fixTask = db.createTask({
                     projectId: qaProjId,
-                    title: `[Auto QA Fix] ${qaProjName}`,
+                    title: say(titles.ar, titles.en),
                     targetOutcome: "Restore passing project verification checks.",
-                    description: `Scheduled QA verification failed:\n${harness.summary.slice(0, 1200)}`,
+                    description: `Scheduled QA verification failed:\n${harness.summary}\n${harness.failureOutput}`.slice(0, 2_200),
                     assignedSeatId: "seat_builder",
                     ownerKind: "agent",
                     priority: 1,
                     useSwarm: false,
                     riskLevel: "low",
                   });
-                  await dispatchTaskStep(room, db, fixTask.id, { force: true }).catch(() => undefined);
+                  await startOrQueueTask(room, db, fixTask.id).catch(() => undefined);
                   db.logActivity({
                     projectId: qaProjId,
                     taskId: fixTask.id,
                     actorSeatId: "seat_qa",
                     kind: "scheduled_qa_fix_dispatched",
-                    summary: `Created & dispatched P0 [Auto QA Fix] for ${qaProjName}.`,
+                    summary: say("أضاف الفريق هذا العمل لأن الفحص الدوري لم ينجح.", "The team added this work because the regular check did not pass."),
                   });
                 }
               }
-              const ar = db.getLocale() === "ar";
-              room.realtime.publish("owner-attention", {
-                kind: "escalation",
-                projectId: qaProjId,
-                projectName: qaProjName,
-                taskId: null,
-                title: ar ? `فشل الفحص الدوري لـ ${qaProjName}` : `Scheduled QA failed: ${qaProjName}`,
-                reason: harness.summary.slice(0, 220),
-                createdAt: Date.now(),
-              });
+              // In full autonomy the team is already fixing it, so the owner is not interrupted.
+              if (qaAutonomy !== "full_autonomous") {
+                sendScreenNotice(room, {
+                  key: null,
+                  kind: "escalation",
+                  projectId: qaProjId,
+                  projectName: qaProjName,
+                  taskId: null,
+                  title: say(`لم ينجح الفحص الدوري: ${qaProjName}`, `The regular check did not pass: ${qaProjName}`),
+                  reason: say(`الفحص الذي لم ينجح: ${command}`, `The check that did not pass: ${command}`),
+                  createdAt: Date.now(),
+                });
+              }
               publishSnapshot(room, db);
             }
           })
@@ -821,6 +937,10 @@ export async function runWatchdogSweep(
   await tickOvernightMissionLifecycle(room, db, now).catch((err) =>
     room.log.warn(`Overnight mission lifecycle tick failed: ${String(err)}`),
   );
+  bringBackPutOff(room, db, now);
+  // After the end of the night, so that its report is in the same message as everything else that waited.
+  void sendHeldPhoneAlerts(room, db, now).catch(() => undefined);
+  await tellManagersOfPutOff(room, db, now);
 
   const lastPruneAt = Number(db.getMeta("last_retention_prune_at") ?? "0");
   if (!Number.isFinite(lastPruneAt) || now - lastPruneAt >= 60 * 60_000) {

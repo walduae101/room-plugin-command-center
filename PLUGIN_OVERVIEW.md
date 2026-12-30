@@ -1,37 +1,71 @@
 # Command Center for Cloudroom
 
-Run all of your projects from one calm mission board powered by an **Executive GM**, isolated per-project GMs and persistent specialist chats, **Orchestration v4.0** (`DAG`, `Merge Train`, `Verification Harness`, `Adaptive Router`), **Capabilities & MCP Hub** with bidirectional **Live Takeover**, factual evidence previews, and autonomous governance shields.
+You describe a project in your own words. A team of AI agents plans it, builds it and shows you the result on one page.
 
-## Key Capabilities
+## What it does
 
-- **Unified Model Controller, Editable Priority & Dual Cloudroom Credits Toggles:** Syncs activated Cloudroom agents in exact order, updates Cloudroom `+ New Thread` default provider to the top healthy fallback (and restores on recovery), offers drag-and-drop / accessible priority reordering, separates Cloudroom Credits toggles for Cloud agents vs Uncensored agents, and equips GMs with `hq_model_controller` for live awareness and mid-work switching alongside `1P`/`3P` Antigravity buckets, multi-account rotation, `5`-minute early-reset probes, healthy-first spawn gating, and an authoritative `owner_directives` ledger preventing GMs from overriding recent owner clicks.
-- **Safe Declarative Generative UI & Decision Focus Deck:** Task-adaptive interactive cards (`7` archetypes, `12` composable zero-XSS blocks, `Trusted Chrome` protection for critical gates) across all `5` human-interaction surfaces, keyboard triage (`1`/`2`/`3`/`Enter`/`Esc`, `Shift+Ctrl/Cmd+K`, `6.5s` Undo), and live Quota Radar KPI strip.
+- **One page.** It shows what waits for you, what happens in each project and what was finished, with pictures. A box at the bottom writes to the manager.
+- **A project from one sentence.** Or from a GitHub link, your GitHub account, or a folder on your computer.
+- **Few questions.** In the mode for new projects the team asks you only about money, publishing to people, your devices and keys, the law, and the final launch. You confirm each of these once more before it happens. You can also choose to be asked more often.
+- **Designs with pictures.** You choose how something new looks before it is built. After two hours without an answer the team takes the design it recommends, and you can still change it.
+- **No second question about a settled matter.** AI compares a new question with your answers of the last 7 days in the project. When it is not certain, you are asked.
+- **Undo.** You have 8 seconds to take back an answer or an approval before it reaches the team.
+- **Night mode.** The team saves a copy of every project, works until the hour you choose, and has a report ready in the morning. You can take a project back to before the night.
+- **Settings on one page.** Models, agents and projects, abilities and services, preferences and alerts.
+- **English and Arabic**, with Western digits.
 
-- **Executive GM, Project GMs & Persistent Specialist Chats:** One Golden Executive GM boardroom (with real-time live follow-ups, hidden `Executive Ops` isolation, and `1-Click Quick-Ignite`) oversees the portfolio while every project keeps its own isolated GM chat and every specialist seat keeps its own persistent chat.
-- **Mission Control Upgrades:** Global `Ctrl+K` Command Palette, `Pre-Flight` flight check (`DAG` waves, `ownedPaths` conflicts, `WAL`/cache health + `1-Click Self-Heal`), pure-SVG `7`-day Velocity Sparkline + Morning Storyboard, and `Before/After` Visual Diff Slider inside the evidence Lightbox.
-- **Project Memory (Brownfield Continuity):** Absorbs achieved work, user preferences, pinned owner rules, architecture notes, and recent Git history with strict secret redaction and symlink-safe reads.
-- **Orchestration v4.0 Pipeline:** Dependency-aware `DAG` dispatch with `ownedPaths` locks, `Merge Train`, deterministic verification harness receipts, loop guard, auto-compaction context hygiene, and health/quota-aware routing.
-- **Capabilities & MCP Hub + Live Takeover:** Discover host permissions, built-in browser, `Computer Use`, `MCP` connectors (`OAuth`/HTTPS), and persistent `PTY` terminals; hand control back and forth safely without closing tabs or threads.
-- **Project Management, GitHub Import & Merge:** Scan/import GitHub repositories into per-repo folders, merge projects cleanly, pin projects with manual pinned-only drag-and-drop ordering, and sort unpinned projects automatically by newest activity.
-- **3 Autonomy Modes & 5 Exclusive Owner Gates:** `Supervised`, `Autopilot + Gates`, and `Full Autonomous` — hard-protecting spend/billing, live public/store releases, physical hardware/signing keys/`2FA`, legal/licensing, and final launch sign-off.
-- **Rich Evidence Previews & Cloudroom-Style Links:** Inline image lightbox, HTTP `206` streaming video player, sandboxed report viewer, safe reveal-only handling for packages/scripts, and custom right-click link context menus.
-- **Instant Bilingual Switching (`EN / AR`):** Switch anytime between **English (`LTR`)** and **Arabic (`RTL`, Western `0-9` numerals)** from **Settings -> Interface language** or the `⋯` menu, with first-word auto `RTL`/`LTR` detection across chat messages and composer input. Includes `30` awareness sound samples (`10` approval, `10` escalation, `10` milestone).
+## Privacy and safety
 
-## Direct Install
+- The board keeps its data on your computer in `<dataDir>/plugins/command-center/data.db`. It sends no usage statistics.
+- The files and messages that agents work with go to the provider of the AI model they use, under your own account.
+- The board hides passwords, keys and tokens that it recognises, and does not show or copy known secret files.
+- Safety points save a project before big steps. On Windows you can limit how much of the processor and memory the agents may use.
 
-Paste into **Plugins -> Install plugin from a link** in Cloudroom Desktop:
+## Good to know
+
+- A project that you start here works by itself: its agents run commands and change files on your computer without asking each time. You can change that in the settings.
+- The agents use your own AI plans, quotas and credits.
+- The team does not ask you about rights to pictures, music, texts or fonts. Check them before you publish.
+- Not tested on iPhone or in Safari. A project folder with more than 50,000 files gets no safety point.
+- This is a community plugin. Cloudroom has not reviewed it.
+
+## Install
+
+It needs Cloudroom 221 or newer. Open **Plugins** in Cloudroom Desktop, choose **Install plugin from a link** and paste:
 
 ```text
 https://github.com/walduae101/room-plugin-command-center
 ```
 
-Or install via CLI:
+Or in a terminal:
 
 ```sh
 room-cli plugin install https://github.com/walduae101/room-plugin-command-center --yes
 ```
 
-## Privacy & Local Storage
+## بالعربية
 
-- All board state stays locally in `<dataDir>/plugins/command-center/data.db`.
-- Zero telemetry and zero embedded third-party cloud endpoints.
+<div dir="rtl">
+
+تصف مشروعك بكلماتك، فيخطط له فريق من وكلاء الذكاء الاصطناعي ويبنيه ويعرض عليك النتيجة في صفحة واحدة.
+
+- **صفحة واحدة** فيها ما ينتظرك وما يجري في كل مشروع وما أُنجز مع صوره.
+- **مشروع من جملة واحدة**، أو من رابط GitHub أو من حسابك فيه أو من مجلد على جهازك.
+- **أسئلة قليلة.** في الوضع الذي تبدأ به المشاريع الجديدة لا يسألك الفريق إلا عن المال، والنشر للناس، وأجهزتك ومفاتيحك، والقانون، والإطلاق النهائي. وتستطيع أن تختار أن تُسأل أكثر.
+- **تصاميم بالصور** تختار بينها قبل البناء.
+- **8 ثوانٍ للتراجع** عن إجابة أو اعتماد قبل أن يصل إلى الفريق.
+- **وضع ليلي** يحفظ نسخة من كل مشروع أولاً، ثم يعمل حتى الساعة التي تختارها، وينتظرك تقرير في الصباح.
+- **تبقى بيانات اللوحة على جهازك.** أما الملفات والرسائل التي يعمل بها الوكلاء فتصل إلى مزوّد النموذج الذي يستعملونه.
+
+اعرف أن المشروع الذي تبدؤه هنا يعمل وحده وينفّذ الأوامر على جهازك دون أن يسألك كل مرة، وأن الوكلاء يستعملون اشتراكاتك ورصيدك أنت، وأن الفريق لا يسألك عن حقوق الصور والموسيقى والخطوط فتأكد منها قبل النشر، وأن الإضافة لم تُجرَّب على iPhone ولا في Safari، ولم يراجعها Cloudroom. التفاصيل كلها في [README](README.md#العربية).
+
+</div>
+
+## Links
+
+- [README](README.md)
+- [Changelog](CHANGELOG.md)
+- [Repository](https://github.com/walduae101/room-plugin-command-center)
+- [Issues](https://github.com/walduae101/room-plugin-command-center/issues)
+
+License: MIT

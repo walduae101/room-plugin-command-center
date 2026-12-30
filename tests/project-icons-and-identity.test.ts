@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  PROJECT_ACCENT_HEX,
   buildProjectIconUrl,
-  projectAccentHex,
   projectMonogramColor,
   projectMonogramLetter,
 } from "../src/shared/project-identity";
@@ -34,10 +32,8 @@ describe("project-identity (Homepage parity)", () => {
       }
       return (hash >>> 0) % 8;
     };
-    for (const name of ["Atlas", "Pulse", "Orbit", "StoryLens", "MIDAS", "FalconEye", "ishosting-control"]) {
-      const idx = projectMonogramColor(name);
-      expect(idx).toBe(fnvRef(name));
-      expect(projectAccentHex(name)).toBe(PROJECT_ACCENT_HEX[idx]);
+    for (const name of ["Atlas", "Pulse", "Orbit", "SandStone", "MAPLE", "FernHill", "island-control"]) {
+      expect(projectMonogramColor(name)).toBe(fnvRef(name));
     }
   });
 

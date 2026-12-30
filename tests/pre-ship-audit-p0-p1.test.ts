@@ -1,11 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-// @vitest-environment jsdom
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import React from "react";
-import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import { CommandCenterDb } from "../src/server/db";
 import {
   formatAccountLabel,
@@ -16,87 +13,10 @@ import { parseSafeVerifyCommand } from "../src/server/verification-harness";
 import { isDestructiveOrOwnerGateApproval } from "../src/server/interaction-bridge";
 import { wrapUntrustedData } from "../src/server/prompt-guard";
 import { rpcContract } from "../src/server/rpc-contract";
-import { TaskDagView } from "../src/app/TaskDagView";
 import { extractAttachmentsFromText } from "../src/server/evidence-extractor";
 import { isSafeProjectSourceDir } from "../src/server/evidence-media";
 
 describe("Pre-Ship Audit P0 & P1 Regressions", () => {
-  it("P0-1: TaskDagView renders cleanly both when empty and when populated (no Rules of Hooks crash)", () => {
-    const empty = renderSlot(
-      {
-        component: () =>
-          React.createElement(TaskDagView, {
-            tasks: [],
-            projectId: "proj_1",
-            locale: "ar",
-            onInspectTask: () => undefined,
-          }),
-      },
-      {},
-      { rpc: {} },
-    );
-    expect(empty.container.textContent).toContain("لا توجد مهام");
-    empty.unmount();
-
-    const populated = renderSlot(
-      {
-        component: () =>
-          React.createElement(TaskDagView, {
-            tasks: [
-              {
-                id: "task_1",
-                projectId: "proj_1",
-                milestoneId: null,
-                title: "Build API",
-                targetOutcome: "Working API",
-                description: "",
-                stage: "doing",
-                priority: 1,
-                ownerKind: "agent",
-                assignedSeatId: "seat_builder",
-                pipelineTemplateId: "standard",
-                currentStepIndex: 0,
-                progressPct: 30,
-                useSwarm: false,
-                swarmMaxAgents: 2,
-                threadVisibility: "hidden",
-                activeThreadId: null,
-                environmentId: null,
-                branchName: null,
-                riskLevel: "low",
-                approvalSource: "none",
-                reviewLane: "owner",
-                approvedBySeatId: null,
-                approvalAuditNote: "",
-                reviewLaneEnteredAt: null,
-                autoRevisionCount: 0,
-                criticVerdict: "none",
-                criticSummary: "",
-                lastHeartbeatAt: null,
-                lastError: null,
-                blockedKind: "none",
-                blockedReason: "",
-                humanOnlyReason: null,
-                humanOnlyJustification: "",
-                dependsOn: [],
-                ownedPaths: [],
-                mergeStatus: "none",
-                createdAt: Date.now(),
-                updatedAt: Date.now(),
-              },
-            ],
-            projectId: "proj_1",
-            locale: "ar",
-            onInspectTask: () => undefined,
-          }),
-      },
-      {},
-      { rpc: {} },
-    );
-    expect(populated.container.textContent).toContain("Build API");
-    populated.unmount();
-  });
-
   it("P0-3: evidence-extractor fails closed when project has no allowed roots", () => {
     const tmpFile = path.join(os.tmpdir(), `cc-audit-secret-${Date.now()}.png`);
     fs.writeFileSync(tmpFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
@@ -166,7 +86,7 @@ describe("Pre-Ship Audit P0 & P1 Regressions", () => {
     expect(schema.safeParse(null).success).toBe(true);
     expect(schema.safeParse({}).success).toBe(true);
     expect(schema.safeParse({ extra: 1 }).success).toBe(true);
-    expect(rpcContract.runWatchdogNow.input.safeParse({}).success).toBe(true);
+    expect(rpcContract.syncCloudroomProjects.input.safeParse({}).success).toBe(true);
   });
 
   it("P1-1: masks emails inside account names and labels", () => {

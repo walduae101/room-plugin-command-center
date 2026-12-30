@@ -6,12 +6,12 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
-import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import { CommandCenterDb } from "../src/server/db";
 import {
   clearTeamOrchestratorState,
   detectMissingSpecialistRoles,
   enqueueSerializedThreadSend,
+  ensureTeamStaffingForProject,
   keepTeamActiveAndCollaborating,
 } from "../src/server/team-orchestrator";
 import {
@@ -37,6 +37,7 @@ import { classifyExecutiveReviewResolution } from "../src/shared/governance-poli
 import {
   clearPhonePushCooldowns,
   isWithinQuietHours,
+  sendHeldPhoneAlerts,
   sendPhonePushAlert,
 } from "../src/server/phone-push";
 import {
@@ -44,34 +45,25 @@ import {
 } from "../src/server/verification-harness";
 import {
   clearMergeTrainState,
-  handleConflictResolverIdle,
+  handleConflictResolverEnded,
+  processMergeQueueForProject,
   recoverStaleConflictResolvers,
 } from "../src/server/merge-train";
+import { buildMorningHandoverReport } from "../src/server/morning-report";
 import {
-  buildMorningHandoverReport,
   clearOvernightMissionState,
   rollbackProjectToOvernightCheckpoint,
   startOvernightMission,
   tickOvernightMissionLifecycle,
 } from "../src/server/overnight-mission";
 import { emptyBoardSnapshot } from "../src/shared/ui-model";
-import { OvernightHeaderControl } from "../src/app/OvernightBanner";
-import { DeskMonitor } from "../src/app/DeskMonitor";
-import { NeedsYouCard } from "../src/app/NeedsYouCard";
 import {
   applySnapshot,
-  clearDecisionsAnsweredOptimistic,
-  clearProjectsPatchedOptimistic,
-  clearTasksPatchedOptimistic,
   fetchBoardSnapshotDeduped,
   getUiState,
-  markDecisionsAnsweredOptimistic,
-  markProjectsPatchedOptimistic,
-  markTasksPatchedOptimistic,
   resetUiStateForTest,
   setSelectedProjectId,
 } from "../src/app/store";
-import CommandCenterPlugin from "../app";
 import { runWatchdogSweep } from "../src/server/watchdog";
 
 function initTempGitRepo(): { dir: string; sha: string } {
@@ -112,7 +104,7 @@ function makeRoom(overrides?: Partial<{ send: (...args: any[]) => Promise<unknow
           }),
       },
       projects: {
-        list: vi.fn(async () => [{ id: "proj_ov", name: "Majalis", kind: "standard" }]),
+        list: vi.fn(async () => [{ id: "proj_ov", name: "Meridian", kind: "standard" }]),
       },
       threads: {
         send:
@@ -174,10 +166,13 @@ function makeRoom(overrides?: Partial<{ send: (...args: any[]) => Promise<unknow
     },
   };
 
-  return { room: room as never, sent, pushed, spawned, compacted, published };
+  return { room: room as never, sent, pushed, spawned, compacted, published, warn: room.log.warn };
 }
 
-describe("Overnight Autonomy v6.0", () => {
+// Real `git` spawns: each costs 0.4-2s on a loaded Windows host, and these tests run dozens.
+const GIT_SUITE_TIMEOUT_MS = 120_000;
+
+describe("Overnight Autonomy v6.0", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
@@ -231,7 +226,7 @@ describe("Overnight Autonomy v6.0", () => {
   it("caches and deduplicates concurrent getLiveDeskSnapshot calls", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_ov", title: "Live work" });
     db.updateTask(task.id, { stage: "doing", activeThreadId: "thr_live_1" }, "owner");
 
@@ -257,7 +252,7 @@ describe("Overnight Autonomy v6.0", () => {
   it("clears expired provider_health blocks and auto-fails over transient thread.failed errors", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_ov",
       autonomyMode: "full_autonomous",
@@ -301,12 +296,12 @@ describe("Overnight Autonomy v6.0", () => {
     expect(cmds).toContain("npm --prefix apps/web test");
   });
 
-  it("re-queues resolving_conflict merge items when resolver finishes or goes stale", async () => {
+  it("tries the merge again when its resolver finishes, fails or goes stale", async () => {
     const { dir } = initTempGitRepo();
     tempDirs.push(dir);
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_ov", sourcePath: dir });
     const task = db.createTask({ projectId: "proj_ov", title: "Merge conflict test" });
     const item = db.enqueueMergeItem({
@@ -322,9 +317,12 @@ describe("Overnight Autonomy v6.0", () => {
       attempts: 1,
     });
     const { room } = makeRoom();
-    const handled = await handleConflictResolverIdle(room, db, "thr_resolver_1");
-    expect(handled).toBe(true);
+    expect(handleConflictResolverEnded(room, db, "thr_resolver_1")).toBe(true);
+    expect(handleConflictResolverEnded(room, db, "thr_someone_else")).toBe(false);
     expect(db.getMergeItem(item.id)?.resolverThreadId).toBeNull();
+    // This branch does not exist, so the new try fails instead of staying in conflict unnoticed.
+    await processMergeQueueForProject(room, db, "proj_ov");
+    expect(db.getMergeItem(item.id)?.status).toBe("failed");
 
     // Test stale recovery > 15m
     db.updateMergeItem(item.id, {
@@ -339,11 +337,12 @@ describe("Overnight Autonomy v6.0", () => {
       Date.now() + 20 * 60_000,
     );
     expect(staleRes).toContain(item.id);
-    expect(db.getMergeItem(item.id)?.status).toBe("conflict");
+    await processMergeQueueForProject(room, db, "proj_ov");
+    expect(db.getMergeItem(item.id)?.status).toBe("failed");
     sqlite.close();
   });
 
-  it("enforces Quiet Hours midnight wrap and allows Morning Handover push bypass", async () => {
+  it("enforces Quiet Hours midnight wrap, also for the morning report: it comes when they are over", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
     db.setPhonePushSettings({
@@ -370,15 +369,30 @@ describe("Overnight Autonomy v6.0", () => {
     });
     expect(suppressed).toEqual({ sent: false, reason: "quiet_hours" });
 
+    db.setMorningHandover({
+      generatedAt: lateNight,
+      readAt: null,
+      missionStartedAt: 1,
+      missionActive: false,
+      totalCompletedOvernight: 3,
+      totalMergedOvernight: 0,
+      totalTokensToday: 0,
+      totalCreditsToday: 0,
+      providerFailovers: 0,
+      projects: [],
+    });
     const handover = await sendPhonePushAlert(room, db, {
       category: "morning_handover",
+      about: { kind: "report", id: "1" },
       threadId: "thr_gm",
       title: "Morning ready",
       text: "3 done",
       now: lateNight,
     });
-    expect(handover.sent).toBe(true);
-    expect(pushed.length).toBe(1);
+    expect(handover).toEqual({ sent: false, reason: "held" });
+    expect(pushed).toEqual([]);
+    await sendHeldPhoneAlerts(room, db, morning);
+    expect(pushed).toMatchObject([{ title: "Morning ready", text: "3 done" }]);
     sqlite.close();
   });
 
@@ -387,7 +401,7 @@ describe("Overnight Autonomy v6.0", () => {
     tempDirs.push(dir);
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_ov",
       sourcePath: dir,
@@ -419,7 +433,7 @@ describe("Overnight Autonomy v6.0", () => {
     expect(tick.handoverTriggered).toBe(true);
     expect(tick.reason).toBe("all_done");
 
-    const report = await buildMorningHandoverReport(room, db);
+    const report = buildMorningHandoverReport(room, db);
     expect(report.totalCompletedOvernight).toBe(1);
     expect(pushed.length).toBeGreaterThanOrEqual(0);
 
@@ -438,240 +452,9 @@ describe("Overnight Autonomy v6.0", () => {
     sqlite.close();
   });
 
-  it("renders OvernightHeaderControl animated button, config modal, confirm popup, and 2-step rollback", async () => {
-    const snap = emptyBoardSnapshot();
-    snap.overnightMission = {
-      active: false,
-      startedAt: Date.now() - 3600_000,
-      endedAt: Date.now(),
-      wakeUpHour: 7,
-      keepAwakeStatus: "always",
-      autoCompactEnabled: true,
-      quietHoursEnabled: true,
-      quietStartHour: 23,
-      quietEndHour: 7,
-      projectIds: ["proj_ov"],
-      checkpoints: [],
-      providerFailovers: 2,
-      autoDecomposedTasks: 1,
-      morningPushSentAt: Date.now(),
-    };
-    snap.morningHandover = {
-      generatedAt: Date.now(),
-      missionStartedAt: snap.overnightMission.startedAt,
-      missionActive: false,
-      totalCompletedOvernight: 4,
-      totalMergedOvernight: 2,
-      totalTokensToday: 120000,
-      totalCreditsToday: 1.25,
-      providerFailovers: 2,
-      projects: [
-        {
-          projectId: "proj_ov",
-          projectName: "Majalis",
-          completedOvernight: 4,
-          totalDone: 10,
-          totalTasks: 12,
-          verifiedPct: 83,
-          mergedBranches: 2,
-          rolledBackAndReopened: 0,
-          verificationPassed: true,
-          verificationSummary: "All green",
-          checkpointSha: "a".repeat(40),
-          checkpointRef: "refs/command-center/checkpoints/test",
-          canRollback: true,
-          tokensToday: 120000,
-          estimatedCreditsToday: 1.25,
-          quarantinedTasks: [],
-          humanWalls: [
-            {
-              taskId: "t_mac",
-              title: "iOS signing",
-              reason: "Requires Mac",
-              escalationId: "esc_1",
-              hasSolutions: true,
-            },
-          ],
-        },
-      ],
-    };
-
-    const rollbackSpy = vi.fn(async () => ({
-      ok: true,
-      restoredSha: "a".repeat(40),
-      stashedRef: null,
-      message: "تم التراجع",
-      snapshot: snap,
-    }));
-    const startSpy = vi.fn(async () => ({
-      mission: { ...snap.overnightMission!, active: true },
-      preflightWarnings: [],
-      snapshot: {
-        ...snap,
-        overnightMission: { ...snap.overnightMission!, active: true },
-      },
-    }));
-
-    document.body.innerHTML = "";
-    renderSlot(
-      {
-        component: () => (
-          <OvernightHeaderControl snapshot={snap} selectedProjectId={null} locale="ar" />
-        ),
-      },
-      {},
-      {
-        rpc: {
-          rollbackProjectToOvernightCheckpoint: rollbackSpy,
-          startOvernightMission: startSpy,
-        },
-      },
-    );
-
-    const triggerBtn = document.body.querySelector("button.cc-btn-overnight") as HTMLButtonElement | null;
-    expect(triggerBtn).toBeTruthy();
-    expect(triggerBtn?.textContent).toContain("الوضع الليلي");
-    expect(triggerBtn?.textContent).toContain("+4");
-
-    // Step 1: click animated header button -> opens Config Modal
-    triggerBtn!.click();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(document.body.textContent).toContain("إعدادات الوضع الليلي");
-    expect(document.body.textContent).toContain("تقرير الصباح التنفيذي");
-    expect(document.body.textContent).toContain("3 حلول جاهزة");
-
-    // 2-step safe Git rollback confirm inside Morning Handover
-    const rbBtn = [...document.body.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("التراجع لنقطة ما قبل النوم"),
-    );
-    expect(rbBtn).toBeTruthy();
-    rbBtn!.click();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(rollbackSpy).not.toHaveBeenCalled();
-    expect(document.body.textContent).toContain("تأكيد التراجع الآمن");
-
-    // Step 2: click Start -> opens Confirmation Pop-up (does NOT call startOvernightMission yet)
-    const startBtn = [...document.body.querySelectorAll("button")].find((b) =>
-      b.textContent?.trim() === "بدء الوضع الليلي",
-    );
-    expect(startBtn).toBeTruthy();
-    startBtn!.click();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(startSpy).not.toHaveBeenCalled();
-    expect(document.body.textContent).toContain("تأكيد تفعيل الوضع الليلي");
-
-    // Step 3: click Confirm & Activate -> calls startOvernightMission
-    const confirmBtn = [...document.body.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("تأكيد وتفعيل الوضع الليلي"),
-    );
-    expect(confirmBtn).toBeTruthy();
-    confirmBtn!.click();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(startSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("removes inline Overnight banner from DeskMonitor and toggles .cc-theme-overnight on .cc-shell", async () => {
-    const snap = emptyBoardSnapshot();
-    snap.locale = "ar";
-    snap.updatedAt = 1000;
-    snap.overnightMission = {
-      active: true,
-      startedAt: Date.now() - 60_000,
-      endedAt: null,
-      wakeUpHour: 7,
-      keepAwakeStatus: "always",
-      autoCompactEnabled: true,
-      quietHoursEnabled: true,
-      quietStartHour: 23,
-      quietEndHour: 7,
-      projectIds: [],
-      checkpoints: [],
-      providerFailovers: 0,
-      autoDecomposedTasks: 0,
-      morningPushSentAt: null,
-    };
-
-    document.body.innerHTML = "";
-    renderSlot(
-      {
-        component: () => (
-          <DeskMonitor
-            snapshot={snap}
-            selectedProject={null}
-            locale="ar"
-            onInspectTask={() => undefined}
-          />
-        ),
-      },
-      {},
-      {
-        rpc: {
-          getLiveDeskSnapshot: async () => ({
-            activeSwarms: [],
-            providerHealth: [],
-            latestBrief: null,
-            lastWatchdogRunAt: null,
-          }),
-        },
-      },
-    );
-    expect(document.body.querySelector(".cc-overnight-banner")).toBeNull();
-
-    // Verify root .cc-shell switches theme based on overnightMission.active
-    const registeredSlots: Array<{ id: string; component: React.ComponentType }> = [];
-    const fakeApp = {
-      slots: {
-        experimental_appOverlay: (s: { id: string; component: React.ComponentType }) => registeredSlots.push(s),
-        navPanel: (s: { id: string; component: React.ComponentType }) => registeredSlots.push(s),
-        experimental_threadHeaderAction: (s: { id: string; component: React.ComponentType }) => registeredSlots.push(s),
-      },
-    };
-    const pluginDef = CommandCenterPlugin as unknown as {
-      setup?: (app: typeof fakeApp) => void;
-    };
-    if (typeof pluginDef === "function") {
-      (pluginDef as unknown as (app: typeof fakeApp) => void)(fakeApp);
-    } else if (typeof pluginDef.setup === "function") {
-      pluginDef.setup(fakeApp);
-    }
-    const navSlot = registeredSlots.find((s) => s.id === "command-center");
-    expect(navSlot).toBeTruthy();
-
-    applySnapshot(snap, { source: "rpc" });
-    document.body.innerHTML = "";
-    renderSlot(
-      { component: navSlot!.component },
-      {},
-      {
-        rpc: {
-          getBoardSnapshot: async () => ({ snapshot: snap }),
-          getLiveDeskSnapshot: async () => ({
-            activeSwarms: [],
-            providerHealth: [],
-            latestBrief: null,
-            lastWatchdogRunAt: null,
-          }),
-        },
-      },
-    );
-    const shellActive = document.body.querySelector(".cc-shell");
-    expect(shellActive?.classList.contains("cc-theme-overnight")).toBe(true);
-    expect(shellActive?.getAttribute("data-overnight")).toBe("true");
-
-    // Deactivate and ensure theme reverts
-    const inactiveSnap = {
-      ...snap,
-      updatedAt: 2000,
-      overnightMission: { ...snap.overnightMission, active: false },
-    };
-    applySnapshot(inactiveSnap, { source: "rpc" });
-    await new Promise((r) => setTimeout(r, 20));
-    const shellInactive = document.body.querySelector(".cc-shell");
-    expect(shellInactive?.classList.contains("cc-theme-overnight")).toBe(false);
-    expect(shellInactive?.getAttribute("data-overnight")).toBe("false");
-  });
-
   it("prevents project-to-All-Projects snapback across stale realtime and in-flight rpc snapshots", () => {
+    // Only a window that has just been opened starts with the project chosen last.
+    resetUiStateForTest();
     const base = emptyBoardSnapshot();
     const proj = {
       projectId: "proj_alpha",
@@ -725,7 +508,7 @@ describe("Overnight Autonomy v6.0", () => {
     );
     expect(getUiState().selectedProjectId).toBeNull();
 
-    // Newer realtime broadcast arrives BEFORE focusGmProject RPC completes -> pendingFocusTarget keeps null
+    // A newer realtime broadcast that still carries the earlier choice never takes the owner's click back
     applySnapshot(
       { ...base, projects: [proj], focusedProjectId: "proj_alpha", updatedAt: 5001 },
       { source: "realtime" },
@@ -747,109 +530,10 @@ describe("Overnight Autonomy v6.0", () => {
     expect(getUiState().selectedProjectId).toBeNull();
   });
 
-  it("keeps submitted escalation resolved optimistically across stale snapshots, restores on error, and keeps applyHumanEscalationChoice idempotent", async () => {
-    const base = emptyBoardSnapshot();
-    const esc = {
-      id: "esc_a31",
-      projectId: "proj_ov",
-      taskId: "task_a31",
-      workerThreadId: null,
-      level: "human" as const,
-      obstacleSummary: "Need signing confirmation",
-      rawDetails: "",
-      attempts: [],
-      l1Attempts: 0,
-      l2Attempts: 0,
-      plainSummary: "توقيع Android",
-      whyHumanNeeded: "مراجعة المالك",
-      recommendedAction: "متابعة المراجعة",
-      choices: ["متابعة المراجعة"],
-      researchStatus: "idle" as const,
-      researchThreadId: null,
-      researchSolutions: [],
-      resolvedBy: "none" as const,
-      resolutionSummary: "",
-      levelEnteredAt: 5000,
-      createdAt: 5000,
-      updatedAt: 5000,
-    };
-
-    applySnapshot(
-      { ...base, locale: "ar", escalations: [esc], updatedAt: 6000 },
-      { source: "rpc" },
-    );
-
-    let rejectSubmit!: (err: Error) => void;
-    let resolveSubmit!: (val: { snapshot: typeof base }) => void;
-    const applySpy = vi.fn(
-      () =>
-        new Promise<{ snapshot: typeof base }>((resolve, reject) => {
-          resolveSubmit = resolve;
-          rejectSubmit = reject;
-        }),
-    );
-    const getBoardSpy = vi.fn(async () => ({
-      snapshot: { ...base, locale: "ar" as const, escalations: [esc], updatedAt: 6010 },
-    }));
-
-    document.body.innerHTML = "";
-    renderSlot(
-      {
-        component: () => (
-          <NeedsYouCard
-            escalation={esc}
-            taskTitle="A3.1 · تجهيز تطبيق Android وحزمة Google Play"
-            projectName="Aryoon"
-            locale="ar"
-          />
-        ),
-      },
-      {},
-      { rpc: { applyEscalationChoice: applySpy, getBoardSnapshot: getBoardSpy } },
-    );
-
-    const choiceBtn = [...document.body.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("متابعة المراجعة"),
-    );
-    expect(choiceBtn).toBeTruthy();
-    choiceBtn!.click();
-
-    // Immediately resolved optimistically before RPC returns
-    expect(getUiState().snapshot.escalations[0]?.level).toBe("resolved");
-
-    // Stale snapshot claiming level: "human" arrives while RPC is in flight -> still resolved!
-    applySnapshot(
-      { ...base, locale: "ar", escalations: [esc], updatedAt: 6001 },
-      { source: "realtime" },
-    );
-    expect(getUiState().snapshot.escalations[0]?.level).toBe("resolved");
-
-    // RPC fails -> tombstone cleared and fresh board snapshot restores card
-    rejectSubmit(new Error("network blip"));
-    await new Promise((r) => setTimeout(r, 30));
-    expect(getBoardSpy).toHaveBeenCalledTimes(1);
-    expect(getUiState().snapshot.escalations[0]?.level).toBe("human");
-
-    // Re-submit succeeds cleanly
-    const secondBtn = [...document.body.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("متابعة المراجعة"),
-    );
-    secondBtn!.click();
-    resolveSubmit({
-      snapshot: {
-        ...base,
-        locale: "ar",
-        escalations: [{ ...esc, level: "resolved", resolvedBy: "owner" }],
-        updatedAt: 6020,
-      },
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(getUiState().snapshot.escalations[0]?.level).toBe("resolved");
-
-    // Server idempotency check: repeated applyHumanEscalationChoice logs activity only once
+  it("notes an answer to an obstacle only once when it arrives twice", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Aryoon", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_ov", title: "A3.1", ownerKind: "human" });
     const createdEsc = db.createEscalation({
       projectId: "proj_ov",
@@ -861,12 +545,10 @@ describe("Overnight Autonomy v6.0", () => {
     await applyHumanEscalationChoice(room, db, {
       escalationId: createdEsc.id,
       choice: "Option A",
-      delayDispatchMs: 0,
     });
     await applyHumanEscalationChoice(room, db, {
       escalationId: createdEsc.id,
       choice: "Option A",
-      delayDispatchMs: 0,
     });
     const resolvedLogs = db
       .getSnapshot()
@@ -878,11 +560,11 @@ describe("Overnight Autonomy v6.0", () => {
   it("throttles rapid publishSnapshot bursts and guarantees strictly monotonic updatedAt", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
 
-    const s1 = db.getSnapshot({ lite: true });
-    const s2 = db.getSnapshot({ lite: true });
-    const s3 = db.getSnapshot({ lite: true });
+    const s1 = db.getSnapshot();
+    const s2 = db.getSnapshot();
+    const s3 = db.getSnapshot();
     expect(s2.updatedAt).toBeGreaterThan(s1.updatedAt);
     expect(s3.updatedAt).toBeGreaterThan(s2.updatedAt);
 
@@ -907,7 +589,7 @@ describe("Overnight Autonomy v6.0", () => {
   it("stops reactivate/retire thrashing by honoring seat.updatedAt grace window after reactivation", () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Aryoon", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
     const hired = db.hireProjectAgent({
       projectId: "proj_ov",
       name: "DevOps Engineer",
@@ -938,10 +620,30 @@ describe("Overnight Autonomy v6.0", () => {
     sqlite.close();
   });
 
+  it("an agent that would be taken back at once is not let go, and goes when nothing of its kind is left", async () => {
+    const db = new CommandCenterDb(new Database(":memory:"));
+    db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_ov", status: "active", autonomyMode: "full_autonomous" });
+    const task = db.createTask({ projectId: "proj_ov", title: "Docker image and CI/CD deploy" });
+    const { room } = makeRoom({
+      get: async ({ threadId }: { threadId: string }) =>
+        makeThreadResponse({ id: threadId, projectId: "proj_ov", status: "active", archivedAt: null, deletedAt: null } as never),
+    });
+    const { hiredSeatIds } = await ensureTeamStaffingForProject(room as never, db, "proj_ov");
+    expect(hiredSeatIds).toHaveLength(1);
+    // Somebody else does this task, so the new agent has nothing to do.
+    db.updateTask(task.id, { stage: "doing", assignedSeatId: "seat_builder", activeThreadId: "thr_builder" }, "owner");
+    const now = Date.now() + 31 * 60_000;
+    expect(db.findIdleAutoRetirableSeats("proj_ov", now).map((s) => s.id)).toEqual(hiredSeatIds);
+    expect((await runWatchdogSweep(room as never, db, { now })).retiredSeats).toEqual([]);
+    db.updateTask(task.id, { stage: "done", activeThreadId: null }, "owner");
+    expect((await runWatchdogSweep(room as never, db, { now })).retiredSeats).toEqual(hiredSeatIds);
+  });
+
   it("skips specialist hiring for blocked/unmet-dep tasks and skips waking GM on human-gated projects", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Aryoon", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_ov",
       status: "active",
@@ -994,7 +696,7 @@ describe("Overnight Autonomy v6.0", () => {
   it("recovers from HTTP 409 locked workspace reuse by spawning in a fresh worktree and tracks db.getTotalChanges()", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     const beforeChanges = db.getTotalChanges();
     const task = db.createTask({ projectId: "proj_ov", title: "Resume step safely" });
     expect(db.getTotalChanges()).toBeGreaterThan(beforeChanges);
@@ -1018,7 +720,7 @@ describe("Overnight Autonomy v6.0", () => {
       },
     });
 
-    const dispatched = await dispatchTaskStep(room, db, task.id, { force: true });
+    const dispatched = await dispatchTaskStep(room, db, task.id, { ownerExplicit: true });
     expect(dispatched.stage).toBe("doing");
     expect(dispatched.activeThreadId).toBe("thr_fresh_wt");
     expect(spawnCalls.length).toBeGreaterThanOrEqual(2);
@@ -1032,7 +734,7 @@ describe("Overnight Autonomy v6.0", () => {
       task: {
         id: "task_a31",
         projectId: "proj_ov",
-        title: "A3.1 · تجهيز تطبيق Android وحزمة Google Play",
+        title: "C3.1 · إعداد نسخة Android وحزمة Google Play",
         riskLevel: "high",
         stage: "review",
         reviewLane: "executive_review",
@@ -1053,7 +755,7 @@ describe("Overnight Autonomy v6.0", () => {
       task: {
         id: "task_a32",
         projectId: "proj_ov",
-        title: "A3.2 · تجهيز تطبيق iPhone وحزمة App Store",
+        title: "C3.2 · إعداد نسخة iPhone وحزمة App Store",
         riskLevel: "high",
         stage: "review",
         reviewLane: "executive_review",
@@ -1075,7 +777,7 @@ describe("Overnight Autonomy v6.0", () => {
   it("Bug 2: skips compacting active threads, dedupes concurrent calls, and cools down on illegal-transition", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
 
     const compactActiveSpy = vi.fn(async () => ({ ok: true }));
     const { room: activeRoom } = makeRoom({
@@ -1126,18 +828,19 @@ describe("Overnight Autonomy v6.0", () => {
     sqlite.close();
   });
 
-  it("Bug 3 & 5: uses lightweight getLiveDeskData, dedupes client getBoardSnapshot, and preserves optimistic overlays", async () => {
+  it("Bug 3 & 5: uses lightweight getLiveDeskData, and dedupes client getBoardSnapshot", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_ov", title: "Live fast path" });
     db.updateTask(task.id, { stage: "doing", activeThreadId: "thr_fast" }, "owner");
     const liveData = db.getLiveDeskData("proj_ov");
     expect(liveData.activeTasks.length).toBe(1);
-    expect(liveData.projectNames.get("proj_ov")).toBe("Majalis");
+    expect(liveData.projectNames.get("proj_ov")).toBe("Meridian");
     sqlite.close();
 
-    // Client getBoardSnapshot dedupe
+    // Client getBoardSnapshot dedupe, in a window that has no board yet
+    resetUiStateForTest();
     const snap = emptyBoardSnapshot();
     const fetchSpy = vi.fn(async () => {
       await new Promise((r) => setTimeout(r, 20));
@@ -1148,137 +851,12 @@ describe("Overnight Autonomy v6.0", () => {
       fetchBoardSnapshotDeduped(fetchSpy, "hydrate"),
     ]);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
-
-    // Optimistic decision, task, and project overlays survive stale realtime snapshots
-    const dec = {
-      id: "dec_1",
-      projectId: "proj_ov",
-      taskId: null,
-      prompt: "Pick one",
-      choices: ["A", "B"],
-      recommendedChoices: ["A"],
-      recommendation: "A",
-      selectionMode: "single" as const,
-      allowManual: true,
-      category: "requirements" as const,
-      blocking: true,
-      designOptions: [],
-      appliedChoice: null,
-      selectedChoices: [],
-      manualAnswer: null,
-      status: "open" as const,
-      answer: null,
-      createdAt: 100,
-      answeredAt: null,
-    };
-    const taskUi = {
-      id: "t_opt",
-      projectId: "proj_ov",
-      milestoneId: null,
-      title: "Approve me",
-      targetOutcome: "",
-      description: "",
-      assignedSeatId: null,
-      ownerKind: "agent" as const,
-      stage: "review" as const,
-      priority: 1,
-      progressPct: 90,
-      pipelineTemplateId: "pipe_standard",
-      currentStepIndex: 0,
-      activeThreadId: null,
-      environmentId: null,
-      branchName: null,
-      threadVisibility: "hidden" as const,
-      useSwarm: false,
-      swarmMaxAgents: 2,
-      riskLevel: "low" as const,
-      approvalSource: "none" as const,
-      reviewLane: "owner" as const,
-      approvedBySeatId: null,
-      approvalAuditNote: "",
-      reviewLaneEnteredAt: null,
-      autoRevisionCount: 0,
-      criticVerdict: "pass" as const,
-      criticSummary: "",
-      lastHeartbeatAt: null,
-      lastError: null,
-      blockedKind: "none" as const,
-      blockedReason: "",
-      humanOnlyReason: null,
-      humanOnlyJustification: "",
-      createdAt: 100,
-      updatedAt: 100,
-    };
-    const projUi = {
-      projectId: "proj_ov",
-      name: "Majalis",
-      kind: "standard" as const,
-      gitRemoteUrl: null,
-      sourcePath: null,
-      ultimateGoal: "",
-      status: "active" as const,
-      defaultPipelineTemplateId: "pipe_standard",
-      autoAdvancePipeline: true,
-      gmMode: "auto" as const,
-      gmProviderId: null,
-      gmModel: null,
-      gmReasoningLevel: null,
-      gmPermissionMode: null,
-      gmThreadId: null,
-      autopilotEnabled: true,
-      useSwarmByDefault: true,
-      designAutopilot: false,
-      hasDesignReference: false,
-      intakeStatus: "idle" as const,
-      autonomyMode: "autopilot_gated" as const,
-      autoApproveMaxRisk: "medium" as const,
-      maxConcurrentSwarms: 4,
-      maxAutoRevisions: 2,
-      pausedByOwner: false,
-      autoPublishSiteOnMilestone: false,
-      projectGmOpsThreadId: null,
-      autoResearchBeforeHuman: true,
-      updatedAt: 100,
-    };
-
-    applySnapshot(
-      { ...snap, projects: [projUi], tasks: [taskUi], decisions: [dec], updatedAt: 200 },
-      { source: "rpc" },
-    );
-    markDecisionsAnsweredOptimistic(["dec_1"]);
-    markTasksPatchedOptimistic(["t_opt"], { stage: "done", progressPct: 100 });
-    markProjectsPatchedOptimistic(["proj_ov"], {
-      autonomyMode: "full_autonomous",
-      pausedByOwner: true,
-    });
-
-    // Stale newer-timestamp realtime broadcast before RPC settles still preserves optimistic states
-    applySnapshot(
-      { ...snap, projects: [projUi], tasks: [taskUi], decisions: [dec], updatedAt: 205 },
-      { source: "realtime" },
-    );
-    expect(getUiState().snapshot.decisions[0]?.status).toBe("answered");
-    expect(getUiState().snapshot.tasks[0]?.stage).toBe("done");
-    expect(getUiState().snapshot.projects[0]?.autonomyMode).toBe("full_autonomous");
-    expect(getUiState().snapshot.projects[0]?.pausedByOwner).toBe(true);
-
-    // Clearing overlays allows rollback on RPC error
-    clearDecisionsAnsweredOptimistic(["dec_1"]);
-    clearTasksPatchedOptimistic(["t_opt"]);
-    clearProjectsPatchedOptimistic(["proj_ov"]);
-    applySnapshot(
-      { ...snap, projects: [projUi], tasks: [taskUi], decisions: [dec], updatedAt: 210 },
-      { source: "rpc" },
-    );
-    expect(getUiState().snapshot.decisions[0]?.status).toBe("open");
-    expect(getUiState().snapshot.tasks[0]?.stage).toBe("review");
-    expect(getUiState().snapshot.projects[0]?.pausedByOwner).toBe(false);
   });
 
   it("Bug 4: fails over ensureProjectGmThread to codex and marks temporary cooldown on HTTP 409", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_ov",
       gmMode: "custom",
@@ -1315,10 +893,10 @@ describe("Overnight Autonomy v6.0", () => {
   it("Bug 6 & 7: persists doom-loop intervention count across worker respawns and handles malformed GitHub JSON safely", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_ov", name: "Aryoon", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_ov", name: "Atlas", kind: "standard" }]);
     const task = db.createTask({ projectId: "proj_ov", title: "Run ps script" });
     const onEscalate = vi.fn(async () => undefined);
-    const { room } = makeRoom();
+    const { room, warn } = makeRoom();
     const detection = {
       kind: "repeated_command_failure" as const,
       target: "powershell.exe -Command fail",
@@ -1338,17 +916,15 @@ describe("Overnight Autonomy v6.0", () => {
     });
     expect(action2).toBe("stopped");
     expect(onEscalate).toHaveBeenCalledTimes(1);
-    const loopLogs = db
-      .getSnapshot()
-      .activity.filter((a) => a.kind === "doom_loop_caught")
-      .map((a) => a.summary);
+    expect(db.getSnapshot().activity.filter((a) => a.kind === "doom_loop_caught")).toHaveLength(2);
+    const loopLogs = warn.mock.calls.map(([line]) => String(line));
     expect(loopLogs.some((s) => s.includes("#2"))).toBe(true);
     expect(loopLogs.some((s) => s.includes("#1"))).toBe(true);
     sqlite.close();
 
-    // Bug 7: malformed JSON returns empty array safely instead of crashing
-    expect(parseSlurpedReposJson("{not-valid-json")).toEqual([]);
-    expect(parseSlurpedReposJson("")).toEqual([]);
+    // Bug 7: malformed JSON does not crash, and is not taken for an account without projects either
+    expect(parseSlurpedReposJson("{not-valid-json")).toBeNull();
+    expect(parseSlurpedReposJson("")).toBeNull();
   });
 });
 

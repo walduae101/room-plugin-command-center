@@ -1,13 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type {
   ApprovalPackage,
   EvidenceAttachment,
   EvidenceAttachmentKind,
 } from "../shared/ui-model";
+import { cutAtWord } from "../shared/cut-text";
+import { AGENT_LIMITS, SHOWN } from "../shared/field-limits";
+import { HOLDS_APPROVAL_RE } from "../shared/governance-policy";
 import type { CommandCenterDb } from "./db";
-import { redactSensitiveText } from "./redaction";
 import {
   IMAGE_EXTENSIONS,
   MEDIA_MIME_TYPES,
@@ -21,17 +22,22 @@ import {
 } from "./evidence-media";
 
 const KNOWN_ASSET_EXT_RE =
-  /\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|apk|aab|zip|7z|tar\.gz|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)$/i;
+  /\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|mp3|wav|ogg|m4a|flac|apk|aab|zip|7z|tar\.gz|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)$/i;
 
-const MD_IMAGE_RE = /!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))\)/g;
-const MD_LINK_RE = /(?<!!)\[([^\]]+)\]\((?:<([^>]+)>|([^)\s]+))\)/g;
-const ABS_WIN_PATH_RE = /[A-Za-z]:[\\/][^\s"'`<>()[\]{}|,;]+?\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)/gi;
-const ABS_POSIX_PATH_RE = /\/(?:Users|home|tmp|var|private|opt|srv|mnt)\/[^\s"'`<>()[\]{}|,;]+?\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)/gi;
+// The search holds up every chat and page. So in each pattern a part that repeats cannot run over the start of the next
+// match, or it has a length: "[[[[…" or "[a](<[a](<…" is read once and not again from every sign.
+const MD_IMAGE_RE = /!\[([^[\]]*)\]\((?:<([^<>]{1,1000})>|([^)\s]{1,1000}))\)/g;
+const MD_LINK_RE = /(?<!!)\[([^[\]]+)\]\((?:<([^<>]{1,1000})>|([^)\s]{1,1000}))\)/g;
+const ABS_WIN_PATH_RE = /[A-Za-z]:[\\/][^\s"'`<>()[\]{}|,;:]+?\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|mp3|wav|ogg|m4a|flac|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)/gi;
+const ABS_POSIX_PATH_RE = /\/(?:Users|home|tmp|var|private|opt|srv|mnt)\/[^\s"'`<>()[\]{}|,;]{1,800}?\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|mp3|wav|ogg|m4a|flac|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt)/gi;
 const REL_CONTEXT_DIR_RE = /(?:^|[\s(`])((?:\.?[A-Za-z0-9_-]+[\\/])+(?:[A-Za-z0-9._-]+[\\/])+)/g;
-const REL_FILE_RE = /(?:^|[\s(`"'،,:])([A-Za-z0-9._-]+(?:[\\/][A-Za-z0-9._-]+)*\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt))(?=$|[\s)`"',.;:،])/gi;
+const REL_FILE_RE = /(?:^|[\s(`"'،,:])([A-Za-z0-9._-]+(?:[\\/][A-Za-z0-9._-]+)*\.(?:png|jpe?g|webp|gif|svg|ico|avif|bmp|mp4|webm|mov|m4v|ogv|mp3|wav|ogg|m4a|flac|apk|aab|zip|exe|msi|html|pdf|md|markdown|json|jsonl|log|patch|diff|csv|txt))(?=$|[\s)`"',.;:،])/gi;
 
 const CAVEAT_RE =
   /\b(HOLD|warning|caveat|not tested|simulation only|mock|untested|limitation|blocked|disabled)\b|تحذير|محاكاة|دون أجهزة فعلية|لم يُختبر|غير مكتمل|معطّل|معطلة|توقف|موقوف/i;
+
+/** So many different names are looked up on the disk, each in up to 14 folders. */
+const MOST_LOOKUPS = 100;
 
 function classifyAttachmentKind(target: string, isMarkdownImage = false): EvidenceAttachmentKind {
   if (/^https?:\/\//i.test(target)) {
@@ -150,6 +156,7 @@ export function extractAttachmentsFromText(
 
   const roots = collectCandidateRoots(text, opts);
   const byKey = new Map<string, EvidenceAttachment>();
+  const lookedUp = new Set<string>();
 
   const register = (rawLabel: string, rawTarget: string, isMdImage: boolean) => {
     if (byKey.size >= 24) return;
@@ -173,6 +180,8 @@ export function extractAttachmentsFromText(
       return;
     }
 
+    if (lookedUp.has(target) || lookedUp.size >= MOST_LOOKUPS) return;
+    lookedUp.add(target);
     const resolved = tryResolveLocalFile(target, roots, {
       allowSafeExternal: isSafeAbsoluteLocalPath(target),
     });
@@ -233,6 +242,13 @@ export function extractAttachmentsFromText(
   return Array.from(byKey.values());
 }
 
+/** The end of its own address is no name that somebody gave it. */
+function isNamed({ label, path: file, url }: EvidenceAttachment): boolean {
+  const plain = (text: string) => `/${text.trim().replaceAll("\\", "/").toLowerCase()}`;
+  return !plain(file ?? url ?? "").endsWith(plain(label));
+}
+
+/** Every file once, with the words of the newest report that has some for it: that one comes first. */
 export function mergeAttachments(
   ...groups: ReadonlyArray<readonly EvidenceAttachment[]>
 ): EvidenceAttachment[] {
@@ -247,20 +263,58 @@ export function mergeAttachments(
       if (!seen.has(key)) {
         seen.set(key, att);
       } else {
-        // Prefer richer label/size when merging explicit + extracted.
         const prev = seen.get(key)!;
+        const words = isNamed(prev)
+          ? {}
+          : { label: isNamed(att) ? att.label : prev.label, caption: prev.caption || att.caption };
         seen.set(key, {
           ...prev,
-          label: prev.label.length >= att.label.length ? prev.label : att.label,
+          ...words,
           sizeBytes: prev.sizeBytes ?? att.sizeBytes,
           mimeType: prev.mimeType ?? att.mimeType,
-          caption: prev.caption || att.caption,
         });
       }
       if (seen.size >= 24) return Array.from(seen.values());
     }
   }
   return Array.from(seen.values());
+}
+
+/** With more words than this a line about a failure tells of a run before the repair as often as of the work itself. */
+const MOST_WORDS_OF_A_VERDICT = 8;
+
+/**
+ * One clause that begins with the failure, or with what failed and its article. A failure behind other words may be
+ * denied or repaired by them ("Fixed the 3 failing tests"): the reviewer reads such a line, it stops nobody.
+ */
+const VERDICT_RE = new RegExp(
+  `^[^\\p{L}\\p{N}]*(?:\\d+[.)]\\s*\\**)?(?:(?:the\\s+|ال)\\S+\\s+)?(?:${HOLDS_APPROVAL_RE.source})(?:[^,،;؛:.!?؟]|[:.](?=\\S))*[^\\p{L}\\p{N}]*$`,
+  "iu",
+);
+
+/** A line that warns, or that says nothing else than what keeps the work from being approved. */
+const isCaveat = (text: string) =>
+  CAVEAT_RE.test(text) || (VERDICT_RE.test(text) && text.replace(/^[-*•\s]+/, "").split(/\s+/).length <= MOST_WORDS_OF_A_VERDICT);
+
+/** Of a long line the caveat is every sentence that says so or that keeps work from being approved, wherever it stands. */
+function caveatsIn(line: string): string[] {
+  if (line.length <= 260) return [line];
+  const sentences = line
+    .split(/(?<=[.!?؟;؛])\s+/)
+    .filter((sentence) => CAVEAT_RE.test(sentence) || HOLDS_APPROVAL_RE.test(sentence));
+  return (sentences.length > 0 ? sentences : [line]).map((sentence) => {
+    if (sentence.length <= AGENT_LIMITS.caveat) return sentence;
+    // Without any end of a sentence it is what stands around the word.
+    const [failure, word] = [HOLDS_APPROVAL_RE, CAVEAT_RE].map((said) => sentence.search(said));
+    const start = (failure! < 0 ? word! : failure!) - AGENT_LIMITS.caveat / 2;
+    return cutAtWord(start > 0 ? `…${sentence.slice(start).replace(/^\S*/, "")}` : sentence, AGENT_LIMITS.caveat);
+  });
+}
+
+/** Every caveat once, first what keeps work from being approved: what has no room is one of the milder notes. */
+export function worstFirst(...groups: ReadonlyArray<readonly string[]>): string[] {
+  const all = [...new Set(groups.flat())];
+  return [true, false].flatMap((fails) => all.filter((text) => HOLDS_APPROVAL_RE.test(text) === fails));
 }
 
 /**
@@ -289,15 +343,16 @@ export function extractHighlightsAndCaveats(
   };
 
   const pushCaveat = (raw: string) => {
-    const clean = raw
+    const line = raw
       .replace(/^\s*[-*•]\s*/, "")
       .replace(/\*\*/g, "")
       .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 260);
-    if (!clean || clean.length < 8 || seenC.has(clean)) return;
-    seenC.add(clean);
-    caveats.push(clean);
+      .trim();
+    for (const clean of caveatsIn(line)) {
+      if (clean.length < 8 || seenC.has(clean)) continue;
+      seenC.add(clean);
+      caveats.push(clean);
+    }
   };
 
   if (criticSummary && CAVEAT_RE.test(criticSummary)) {
@@ -311,8 +366,8 @@ export function extractHighlightsAndCaveats(
     if (/^\[[^\]]+\]\([^)]+\)(?:\s*[·|]\s*\[[^\]]+\]\([^)]+\))*$/.test(trimmed)) {
       continue;
     }
-    if (CAVEAT_RE.test(trimmed)) {
-      if (caveats.length < 5) pushCaveat(trimmed);
+    if (isCaveat(trimmed)) {
+      pushCaveat(trimmed);
       continue;
     }
     if (/^[-*•]\s+/.test(trimmed) && highlights.length < 6) {
@@ -323,13 +378,13 @@ export function extractHighlightsAndCaveats(
   // If no bullets were present, lift up to 3 concise factual sentences from details.
   if (highlights.length === 0 && text.trim()) {
     const sentences = text
-      .replace(/\[[^\]]+\]\([^)]+\)/g, "")
+      .replace(/\[[^[\]]+\]\([^)]{1,1000}\)/g, "")
       .split(/(?<=[.!؟])\s+|\n+/)
       .map((s) => s.replace(/\*\*/g, "").replace(/\s+/g, " ").trim())
       .filter((s) => s.length >= 16 && s.length <= 220);
     for (const s of sentences) {
-      if (CAVEAT_RE.test(s)) {
-        if (caveats.length < 5) pushCaveat(s);
+      if (isCaveat(s)) {
+        pushCaveat(s);
       } else if (highlights.length < 4) {
         pushHighlight(s);
       }
@@ -339,125 +394,24 @@ export function extractHighlightsAndCaveats(
   return { highlights, caveats };
 }
 
-const APPROVAL_SDK_TIMEOUT_MS = 3_500;
-
-async function withSoftTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  fallback: T,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race([
-      promise.catch(() => fallback),
-      new Promise<T>((resolve) => {
-        timer = setTimeout(() => resolve(fallback), timeoutMs);
-        if (typeof timer.unref === "function") timer.unref();
-      }),
-    ]);
-  } finally {
-    if (timer !== null) clearTimeout(timer);
-  }
-}
-
 /**
- * Builds a complete, live ApprovalPackage for any task (including historical tasks
- * created before v5.1 structured attachments).
+ * What a piece of work has to show, also when it is older than the reports with files of their own. It comes
+ * from the board alone: he waits for it with the details open, and Cloudroom may take seconds to answer.
  */
-export async function buildTaskApprovalPackage(
-  room: RoomPluginApi,
-  db: CommandCenterDb,
-  taskId: string,
-): Promise<ApprovalPackage> {
+export function buildTaskApprovalPackage(db: CommandCenterDb, taskId: string): ApprovalPackage {
   const task = db.getTask(taskId);
   if (!task) throw new Error(`Task not found: ${taskId}`);
-  const project = db.getProject(task.projectId);
+  const projectRoot = db.getProject(task.projectId)?.sourcePath ?? null;
   const evidence = db.listEvidenceForTask(task.id);
   const subtasks = db.listSubtasksForTask(task.id);
 
-  const projectRootPromise =
-    !project?.sourcePath && typeof room.sdk.projects.get === "function"
-      ? withSoftTimeout(
-          room.sdk.projects.get({ projectId: task.projectId }).then((p) => {
-            const src =
-              p.sources?.find((s) => s.isDefault && typeof s.path === "string") ??
-              p.sources?.find((s) => typeof s.path === "string");
-            return src?.path ?? null;
-          }),
-          APPROVAL_SDK_TIMEOUT_MS,
-          null,
-        )
-      : Promise.resolve(project?.sourcePath ?? null);
-
-  const workerReplyPromise =
-    task.activeThreadId && typeof room.sdk.threads.output === "function"
-      ? withSoftTimeout(
-          room.sdk.threads
-            .output({ threadId: task.activeThreadId })
-            .then((out) => (out?.output ?? "").trim()),
-          APPROVAL_SDK_TIMEOUT_MS,
-          "",
-        )
-      : Promise.resolve("");
-
-  const diffSummaryPromise: Promise<ApprovalPackage["diffSummary"]> =
-    task.environmentId && typeof room.sdk.environments.diffFiles === "function"
-      ? withSoftTimeout(
-          room.sdk.environments
-            .diffFiles({
-              environmentId: task.environmentId,
-              target: "uncommitted",
-            })
-            .then((diff) =>
-              "files" in diff && Array.isArray(diff.files)
-                ? {
-                    fileCount: diff.files.length,
-                    additions: diff.files.reduce((acc, f) => acc + (f.additions ?? 0), 0),
-                    deletions: diff.files.reduce((acc, f) => acc + (f.deletions ?? 0), 0),
-                  }
-                : null,
-            ),
-          APPROVAL_SDK_TIMEOUT_MS,
-          null,
-        )
-      : Promise.resolve(null);
-
-  const worktreeRootPromise =
-    task.environmentId && typeof room.sdk.environments?.get === "function"
-      ? withSoftTimeout(
-          room.sdk.environments
-            .get({ environmentId: task.environmentId })
-            .then((env) =>
-              env && typeof env === "object" && typeof (env as { path?: unknown }).path === "string"
-                ? (env as { path: string }).path
-                : null,
-            ),
-          APPROVAL_SDK_TIMEOUT_MS,
-          null,
-        )
-      : Promise.resolve(null);
-
-  const [projectRoot, worktreeRoot, workerReply, diffSummary] = await Promise.all([
-    projectRootPromise,
-    worktreeRootPromise,
-    workerReplyPromise,
-    diffSummaryPromise,
-  ]);
-
-  const combinedText = [
-    workerReply,
-    ...evidence.slice(0, 6).map((e) => `${e.summary}\n${e.details}`),
-  ]
-    .filter(Boolean)
+  const combinedText = evidence
+    .slice(0, 6)
+    .map((e) => `${e.summary}\n${e.details}`)
     .join("\n\n");
 
-  const extractedAttachments = extractAttachmentsFromText(combinedText, {
-    projectRoot,
-    worktreeRoot,
-  });
-  const resolveRoots = [worktreeRoot, projectRoot].filter(
-    (r): r is string => Boolean(r && isSafeAbsoluteLocalPath(r)),
-  );
+  const extractedAttachments = extractAttachmentsFromText(combinedText, { projectRoot });
+  const resolveRoots = projectRoot && isSafeAbsoluteLocalPath(projectRoot) ? [projectRoot] : [];
   const explicitAttachments = evidence.flatMap((e) => e.attachments ?? []).map((att) => {
     if (!att.path) return att;
     const rawPath = att.path.trim();
@@ -478,19 +432,18 @@ export async function buildTaskApprovalPackage(
   });
   const attachments = mergeAttachments(explicitAttachments, extractedAttachments);
 
-  const autoNotes = extractHighlightsAndCaveats(
-    workerReply || evidence[0]?.details || "",
-    task.criticSummary,
-  );
+  // What an agent wrote itself. A request for changes says what is missing, not what was done.
+  const [report] = db.getSubmission(task.id).reports;
+  const autoNotes = extractHighlightsAndCaveats(report?.details ?? "", task.criticSummary);
   const explicitHighlights = evidence.flatMap((e) => e.highlights ?? []);
   const explicitCaveats = evidence.flatMap((e) => e.caveats ?? []);
 
   const highlights = [...new Set([...explicitHighlights, ...autoNotes.highlights])].slice(0, 8);
-  const caveats = [...new Set([...explicitCaveats, ...autoNotes.caveats])].slice(0, 6);
+  const caveats = worstFirst(explicitCaveats, autoNotes.caveats).slice(0, AGENT_LIMITS.caveats);
 
   const summary =
     task.criticSummary ||
-    evidence[0]?.summary ||
+    cutAtWord(evidence[0]?.summary ?? "", SHOWN.summary) ||
     task.targetOutcome ||
     "";
 
@@ -503,8 +456,6 @@ export async function buildTaskApprovalPackage(
     highlights,
     caveats,
     attachments,
-    workerReplyExcerpt: redactSensitiveText(workerReply).slice(0, 1600),
-    diffSummary,
     subtaskCounts: {
       done: subtasks.filter((s) => s.status === "done").length,
       total: subtasks.length,

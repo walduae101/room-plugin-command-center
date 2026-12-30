@@ -1,12 +1,13 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import {
+  type BoardSnapshot,
   DEFAULT_MAX_CONCURRENT_SWARMS,
   MAX_ACTIVE_PROJECT_SEATS,
   MAX_CONCURRENT_SWARMS_CAP,
   buildNumberedAgentTabs,
-  doOwnedPathsOverlap,
   getUnmetDependencies,
   isSeatVisibleInProject,
+  ownName,
   resolveSeatRoleKey,
   type AgentMessageItem,
   type AgentMessageKind,
@@ -15,6 +16,12 @@ import {
   type SeatRoleIconKey,
   type TaskItem,
 } from "../shared/ui-model";
+import { cutAtWord } from "../shared/cut-text";
+import { AGENT_LIMITS, SHOWN } from "../shared/field-limits";
+import { isolated } from "../shared/isolated";
+import { HIS_DECISIONS } from "../shared/owner-gates";
+import { needsOwnersWord, putOffTasks, tasksInQuestion } from "../shared/owner-waits";
+import { sayInBoardLanguage } from "./board-language";
 import type { CommandCenterDb } from "./db";
 import { BoundedMap } from "./bounded-map";
 import {
@@ -23,15 +30,87 @@ import {
   kickAutoSwarmQueue,
   publishSnapshot,
 } from "./orchestrator";
+import { asHeMeant } from "./owner-answers";
+import { formatOwnerDirectivesForPrompt } from "./owner-directives";
+import { restsNow } from "./project-stop";
 import { redactSensitiveText } from "./redaction";
+import { findTaskStartWait, isPutOff, loadStartBoard } from "./task-start";
+import { gameContextOf, gameRoleOf, gameWorkOf, type GameContext } from "./game-work";
 
 export const PEER_MSG_LIMIT_PER_WINDOW = 6;
 export const PEER_MSG_WINDOW_MS = 10 * 60 * 1000;
 export const MAX_PEER_MSG_HOP_DEPTH = 3;
+/** So many agents a manager may ask about one task, besides the one who has it. */
+export const MAX_ADVISERS_PER_TASK = 2;
+const ADVISERS_WINDOW_MS = 30 * 60 * 1000;
 export const GM_SUPERVISION_COOLDOWN_MS = 10 * 60 * 1000;
+/** Shorter retry window after a failed supervision send, instead of a full cooldown. */
+export const GM_SUPERVISION_RETRY_MS = 60 * 1000;
 export const SEAT_WAKE_COOLDOWN_MS = 8 * 60 * 1000;
 
 const lastGmSupervisionAtByProject = new BoundedMap<string, number>(500);
+/** What the board said at the last supervision, and how many in a row found nothing new. */
+const supervisedBoardByProject = new BoundedMap<string, { facts: string; unchanged: number }>(500);
+/** Each supervision without news doubles the pause, up to 32 times the normal one (more than 5 hours). */
+const MAX_UNCHANGED_SUPERVISIONS = 5;
+
+/** What a manager could act on. Times and texts are left out: they change without any progress. */
+/** Tasks that wait for the owner although nothing asks him: he cannot know, so they would never go on. */
+/** The questions the owner was asked in a project, those about `taskIds` first: one of them may be the one a manager needs. */
+export function formatOwnerQuestions(
+  decisions: BoardSnapshot["decisions"],
+  projectId: string,
+  taskIds: readonly string[],
+): string {
+  const about = (d: { taskId?: string | null }) => (d.taskId && taskIds.includes(d.taskId) ? 0 : 1);
+  const line = (text: string, max: number) => text.replace(/\s+/g, " ").trim().slice(0, max);
+  const asked = decisions
+    .filter((d) => d.projectId === projectId)
+    .sort((a, b) => about(a) - about(b) || b.createdAt - a.createdAt)
+    .slice(0, 8)
+    .map(
+      (d) =>
+        `- ${d.id}${d.taskId ? ` for ${d.taskId}` : ""}: ${line(d.prompt, 90)} -> ${d.status === "open" ? "NOT ANSWERED YET" : line(d.answer ? asHeMeant(d.answer, d.pressed, false) : "no answer", 160)}`,
+    );
+  return asked.length > 0 ? ["Questions he was asked already:", ...asked].join("\n") : "";
+}
+
+function formatUnaskedWaits(tasks: readonly TaskItem[], decisions: BoardSnapshot["decisions"]): string {
+  const unasked = [
+    ...putOffTasks(tasks).filter((t) => {
+      const id = t.startWait?.questionId;
+      // A question that was withdrawn asks him nothing any more.
+      return id ? !decisions.some((d) => d.id === id) : needsOwnersWord(`${t.startWait?.ar ?? ""} ${t.startWait?.en ?? ""}`);
+    }),
+    // A closed escalation can leave a task on hold as well. One waited two days for "an authorised decision".
+    ...tasks.filter(
+      (t) => t.stage === "blocked" && t.blockedKind === "gm_dependency_hold" && needsOwnersWord(t.blockedReason ?? ""),
+    ),
+  ];
+  if (unasked.length === 0) return "";
+  return [
+    `NOBODY ASKED THE OWNER: ${unasked.length} task(s) were put off until he says something, but no question reaches him:`,
+    ...unasked.slice(0, 12).map((t) => `- ${t.id} ${t.title.slice(0, 80)}`),
+    `Do this first, for each of them. Is it about ${HIS_DECISIONS}? Then ask him ONE short question per decision with hq_ask_owner_decision and ownerGate: plain words, what he gains and what it costs, which work waits for it, 2 or 3 choices. Then call hq_gm_review_task defer_waiting for the tasks with ownerQuestionId. Is it anything else? Then decide it yourself now and dispatch the task.`,
+    "If he already answered it or wants no reminder, do not ask again: pass the id of that question.",
+    formatOwnerQuestions(decisions, unasked[0]!.projectId, unasked.map((t) => t.id)),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function supervisionFacts(snapshot: BoardSnapshot, projectId: string): string {
+  return JSON.stringify([
+    snapshot.tasks
+      .filter((t) => t.projectId === projectId && t.stage !== "done")
+      .map((t) => [t.id, t.stage, t.reviewLane, t.currentStepIndex, t.assignedSeatId, t.startWait?.code, t.mergeStatus]),
+    snapshot.tasks.filter((t) => t.projectId === projectId && t.stage === "done").length,
+    snapshot.decisions.filter((d) => d.projectId === projectId && d.status === "open").map((d) => d.id),
+    snapshot.escalations
+      .filter((e) => e.projectId === projectId && e.level !== "resolved")
+      .map((e) => [e.id, e.level]),
+  ]);
+}
 const lastSeatWakeAtByKey = new BoundedMap<string, number>(500);
 let teamOrchestratorDisposed = false;
 
@@ -41,9 +120,16 @@ const MAX_COALESCED_CHARS_PER_THREAD = 2800;
 
 type PendingSerializedSend = {
   mode: "auto" | "steer";
-  texts: string[];
-  resolvers: Array<(ok: boolean) => void>;
+  messages: Array<{
+    text: string;
+    resolvers: Array<(result: SerializedSendResult) => void>;
+  }>;
 };
+
+export type SerializedSendResult = { ok: boolean; error?: string };
+
+/** Error of a message that was refused before it was sent because the room has too many waiting. */
+export const SEND_QUEUE_FULL_ERROR = "coalesce queue full";
 
 const activeSendThreads = new Set<string>();
 const pendingSendByThread = new Map<string, PendingSerializedSend>();
@@ -80,30 +166,47 @@ export function enqueueSerializedThreadSend(
   wireText: string,
   mode: "auto" | "steer" = "auto",
 ): Promise<boolean> {
-  const clean = wireText.trim();
-  if (!clean || typeof room.sdk?.threads?.send !== "function") {
-    return Promise.resolve(false);
+  return enqueueSerializedThreadSendDetailed(room, threadId, wireText, mode).then((r) => r.ok);
+}
+
+/**
+ * Same as enqueueSerializedThreadSend, but reports why a send failed. The owner's own words
+ * (`fromOwner`) always get a place in the queue; agents are refused when it is full.
+ * A failed send must not be repeated by the caller: after a timeout the message may have arrived.
+ */
+export function enqueueSerializedThreadSendDetailed(
+  room: RoomPluginApi,
+  threadId: string,
+  wireText: string,
+  mode: "auto" | "steer" = "auto",
+  fromOwner = false,
+): Promise<SerializedSendResult> {
+  const clean = redactSensitiveText(wireText).trim();
+  if (!clean) return Promise.resolve({ ok: false, error: "empty message" });
+  if (typeof room.sdk?.threads?.send !== "function") {
+    return Promise.resolve({ ok: false, error: "threads.send unavailable" });
   }
 
-  return new Promise<boolean>((resolve) => {
+  return new Promise<SerializedSendResult>((resolve) => {
     const existing = pendingSendByThread.get(threadId);
     if (existing) {
-      if (!existing.texts.includes(clean)) {
-        if (existing.texts.length >= MAX_COALESCED_MSGS_PER_THREAD) {
-          resolve(false);
+      const same = existing.messages.find((m) => m.text === clean);
+      if (same) {
+        same.resolvers.push(resolve);
+      } else {
+        if (!fromOwner && existing.messages.length >= MAX_COALESCED_MSGS_PER_THREAD) {
+          resolve({ ok: false, error: SEND_QUEUE_FULL_ERROR });
           return;
         }
-        existing.texts.push(clean);
+        existing.messages.push({ text: clean, resolvers: [resolve] });
       }
       if (mode === "steer") existing.mode = "steer";
-      existing.resolvers.push(resolve);
       return;
     }
 
     pendingSendByThread.set(threadId, {
       mode,
-      texts: [clean],
-      resolvers: [resolve],
+      messages: [{ text: clean, resolvers: [resolve] }],
     });
 
     if (!activeSendThreads.has(threadId)) {
@@ -120,38 +223,46 @@ async function drainThreadSendQueue(
   activeSendThreads.add(threadId);
   try {
     while (!teamOrchestratorDisposed && pendingSendByThread.has(threadId)) {
-      const batch = pendingSendByThread.get(threadId)!;
-      pendingSendByThread.delete(threadId);
+      const pending = pendingSendByThread.get(threadId)!;
+      // Whole messages only: one that does not fit waits for the next send instead of losing its end.
+      let count = 1;
+      let chars = pending.messages[0]!.text.length;
+      while (
+        count < pending.messages.length &&
+        chars + pending.messages[count]!.text.length <= MAX_COALESCED_CHARS_PER_THREAD
+      ) {
+        chars += pending.messages[count]!.text.length;
+        count += 1;
+      }
+      const batch = pending.messages.splice(0, count);
+      if (pending.messages.length === 0) pendingSendByThread.delete(threadId);
+      const resolvers = batch.flatMap((m) => m.resolvers);
       const joined =
-        batch.texts.length === 1
-          ? batch.texts[0]!
-          : batch.texts
-              .map((t, i) => `--- Message ${i + 1}/${batch.texts.length} ---\n${t}`)
+        batch.length === 1
+          ? batch[0]!.text
+          : batch
+              .map((m, i) => `--- Message ${i + 1}/${batch.length} ---\n${m.text}`)
               .join("\n\n");
-      const bounded =
-        joined.length > MAX_COALESCED_CHARS_PER_THREAD
-          ? `${joined.slice(0, MAX_COALESCED_CHARS_PER_THREAD - 3)}...`
-          : joined;
-      let ok = false;
+      let result: SerializedSendResult = { ok: false };
       await acquireGlobalSendSlot();
       if (teamOrchestratorDisposed) {
         releaseGlobalSendSlot();
-        for (const r of batch.resolvers) r(false);
+        for (const r of resolvers) r({ ok: false, error: "disposed" });
         break;
       }
       try {
         await room.sdk.threads.send({
           threadId,
-          mode: batch.mode,
-          input: [{ type: "text", text: bounded, mentions: [] }],
+          mode: pending.mode,
+          input: [{ type: "text", text: joined, mentions: [] }],
         });
-        ok = true;
-      } catch {
-        ok = false;
+        result = { ok: true };
+      } catch (err) {
+        result = { ok: false, error: redactSensitiveText(String(err)).slice(0, 300) };
       } finally {
         releaseGlobalSendSlot();
       }
-      for (const r of batch.resolvers) r(ok);
+      for (const r of resolvers) r(result);
     }
   } finally {
     activeSendThreads.delete(threadId);
@@ -164,9 +275,12 @@ async function drainThreadSendQueue(
 export function clearTeamOrchestratorState(): void {
   teamOrchestratorDisposed = true;
   lastGmSupervisionAtByProject.clear();
+  supervisedBoardByProject.clear();
   lastSeatWakeAtByKey.clear();
-  for (const batch of pendingSendByThread.values()) {
-    for (const r of batch.resolvers) r(false);
+  for (const pending of pendingSendByThread.values()) {
+    for (const m of pending.messages) {
+      for (const r of m.resolvers) r({ ok: false, error: "disposed" });
+    }
   }
   pendingSendByThread.clear();
   activeSendThreads.clear();
@@ -190,7 +304,7 @@ type SpecialistTemplate = {
   inheritFromSeatId: string;
 };
 
-const SPECIALIST_TEMPLATES: readonly SpecialistTemplate[] = [
+export const SPECIALIST_TEMPLATES: readonly SpecialistTemplate[] = [
   {
     roleKey: "designer",
     pattern: /\b(ui|ux|design|figma|css|theme|rtl|ltr|layout|accessib|a11y|wcag)\b|تصميم|واجهة|تجربة|هوية/i,
@@ -319,19 +433,18 @@ export function detectMissingSpecialistRoles(
 
   const proposals: StaffingProposal[] = [];
   const existingKeys = new Set(visibleNonGm.map((s) => resolveSeatRoleKey(s)));
-  const combinedCorpus = [
-    project.ultimateGoal,
-    ...unfinished.map((t) => `${t.title} ${t.targetOutcome}`),
-  ].join("\n");
+  const game = gameContextOf(project);
 
-  // 1) Missing domain specialist roles matching project goal / open tasks
+  // 1) Missing domain specialist roles matching open tasks
   for (const tpl of SPECIALIST_TEMPLATES) {
     if (remainingBudget <= 0) break;
     if (existingKeys.has(tpl.roleKey)) continue;
-    if (!tpl.pattern.test(combinedCorpus)) continue;
-    const matchedTask = unfinished.find((t) =>
-      tpl.pattern.test(`${t.title} ${t.targetOutcome}`),
-    );
+    const matchedTask = unfinished.find((t) => {
+      const saysSo = tpl.pattern.test(`${t.title} ${t.targetOutcome}`);
+      const gameRole = gameRoleOf(t, game);
+      // One fault in a game is no reason to hire: the team that is there repairs it.
+      return gameRole ? gameRole === tpl.roleKey && (saysSo || gameWorkOf(t, game)?.job !== "repair") : saysSo;
+    });
     if (!matchedTask) continue;
     proposals.push({
       name: ar ? tpl.nameAr : tpl.nameEn,
@@ -364,7 +477,7 @@ export function detectMissingSpecialistRoles(
       : null;
     const roleKey: SeatRoleIconKey = assigned
       ? resolveSeatRoleKey(assigned)
-      : inferRoleKeyFromText(`${t.title} ${t.targetOutcome}`);
+      : roleKeyFor(t, game, visibleNonGm);
     const list = tasksByRole.get(roleKey) ?? [];
     list.push(t);
     tasksByRole.set(roleKey, list);
@@ -399,6 +512,35 @@ export function detectMissingSpecialistRoles(
   }
 
   return proposals;
+}
+
+/** The staffing would take this agent back in the next round, so letting him go only makes noise. */
+export function isStillWanted(
+  project: ProjectProfile,
+  tasks: readonly TaskItem[],
+  seats: readonly AgentSeat[],
+  seat: AgentSeat,
+): boolean {
+  if (project.autonomyMode !== "full_autonomous") return false;
+  const is = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  const others = seats.filter((s) => s.id !== seat.id);
+  return (["ar", "en"] as const).some((locale) =>
+    detectMissingSpecialistRoles(project, tasks, others, locale).some(
+      (p) => is(p.name, seat.name) || (!p.allowMultipleOfRole && is(p.role, seat.role)),
+    ),
+  );
+}
+
+/**
+ * Work on a game goes to the one who builds games instead of the builder. A check stays with those who check, and
+ * what a title asks of a specialist whom the project has hired, such as its designer, stays with him.
+ */
+function roleKeyFor(task: TaskItem, game: GameContext, seats: readonly AgentSeat[]): SeatRoleIconKey {
+  const gameRole = gameRoleOf(task, game);
+  if (!gameRole) return inferRoleKeyFromText(`${task.title} ${task.targetOutcome}`);
+  const own = inferRoleKeyFromText(task.title);
+  const isHired = own !== "builder" && seats.some((s) => s.scope === "project" && resolveSeatRoleKey(s) === own);
+  return own === "qa" || own === "reviewer" || isHired ? own : gameRole;
 }
 
 function inferRoleKeyFromText(text: string): SeatRoleIconKey {
@@ -466,7 +608,6 @@ export async function ensureTeamStaffingForProject(
   // Load-balance ready backlog tasks across matching active seats without collisions
   const freshSnap = db.getSnapshot();
   const projectTasks = freshSnap.tasks.filter((t) => t.projectId === projectId);
-  const taskById = new Map(projectTasks.map((t) => [t.id, t]));
   const visibleSeats = freshSnap.seats.filter(
     (s) => !s.isGm && isSeatVisibleInProject(s, projectId),
   );
@@ -481,29 +622,16 @@ export async function ensureTeamStaffingForProject(
       }
     }
 
-    const activeDoing = projectTasks.filter(
-      (t) => t.stage === "doing" && t.ownerKind === "agent",
-    );
-    const backlogReady = projectTasks
-      .filter(
-        (t) =>
-          t.stage === "backlog" &&
-          t.ownerKind === "agent" &&
-          getUnmetDependencies(t, taskById).length === 0,
-      )
-      .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+    const board = loadStartBoard(db, projectId);
+    const backlogReady = board.tasks.filter((t) => {
+      if (t.stage !== "backlog" || t.ownerKind !== "agent") return false;
+      const wait = findTaskStartWait(db, t, {}, board);
+      return wait === null || wait.code === "no_slot";
+    });
 
+    const game = gameContextOf(project);
     for (const task of backlogReady) {
-      const taskPaths = task.ownedPaths ?? [];
-      if (
-        taskPaths.length > 0 &&
-        activeDoing.some(
-          (a) => !a.environmentId && doOwnedPathsOverlap(taskPaths, a.ownedPaths ?? []),
-        )
-      ) {
-        continue;
-      }
-      const desiredRole = inferRoleKeyFromText(`${task.title} ${task.targetOutcome}`);
+      const desiredRole = roleKeyFor(task, game, visibleSeats);
       const roleMatches = visibleSeats.filter((s) => resolveSeatRoleKey(s) === desiredRole);
       const pool = roleMatches.length > 0 ? roleMatches : visibleSeats;
       const leastBusy = [...pool].sort(
@@ -569,18 +697,16 @@ export async function keepTeamActiveAndCollaborating(
 
   const projectTasks0 = snap0.tasks.filter((t) => t.projectId === projectId);
   const taskById0 = new Map(projectTasks0.map((t) => [t.id, t]));
-  const humanEscalatedTaskIds = new Set(
-    snap0.escalations
-      .filter((e) => e.projectId === projectId && e.level === "human")
-      .map((e) => e.taskId),
-  );
+  const waitsForOwner = tasksInQuestion(snap0.decisions, projectTasks0);
+  for (const e of snap0.escalations) if (e.level === "human") waitsForOwner.add(e.taskId);
   const actionable = projectTasks0.filter((t) => {
     if (t.ownerKind !== "agent") return false;
     if (t.stage === "done" || t.stage === "blocked") return false;
     if (db.findOpenTakeoverByTask(t.id)) return false;
-    if (humanEscalatedTaskIds.has(t.id)) return false;
+    if (waitsForOwner.has(t.id)) return false;
     if (t.stage === "review" && t.reviewLane === "owner") return false;
     if (t.stage === "backlog" && getUnmetDependencies(t, taskById0).length > 0) return false;
+    if (isPutOff(t, now)) return false;
     return true;
   });
   const unfinishedFallback = opts?.force
@@ -592,11 +718,14 @@ export async function keepTeamActiveAndCollaborating(
           !db.findOpenTakeoverByTask(t.id),
       )
     : actionable;
-  if (unfinishedFallback.length === 0) {
+  // Nothing can go on. The manager is still woken when that is because nobody asked the owner: a project
+  // whose every task was put off for his word stood still in silence.
+  const onlyToAsk = unfinishedFallback.length === 0;
+  if (onlyToAsk && !formatUnaskedWaits(projectTasks0, snap0.decisions)) {
     return { hiredSeatIds: [], awakenedSeatIds: [], gmWoken: false, kickedTaskIds: [] };
   }
 
-  const staffing = await ensureTeamStaffingForProject(room, db, projectId);
+  const staffing = onlyToAsk ? { hiredSeatIds: [] } : await ensureTeamStaffingForProject(room, db, projectId);
   const awakenedSeatIds: string[] = [];
   let gmWoken = false;
 
@@ -631,6 +760,7 @@ export async function keepTeamActiveAndCollaborating(
     freshSnap.tasks
       .filter(
         (t) =>
+          !onlyToAsk &&
           t.projectId === projectId &&
           t.ownerKind === "agent" &&
           t.stage !== "done" &&
@@ -660,9 +790,12 @@ export async function keepTeamActiveAndCollaborating(
 
   // 3) Wake idle Project GM periodically to supervise, review, hire missing roles & prevent duplicate work.
   const lastSup = lastGmSupervisionAtByProject.get(projectId) ?? 0;
+  const facts = supervisionFacts(freshSnap, projectId);
+  const before = supervisedBoardByProject.get(projectId);
+  const unchanged = before?.facts === facts ? Math.min(before.unchanged + 1, MAX_UNCHANGED_SUPERVISIONS) : 0;
   if (
     gmThreadId &&
-    (opts?.force || now - lastSup >= GM_SUPERVISION_COOLDOWN_MS)
+    (opts?.force || now - lastSup >= GM_SUPERVISION_COOLDOWN_MS * 2 ** unchanged)
   ) {
     let gmBusy = false;
     if (typeof room.sdk?.threads?.get === "function") {
@@ -696,13 +829,22 @@ export async function keepTeamActiveAndCollaborating(
         `Queue: doing=${doing}/${cap}, review=${review}, backlog=${backlog}.`,
         teamSummary ? `Team seats:\n${teamSummary}` : "",
         msgLines ? `Recent team chatter:\n${msgLines}` : "",
-        "Check hq_team_status and peer progress via hq_read_agent_chat. Review any pending tasks (hq_gm_review_task), hire missing/numbered specialist roles via hq_hire_project_agent (allowMultipleOfRole=true) if parallel work waits, ensure no two seats overlap on ownedPaths, and dispatch/coordinate agents via hq_message_agent so all roles stay productively occupied.",
+        formatOwnerDirectivesForPrompt(db, { projectId }),
+        formatUnaskedWaits(projTasks, freshSnap.decisions),
+        "Check hq_team_status and peer progress via hq_read_agent_chat. Review any pending tasks (hq_gm_review_task), hire missing/numbered specialist roles via hq_hire_project_agent (allowMultipleOfRole=true) if parallel work waits, ensure no two seats overlap on ownedPaths, and coordinate agents via hq_message_agent where their answer changes the next step.",
+        "Each message opens a whole agent session: it costs quota, about 1 GB of memory, and the time of the work that is really running. A seat without a task may rest. Never hand out extra reads or repeated checks to keep somebody busy, never ask several agents the same thing, and put all questions for one agent into one message.",
       ]
         .filter(Boolean)
         .join("\n");
-      const ok = await enqueueSerializedThreadSend(room, gmThreadId, supervisionText, "auto");
-      if (ok) {
+      const sent = await enqueueSerializedThreadSendDetailed(
+        room,
+        gmThreadId,
+        supervisionText,
+        "auto",
+      );
+      if (sent.ok) {
         gmWoken = true;
+        supervisedBoardByProject.set(projectId, { facts, unchanged });
         db.logActivity({
           projectId,
           taskId: null,
@@ -711,7 +853,14 @@ export async function keepTeamActiveAndCollaborating(
           summary: `Woke Project GM to supervise ${tabs.length} seat(s) (${doing}/${cap} doing, ${review} review, ${backlog} backlog).`,
         });
       } else {
-        room.log.warn(`GM team supervision send failed for ${projectId}`);
+        // The timestamp set above only reserved this attempt; retry after a short window, not a full cooldown.
+        lastGmSupervisionAtByProject.set(
+          projectId,
+          now - GM_SUPERVISION_COOLDOWN_MS * 2 ** unchanged + GM_SUPERVISION_RETRY_MS,
+        );
+        room.log.warn(
+          `GM team supervision send failed for ${projectId}: ${redactSensitiveText(sent.error ?? "unknown error")}`,
+        );
       }
     }
   }
@@ -733,6 +882,14 @@ export async function keepTeamActiveAndCollaborating(
     kickedTaskIds,
   };
 }
+
+/** Who the message was for has all of it in his chat. These lists come with every look at the team. */
+const inShort = (message: AgentMessageItem): AgentMessageItem => ({ ...message, body: cutAtWord(message.body, SHOWN.message) });
+/** The messages of one chat. Those that reached nobody can be read only here, so they are whole and stand first. */
+const messagesWith = (db: CommandCenterDb, projectId: string, seatId: string) => {
+  const messages = db.listAgentMessages({ projectId, seatId, limit: 8 });
+  return { neverArrived: messages.filter((m) => !m.toThreadId), messages: messages.map(inShort) };
+};
 
 /**
  * Returns structured status of every active numbered seat, active ownedPaths locks,
@@ -781,6 +938,9 @@ export function buildProjectTeamStatus(
       priority: t.priority,
     }));
   const messages = db.listAgentMessages({ projectId, limit: 12 });
+  const undelivered = messages.filter(
+    (m) => !m.toThreadId && (m.toSeatId === requesterSeatId || (!m.toSeatId && m.fromSeatId !== requesterSeatId)),
+  );
 
   return {
     projectId,
@@ -788,6 +948,8 @@ export function buildProjectTeamStatus(
     autonomyMode: project.autonomyMode,
     maxConcurrentSwarms: project.maxConcurrentSwarms,
     requesterSeatId: requesterSeatId ?? null,
+    // This is the only place where he can read them, so they are whole.
+    ...(undelivered.length > 0 ? { neverReachedYou: undelivered } : {}),
     gmThreadId: project.gmThreadId,
     seats: tabs.map((tab) => ({
       seatId: tab.seat.id,
@@ -804,7 +966,7 @@ export function buildProjectTeamStatus(
     })),
     activeLocks: activeDoing,
     readyBacklog,
-    recentMessages: messages,
+    recentMessages: messages.map(inShort),
     recentOwnerDirectives: db.listOwnerDirectives({ projectId, limit: 10 }),
   };
 }
@@ -828,6 +990,7 @@ export async function readPeerAgentChat(
   target: string;
   seatThreadId: string | null;
   activeTaskThreadId: string | null;
+  neverArrived: AgentMessageItem[];
   excerpt: string;
   messages: AgentMessageItem[];
 }> {
@@ -847,14 +1010,16 @@ export async function readPeerAgentChat(
   if (input.includeGm || input.targetSeatId === "gm" || input.targetSeatId === "seat_gm") {
     const raw = await readThreadOutput(project.gmThreadId);
     const tail = raw.length > maxChars ? `...${raw.slice(-maxChars)}` : raw;
+    const { neverArrived, messages } = messagesWith(db, input.projectId, "seat_gm");
     return {
       ok: true,
       projectId: input.projectId,
       target: "project_gm",
       seatThreadId: project.gmThreadId,
       activeTaskThreadId: null,
+      neverArrived,
       excerpt: tail || "(no GM output captured yet)",
-      messages: db.listAgentMessages({ projectId: input.projectId, seatId: "seat_gm", limit: 8 }),
+      messages,
     };
   }
 
@@ -891,6 +1056,7 @@ export async function readPeerAgentChat(
     .filter(Boolean)
     .join("\n\n");
   const excerpt = combined.length > maxChars ? `...${combined.slice(-maxChars)}` : combined;
+  const { neverArrived, messages } = messagesWith(db, input.projectId, targetSeat.id);
 
   return {
     ok: true,
@@ -898,13 +1064,76 @@ export async function readPeerAgentChat(
     target: targetSeat.id,
     seatThreadId: seatThreadRec?.threadId ?? null,
     activeTaskThreadId: activeTask?.activeThreadId ?? null,
+    neverArrived,
     excerpt: excerpt || "(no output captured yet)",
-    messages: db.listAgentMessages({
-      projectId: input.projectId,
-      seatId: targetSeat.id,
-      limit: 8,
-    }),
+    messages,
   };
+}
+
+/**
+ * Returns a thread already serving this seat in the project, preferring the
+ * live worker thread of its active (`doing`) task, then its persistent seat
+ * thread. Never spawns or rotates, so a message never lands in a fresh thread
+ * while the seat is already working somewhere.
+ */
+async function findLiveSeatThread(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  seat: AgentSeat,
+  projectId: string,
+): Promise<string | null> {
+  const isLive = async (threadId: string | null | undefined): Promise<boolean> => {
+    if (!threadId) return false;
+    if (typeof room.sdk?.threads?.get !== "function") return true;
+    try {
+      const t = await room.sdk.threads.get({ threadId });
+      return Boolean(t) && t.archivedAt == null && t.deletedAt == null;
+    } catch {
+      return false;
+    }
+  };
+  const activeTask = db
+    .getSnapshot()
+    .tasks.find(
+      (t) =>
+        t.projectId === projectId &&
+        t.assignedSeatId === seat.id &&
+        t.stage === "doing" &&
+        Boolean(t.activeThreadId) &&
+        // Never wake an agent whose session the owner has taken over.
+        db.findOpenTakeoverByTask(t.id)?.status !== "human_active",
+    );
+  if (await isLive(activeTask?.activeThreadId)) return activeTask!.activeThreadId!;
+  const scope = seat.scope === "project" && seat.projectId ? seat.projectId : projectId;
+  const seatThreadId = db.getAgentSeatThread(seat.id, scope)?.threadId;
+  if (await isLive(seatThreadId)) return seatThreadId!;
+  return null;
+}
+
+/** Managers kept agents without work busy with questions. Each of those is a session that brings no task forward. */
+function whyNeedless(db: CommandCenterDb, projectId: string, toSeatId: string, taskId: string | null): string | null {
+  const task = taskId ? db.getTask(taskId) : null;
+  if (!task || task.projectId !== projectId || task.stage === "done") {
+    return "NO_OPEN_TASK: a message opens a whole agent session. Give the taskId of the open task that this agent's answer brings forward, or create that task. A seat without a task rests.";
+  }
+  if (task.assignedSeatId === toSeatId) return null;
+  const asked = new Set(
+    db
+      .listAgentMessages({ projectId, limit: 200 })
+      .filter(
+        (m) =>
+          m.fromSeatId === "seat_gm" &&
+          m.taskId === taskId &&
+          m.toSeatId &&
+          m.toSeatId !== toSeatId &&
+          m.toSeatId !== task.assignedSeatId &&
+          Date.now() - m.createdAt <= ADVISERS_WINDOW_MS,
+      )
+      .map((m) => m.toSeatId),
+  );
+  return asked.size < MAX_ADVISERS_PER_TASK
+    ? null
+    : `ENOUGH_ADVICE: ${asked.size} other agents were asked about this task in the last ${ADVISERS_WINDOW_MS / 60_000} minutes. Decide with their answers.`;
 }
 
 /**
@@ -936,9 +1165,16 @@ export async function sendInterAgentMessage(
 }> {
   const project = db.getProject(input.projectId);
   if (!project) throw new Error(`Project not found: ${input.projectId}`);
-  const cleanBody = redactSensitiveText(input.body.trim()).slice(0, 1400);
+  const cleanBody = redactSensitiveText(input.body.trim()).slice(0, AGENT_LIMITS.agentMessage);
   if (!cleanBody) {
     return { ok: false, reason: "EMPTY_MESSAGE", deliveredThreadIds: [] };
+  }
+  if (restsNow(room, db, input.projectId)) {
+    return {
+      ok: false,
+      reason: "PROJECT_STOPPED: This project is stopped. Nothing was sent, and nobody works there until the owner resumes it.",
+      deliveredThreadIds: [],
+    };
   }
 
   // Compute hopDepth server-side from recent incoming peer messages for this sender seat
@@ -988,6 +1224,11 @@ export async function sendInterAgentMessage(
 
   const isTargetGm =
     input.toSeatId === "gm" || input.toSeatId === "seat_gm";
+  const needless =
+    !input.bypassRateLimit && input.fromSeatId === "seat_gm" && input.toSeatId && !isTargetGm
+      ? whyNeedless(db, input.projectId, input.toSeatId, input.taskId ?? null)
+      : null;
+  if (needless) return { ok: false, reason: needless, deliveredThreadIds: [] };
   let targetSeat: AgentSeat | null = null;
   if (input.toSeatId && !isTargetGm) {
     targetSeat = db.getSeat(input.toSeatId);
@@ -1014,10 +1255,9 @@ export async function sendInterAgentMessage(
         )
         .slice(0, 6);
       for (const s of targets) {
-        const scope = s.scope === "project" && s.projectId ? s.projectId : input.projectId;
-        const existing = db.getAgentSeatThread(s.id, scope);
-        if (existing?.threadId) {
-          recipientThreadIds.push(existing.threadId);
+        const live = await findLiveSeatThread(room, db, s, input.projectId);
+        if (live) {
+          recipientThreadIds.push(live);
         } else if (project.autonomyMode === "full_autonomous" && !project.pausedByOwner) {
           const spawned = await ensureAgentSeatThread(room, db, {
             seatId: s.id,
@@ -1030,10 +1270,13 @@ export async function sendInterAgentMessage(
       const gm = await ensureProjectGmThread(room, db, input.projectId).catch(() => null);
       if (gm?.threadId) recipientThreadIds.push(gm.threadId);
     } else if (targetSeat) {
-      const ensured = await ensureAgentSeatThread(room, db, {
-        seatId: targetSeat.id,
-        projectId: input.projectId,
-      }).catch(() => null);
+      const live = await findLiveSeatThread(room, db, targetSeat, input.projectId);
+      const ensured = live
+        ? { threadId: live }
+        : await ensureAgentSeatThread(room, db, {
+            seatId: targetSeat.id,
+            projectId: input.projectId,
+          }).catch(() => null);
       if (ensured?.threadId) recipientThreadIds.push(ensured.threadId);
     }
   }
@@ -1072,19 +1315,23 @@ export async function sendInterAgentMessage(
   for (const tid of outcomes) {
     if (tid) deliveredThreadIds.push(tid);
   }
+  if (deliveredThreadIds.length === 0) {
+    db.noteUndeliveredMessage(record.id);
+    record.toThreadId = null;
+  }
 
   db.logActivity({
     projectId: input.projectId,
     taskId: input.taskId ?? null,
     actorSeatId: input.fromSeatId ?? null,
     kind: kind === "broadcast" ? "team_broadcast" : "team_message",
-    summary: `${senderLabel} -> ${isTargetGm ? "Project GM" : (targetSeat?.name ?? "All agents")}: ${cleanBody.slice(0, 120)}`,
+    summary: sayInBoardLanguage(db)(
+      `من ${isolated(ownName(senderLabel, true))} إلى ${isTargetGm ? "مدير المشروع" : targetSeat ? isolated(ownName(targetSeat.name, true)) : "كل الفريق"}: ${cleanBody.slice(0, 120)}`,
+      `${isolated(senderLabel)} to ${isTargetGm ? "the project's manager" : targetSeat ? isolated(targetSeat.name) : "the whole team"}: ${cleanBody.slice(0, 120)}`,
+    ),
   });
   publishSnapshot(room, db);
 
-  return {
-    ok: true,
-    message: record,
-    deliveredThreadIds,
-  };
+  // Who got it stands first: the answer of the tool can end in the middle of a long message.
+  return { ok: true, deliveredThreadIds, message: record };
 }

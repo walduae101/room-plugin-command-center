@@ -16,21 +16,38 @@ export type AwarenessNotificationItem = {
   title: string;
   reason: string;
   createdAt: number;
-  read: boolean;
+  /** Of its card on his page. Null for news that has none. */
+  key: string | null;
+  /** Where a click leads when it is neither a task nor a project. */
+  opens?: "morning_report";
 };
 
 type AwarenessState = {
-  items: AwarenessNotificationItem[];
   bannerItem: AwarenessNotificationItem | null;
+  /** He wants to see what it is about. The board goes there, also when it has to be opened first. */
+  pressed: AwarenessNotificationItem | null;
   prefs: CcAwarenessPrefs;
 };
 
-const MAX_INBOX_ITEMS = 15;
+/** The pages that show the bar now. An event needs no other message while one does. */
+let bars = 0;
+
+export function addAwarenessBar(): () => void {
+  bars += 1;
+  return () => {
+    bars -= 1;
+  };
+}
+
+export function isAwarenessBarOnScreen(): boolean {
+  return bars > 0;
+}
+
 const DEDUPE_WINDOW_MS = 4000;
 
 let state: AwarenessState = {
-  items: [],
   bannerItem: null,
+  pressed: null,
   prefs: readCcAwarenessPrefs(),
 };
 
@@ -41,7 +58,7 @@ function emit(): void {
   for (const listener of listeners) listener();
 }
 
-export function subscribeAwareness(listener: () => void): () => void {
+function subscribeAwareness(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -79,6 +96,8 @@ export function pushAwarenessEvent(
     title?: string | null;
     reason?: string | null;
     createdAt?: number;
+    opens?: string;
+    key?: string | null;
   },
   opts?: { skipSound?: boolean },
 ): { added: boolean; played: boolean; item: AwarenessNotificationItem | null } {
@@ -104,6 +123,8 @@ export function pushAwarenessEvent(
     }
   }
 
+  // An agent came or went: it asks nothing of the owner, so nothing is said about it.
+  const quiet = kind === "team";
   const item: AwarenessNotificationItem = {
     id: `notif_${now}_${Math.random().toString(36).slice(2, 7)}`,
     kind,
@@ -113,17 +134,17 @@ export function pushAwarenessEvent(
     title,
     reason,
     createdAt: now,
-    read: false,
+    key: payload.key ?? null,
+    ...(payload.opens === "morning_report" ? { opens: payload.opens } : {}),
   };
 
-  state = {
-    ...state,
-    items: [item, ...state.items].slice(0, MAX_INBOX_ITEMS),
-    bannerItem: item,
-  };
-  emit();
+  // The report has a card of its own, which stays until it is read.
+  if (!quiet && !item.opens) {
+    state = { ...state, bannerItem: item };
+    emit();
+  }
 
-  const played = opts?.skipSound
+  const played = opts?.skipSound || quiet
     ? false
     : playCcAwarenessSound(kind, {
         taskId: taskId ?? undefined,
@@ -134,22 +155,15 @@ export function pushAwarenessEvent(
   return { added: true, played, item };
 }
 
-export function markNotificationRead(id: string): void {
-  const next = state.items.map((item) =>
-    item.id === id ? { ...item, read: true } : item,
-  );
-  const bannerItem =
-    state.bannerItem && state.bannerItem.id === id ? null : state.bannerItem;
-  state = { ...state, items: next, bannerItem };
+export function pressNotice(item: AwarenessNotificationItem): void {
+  state = { ...state, pressed: item, bannerItem: state.bannerItem?.id === item.id ? null : state.bannerItem };
   emit();
 }
 
-export function markAllNotificationsRead(): void {
-  state = {
-    ...state,
-    items: state.items.map((item) => ({ ...item, read: true })),
-    bannerItem: null,
-  };
+/** The board has gone to what the pressed notice is about. */
+export function forgetPressedNotice(): void {
+  if (!state.pressed) return;
+  state = { ...state, pressed: null };
   emit();
 }
 
@@ -165,17 +179,11 @@ export function updateAwarenessPrefs(patch: Partial<CcAwarenessPrefs>): void {
   emit();
 }
 
-export function setSnoozeMinutes(minutes: number | null): void {
-  const mutedUntilMs =
-    minutes && minutes > 0 ? Date.now() + Math.round(minutes * 60_000) : null;
-  updateAwarenessPrefs({ mutedUntilMs });
-}
-
 export function resetAwarenessStoreForTest(): void {
   recentSignatures.clear();
   state = {
-    items: [],
     bannerItem: null,
+    pressed: null,
     prefs: readCcAwarenessPrefs(),
   };
   emit();

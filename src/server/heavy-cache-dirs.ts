@@ -1,0 +1,20 @@
+/** Dependency, build and cache folders: a tool makes them again, so copies of a project leave them out. */
+export const HEAVY_CACHE_DIRS = new Set([
+  "node_modules",
+  ".next",
+  "dist",
+  "build",
+  "out",
+  ".nuxt",
+  ".svelte-kit",
+  ".turbo",
+  ".cache",
+  "coverage",
+  "__pycache__",
+  ".venv",
+  "venv",
+  "target",
+  ".gradle",
+  "Pods",
+  "DerivedData",
+]);

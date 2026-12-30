@@ -1,21 +1,29 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import type { CommandCenterDb } from "./db";
 import { BoundedMap } from "./bounded-map";
-import { formatProjectMemoryCompact } from "../shared/model";
+import { findStopOf } from "./project-stop";
+import type { ThreadOverview } from "./thread-overview";
+import { formatOwnerRulesForPrompt, formatSafetyRule } from "../shared/model";
 
 const COMPACTION_COOLDOWN_MS = 10 * 60 * 1000;
 const lastCompactedAtByThread = new BoundedMap<string, number>(500);
 const inFlightCompactions = new Set<string>();
+/** How full a chat was when it was last looked at: that changes only when something happens in it. */
+const lastMeasuredByThread = new BoundedMap<string, { activityAt: number; usedPct: number | null }>(1000);
 
 export function resetContextCompactionCooldownForTest(): void {
   lastCompactedAtByThread.clear();
+  lastMeasuredByThread.clear();
   inFlightCompactions.clear();
 }
 
 /**
  * Monitors a thread's context window utilization via `room.sdk.threads.context` and
  * triggers `room.sdk.threads.compact` automatically when utilization crosses `thresholdPct`
- * (default 75%), re-pinning Project Memory and owner rules.
+ * (default 75%). Only a worker gets a message with it: he goes on with his task, and his rules came
+ * in the text that was just shortened. The owner reads the rooms of GMs and agents, so nothing is
+ * written there; their standing instructions keep the rules. With `chats`, a chat at work (it cannot be
+ * shortened now) and one where nothing has happened since the last look are not asked for.
  */
 export async function maybeCompactThreadContext(
   room: RoomPluginApi,
@@ -26,10 +34,12 @@ export async function maybeCompactThreadContext(
     role: "gm" | "project_gm" | "seat_agent" | "worker";
     thresholdPct?: number;
     now?: number;
+    chats?: ThreadOverview | null;
   },
 ): Promise<{ compacted: boolean; usedPct: number | null }> {
   const threadId = args.threadId?.trim();
-  if (!threadId) return { compacted: false, usedPct: null };
+  // Compacting starts the agent.
+  if (!threadId || findStopOf(db, threadId)) return { compacted: false, usedPct: null };
   if (
     typeof room.sdk?.threads?.context !== "function" ||
     typeof room.sdk?.threads?.compact !== "function"
@@ -45,6 +55,14 @@ export async function maybeCompactThreadContext(
   if (inFlightCompactions.has(threadId)) {
     return { compacted: false, usedPct: null };
   }
+  const threshold = Math.max(50, Math.min(95, args.thresholdPct ?? 75));
+  const chat = args.chats?.get(threadId);
+  const activityAt = chat?.lastActivityAt ?? null;
+  if (chat && chat.status !== "idle" && chat.status !== "error") return { compacted: false, usedPct: null };
+  const measured = lastMeasuredByThread.get(threadId);
+  if (activityAt !== null && measured?.activityAt === activityAt && (measured.usedPct ?? 0) < threshold) {
+    return { compacted: false, usedPct: measured.usedPct };
+  }
   inFlightCompactions.add(threadId);
   try {
     let usedPct: number | null = null;
@@ -58,7 +76,7 @@ export async function maybeCompactThreadContext(
       return { compacted: false, usedPct: null };
     }
 
-    const threshold = Math.max(50, Math.min(95, args.thresholdPct ?? 75));
+    if (activityAt !== null) lastMeasuredByThread.set(threadId, { activityAt, usedPct });
     if (usedPct === null || usedPct < threshold) {
       return { compacted: false, usedPct };
     }
@@ -77,18 +95,24 @@ export async function maybeCompactThreadContext(
       }
     }
 
-    const memory = args.projectId ? db.getProjectMemory(args.projectId) : null;
-    const memorySummary = formatProjectMemoryCompact(memory, 420);
-    const continuation = [
-      `[CONTEXT COMPACTED at ${usedPct}%] Role: ${args.role}.`,
-      memorySummary,
-      "Continue from the live Command Center board state and preserve all achieved work, user preferences, and pinned owner rules.",
-    ]
-      .filter(Boolean)
-      .join(" ");
+    const continuation =
+      args.role === "worker"
+        ? [
+            `[CONTEXT COMPACTED at ${usedPct}%]`,
+            formatSafetyRule("ask for help with hq_worker_request_help"),
+            formatOwnerRulesForPrompt(args.projectId ? db.getProjectMemory(args.projectId) : null),
+            "Continue your task from the live Command Center board state and keep all finished work.",
+          ]
+            .filter(Boolean)
+            .join("\n\n")
+        : null;
+
+    // The session belongs to the owner while a takeover is open.
+    const task = db.findTaskByThreadId(threadId);
+    if (task && db.findOpenTakeoverByTask(task.id)) return { compacted: false, usedPct };
 
     try {
-      await room.sdk.threads.compact({ threadId, then: continuation });
+      await room.sdk.threads.compact({ threadId, ...(continuation ? { then: continuation } : {}) });
       lastCompactedAtByThread.set(threadId, now);
       db.logActivity({
         projectId: args.projectId,

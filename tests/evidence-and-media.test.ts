@@ -16,6 +16,7 @@ import {
   mirrorExternalEvidenceFile,
   openOrRevealLocalAsset,
   parseByteRangeHeader,
+  resolveAndPreviewChatFile,
 } from "../src/server/evidence-media";
 
 const tmpDirs: string[] = [];
@@ -181,68 +182,99 @@ describe("evidence-media security & HTTP 206 streaming", () => {
     expect(blockedOpen.error).toContain("outside allowed project roots");
   });
 
+  it("starts every refusal with a code that the screen explains to the owner", async () => {
+    const root = makeTmpDir();
+    const outside = path.join(makeTmpDir(), "report.md");
+    const inside = (name: string, content: string | Buffer) => {
+      fs.writeFileSync(path.join(root, name), content);
+      return path.join(root, name);
+    };
+    fs.writeFileSync(outside, "# Outside");
+    const secret = inside(".env", "KEY=1");
+    const program = inside("tool.exe", "MZ");
+    const binary = inside("odd.log", Buffer.from([1, 0, 2]));
+    const gone = path.join(root, "gone.md");
+    const policy = { allowedRoots: [root], allowedExactFiles: [] };
+    const opened = async (file: string) =>
+      (await openOrRevealLocalAsset(file, true, process.platform, policy)).error;
+    const read = async (file: string) =>
+      ((await (await buildEvidenceTextResponse(file, policy)).json()) as { error?: string }).error;
+    const linked = async (href: string) =>
+      (await resolveAndPreviewChatFile(href, { projectSourcePath: root, policy })).error;
+
+    for (const [name, answer] of Object.entries({ opened, read, linked })) {
+      expect(await answer("\\\\server\\share\\report.md"), name).toMatch(/^FILE_PATH_INVALID: /);
+      expect(await answer(outside), name).toMatch(/^FILE_OUTSIDE_PROJECTS: .*outside allowed project roots/);
+      expect(await answer(secret), name).toMatch(/^FILE_PROTECTED: /);
+      expect(await answer(gone), name).toMatch(/^FILE_NOT_FOUND: /);
+    }
+    for (const file of [program, binary, root]) {
+      expect(await read(file), file).toMatch(/^FILE_TYPE_NOT_SHOWN: /);
+    }
+  });
+
   it("allows safe Cloudroom/Gemini artifact subtrees while strictly blocking secrets and databases", () => {
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\command-center\\references\\ref1.png",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\command-center\\references\\ref1.png",
       ),
     ).toBe(false);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\command-center\\browser-evidence\\cap.jpg",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\command-center\\browser-evidence\\cap.jpg",
       ),
     ).toBe(false);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\command-center\\evidence-cache\\evc_1234.png",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\command-center\\evidence-cache\\evc_1234.png",
       ),
     ).toBe(false);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Aryoon\\android\\qa\\home.png",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Atlas\\android\\qa\\home.png",
       ),
     ).toBe(false);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gemini\\antigravity-cli\\brain\\7fe357ef-d06d-43cf-9e13-27cff064c8eb\\scratch\\a31\\api37-01-home.png",
+        "C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\00000000-0000-4000-8000-000000000000\\scratch\\a31\\api37-01-home.png",
       ),
     ).toBe(false);
     expect(
       isSafeExternalWorkerArtifactPath(
-        "C:\\Users\\PC\\.gemini\\antigravity-cli\\brain\\7fe357ef-d06d-43cf-9e13-27cff064c8eb\\scratch\\a31\\api37-01-home.png",
+        "C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\00000000-0000-4000-8000-000000000000\\scratch\\a31\\api37-01-home.png",
       ),
     ).toBe(true);
 
     // Strictly blocked secrets/internals even inside allowed roots or subtrees
     expect(
-      isSensitiveLocalFile("C:\\Users\\PC\\.gui-cloudroom\\plugins\\command-center\\data.db"),
+      isSensitiveLocalFile("C:\\Users\\demo\\.gui-cloudroom\\plugins\\command-center\\data.db"),
     ).toBe(true);
-    expect(isSensitiveLocalFile("C:\\Users\\PC\\.gui-cloudroom\\cloudroom.db")).toBe(true);
-    expect(isSensitiveLocalFile("C:\\Users\\PC\\.gemini\\antigravity\\mcp_config.json")).toBe(true);
-    expect(isSensitiveLocalFile("C:\\Users\\PC\\.gemini\\config\\auth.json")).toBe(true);
+    expect(isSensitiveLocalFile("C:\\Users\\demo\\.gui-cloudroom\\cloudroom.db")).toBe(true);
+    expect(isSensitiveLocalFile("C:\\Users\\demo\\.gemini\\antigravity\\mcp_config.json")).toBe(true);
+    expect(isSensitiveLocalFile("C:\\Users\\demo\\.gemini\\config\\auth.json")).toBe(true);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gemini\\antigravity-cli\\brain\\7fe357ef-d06d-43cf-9e13-27cff064c8eb\\.system_generated\\logs\\transcript.jsonl",
+        "C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\00000000-0000-4000-8000-000000000000\\.system_generated\\logs\\transcript.jsonl",
       ),
     ).toBe(true);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Aryoon\\.env",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Atlas\\.env",
       ),
     ).toBe(true);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Aryoon\\.git\\config",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Atlas\\.git\\config",
       ),
     ).toBe(true);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Aryoon\\release.keystore",
+        "C:\\Users\\demo\\.gui-cloudroom\\plugins\\environment-git-worktree\\host-data\\worktrees\\thr_1\\Atlas\\release.keystore",
       ),
     ).toBe(true);
     expect(
       isSensitiveLocalFile(
-        "C:\\Users\\PC\\.gemini\\antigravity-cli\\brain\\7fe357ef-d06d-43cf-9e13-27cff064c8eb\\scratch\\credentials.json",
+        "C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\00000000-0000-4000-8000-000000000000\\scratch\\credentials.json",
       ),
     ).toBe(true);
     expect(
@@ -318,6 +350,13 @@ describe("evidence-media security & HTTP 206 streaming", () => {
     expect(updatedRes.status).toBe(200);
     expect(updatedRes.headers.get("etag")).not.toBe(etag1);
 
+    // Serving schedules a fire-and-forget mirror; settle it before deleting the
+    // source so the cache deterministically holds the latest bytes. The first
+    // call may join an in-flight mirror of older bytes; the second re-checks.
+    const mirrorOpts = { cacheRoot: cacheDir, stableRoots: [stableDir] };
+    await mirrorExternalEvidenceFile(extImg, mirrorOpts);
+    await mirrorExternalEvidenceFile(extImg, mirrorOpts);
+
     // Delete original external file -> still serves from evidence-cache!
     fs.unlinkSync(extImg);
     const fallbackRes = await buildEvidenceMediaResponse(
@@ -327,7 +366,7 @@ describe("evidence-media security & HTTP 206 streaming", () => {
     );
     expect(fallbackRes.status).toBe(200);
     expect(fallbackRes.headers.get("x-cc-evidence-source")).toBe("cache");
-    expect((await fallbackRes.arrayBuffer()).byteLength).toBe(bytes1.length);
+    expect((await fallbackRes.arrayBuffer()).byteLength).toBe(bytes2.length);
 
     // LRU pruning evicts oldest when exceeding maxCacheBytes
     const oldFile = path.join(extDir, "old.png");

@@ -1,4 +1,5 @@
 import type { DesignOption } from "../shared/ui-model";
+import { arabic } from "../shared/arabic";
 
 const HEX_RE = /^#[0-9a-fA-F]{3,8}$/;
 
@@ -49,7 +50,7 @@ export function sanitizeSvgMarkup(raw: string): string | null {
   return trimmed;
 }
 
-export function toSvgDataUri(svg: string): string {
+function toSvgDataUri(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
@@ -61,7 +62,7 @@ export function buildPreviewImageUrl(filePath: string): string {
  * Generates a crisp 320x200 wireframe preview SVG strictly from a DesignOption's
  * palette, layout hint, title, and tags so every design card displays a visual reference.
  */
-export function buildDesignMockupSvgDataUri(
+function buildDesignMockupSvgDataUri(
   opt: Pick<DesignOption, "title" | "palette" | "layout" | "tags">,
   ar: boolean,
 ): string {
@@ -156,13 +157,12 @@ export function buildDesignMockupSvgDataUri(
 export function resolveDesignPreview(
   opt: DesignOption,
   ar: boolean,
-  pathFailed: boolean,
 ): { src: string; isReal: boolean; badge: string } {
-  if (opt.previewPath && !pathFailed) {
+  if (opt.previewPath) {
     return {
       src: buildPreviewImageUrl(opt.previewPath),
       isReal: true,
-      badge: ar ? "صورة مرجعية" : "Reference",
+      badge: ar ? arabic`صورة التصميم` : "The design",
     };
   }
   if (opt.previewSvg) {
@@ -171,13 +171,13 @@ export function resolveDesignPreview(
       return {
         src: toSvgDataUri(clean),
         isReal: true,
-        badge: ar ? "معاينة مخصصة" : "Custom mockup",
+        badge: ar ? arabic`صورة التصميم` : "The design",
       };
     }
   }
   return {
     src: buildDesignMockupSvgDataUri(opt, ar),
     isReal: false,
-    badge: ar ? "معاينة مرجعية" : "Wireframe preview",
+    badge: ar ? arabic`رسم تقريبي` : "Rough sketch",
   };
 }

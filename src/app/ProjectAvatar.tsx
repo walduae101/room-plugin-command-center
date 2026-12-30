@@ -1,25 +1,18 @@
 import { useEffect, useState } from "react";
 import {
   buildProjectIconUrl,
-  projectAccentHex,
   projectMonogramColor,
   projectMonogramLetter,
 } from "../shared/project-identity";
 
-export type ProjectAvatarSize = "xs" | "sm" | "md" | "lg";
+type ProjectAvatarSize = "xs" | "sm" | "md" | "lg";
 
 const artworkCache = new Map<string, "image" | "fallback">();
-
-/** Clear cached artwork status (used in tests). */
-export function resetProjectAvatarCache(): void {
-  artworkCache.clear();
-}
 
 type ProjectAvatarProps = {
   projectId: string;
   name: string;
   size?: ProjectAvatarSize;
-  className?: string;
 };
 
 /**
@@ -30,7 +23,6 @@ export function ProjectAvatar({
   projectId,
   name,
   size = "md",
-  className = "",
 }: ProjectAvatarProps) {
   const [status, setStatus] = useState<"image" | "fallback">(
     () => artworkCache.get(projectId) ?? "image",
@@ -50,7 +42,7 @@ export function ProjectAvatar({
         aria-hidden="true"
         data-project-monogram={colorIdx}
         data-letter={letter}
-        className={`cc-proj-avatar cc-proj-monogram cc-proj-mono-${colorIdx} ${sizeClass} ${className}`.trim()}
+        className={`cc-proj-avatar cc-proj-monogram cc-proj-mono-${colorIdx} ${sizeClass}`}
       />
     );
   }
@@ -58,7 +50,7 @@ export function ProjectAvatar({
   return (
     <span
       aria-hidden="true"
-      className={`cc-proj-avatar cc-proj-avatar-img-wrap ${sizeClass} ${className}`.trim()}
+      className={`cc-proj-avatar cc-proj-avatar-img-wrap ${sizeClass}`}
     >
       <img
         alt=""
@@ -75,26 +67,6 @@ export function ProjectAvatar({
           setStatus("fallback");
         }}
       />
-    </span>
-  );
-}
-
-/** Compact colored badge pairing a project's real icon/monogram with its name. */
-export function ProjectBadge({
-  projectId,
-  name,
-}: {
-  projectId: string;
-  name: string;
-}) {
-  const accent = projectAccentHex(name);
-  return (
-    <span
-      className="cc-proj-badge"
-      style={{ "--cc-proj-accent": accent } as React.CSSProperties}
-    >
-      <ProjectAvatar projectId={projectId} name={name} size="xs" />
-      <span className="cc-proj-badge-name" dir="auto">{name}</span>
     </span>
   );
 }

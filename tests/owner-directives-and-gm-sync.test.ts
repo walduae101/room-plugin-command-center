@@ -1,24 +1,35 @@
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
+import type { makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import { CommandCenterDb } from "../src/server/db";
 import {
   applyHumanEscalationChoice,
-  undoEscalationChoice,
 } from "../src/server/escalations";
 import {
   checkOwnerDirectiveStopGuard,
   formatOwnerDirectivesForPrompt,
   recordAndSyncOwnerDirective,
 } from "../src/server/owner-directives";
-import { buildProjectTeamStatus } from "../src/server/team-orchestrator";
+import {
+  approveTask,
+  pauseOrResumeProject,
+  submitDecisionAnswersAndResume,
+} from "../src/server/orchestrator";
+import {
+  buildProjectTeamStatus,
+  enqueueSerializedThreadSend,
+} from "../src/server/team-orchestrator";
 import { formatGmInstructions } from "../src/shared/model";
+
+/** The SDK's own list: a status that Cloudroom never reports does not compile here. */
+type ThreadStatus = ReturnType<typeof makeThreadResponse>["status"];
 
 function createTestDb(): CommandCenterDb {
   return new CommandCenterDb(new Database(":memory:"));
 }
 
-function makeRoom(threadStatuses: Record<string, string> = {}) {
+function makeRoom(threadStatuses: Record<string, ThreadStatus> = {}) {
   const sendCalls: Array<{ threadId: string; mode?: string; text: string }> = [];
   const spawnCalls: Array<{ prompt?: string }> = [];
   const room = {
@@ -26,16 +37,22 @@ function makeRoom(threadStatuses: Record<string, string> = {}) {
     realtime: { publish: vi.fn() },
     sdk: {
       projects: {
-        list: vi.fn(async () => [{ id: "proj_siraj", name: "Siraj", kind: "standard" }]),
+        list: vi.fn(async () => [{ id: "proj_sable", name: "Sable", kind: "standard" }]),
       },
       threads: {
         get: vi.fn(async ({ threadId }: { threadId: string }) => ({
           id: threadId,
           status: threadStatuses[threadId] ?? "idle",
           providerId: "claude-code",
-          lastTurnModel: "claude-opus-5-5[1m]",
           archivedAt: null,
           deletedAt: null,
+        })),
+        defaultExecutionOptions: vi.fn(async () => ({
+          model: "claude-opus-5-5[1m]",
+          permissionMode: "auto",
+          reasoningLevel: "high",
+          serviceTier: "default",
+          source: "client/turn/requested",
         })),
         send: vi.fn(
           async (args: {
@@ -72,18 +89,18 @@ function makeRoom(threadStatuses: Record<string, string> = {}) {
 }
 
 describe("v1.0.9 — Authoritative Owner Directives Ledger, GM Sync & Anti-Override Guard", () => {
-  it("records Siraj S2.1a escalation resume click, clears gm_dependency_hold, steers busy Exec GM (not idle Proj GM), and surfaces in prompts & team status", async () => {
+  it("records Sable S2.1a escalation resume click, clears gm_dependency_hold, steers the working Exec GM, messages the idle Proj GM once, and surfaces in prompts & team status", async () => {
     const db = createTestDb();
-    db.syncProjects([{ id: "proj_siraj", name: "Siraj", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_sable", name: "Sable", kind: "standard" }]);
     db.setGmThreadId("thr_exec_gm_busy");
     db.updateProjectProfile({
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       gmThreadId: "thr_proj_gm_idle",
       autonomyMode: "full_autonomous",
     });
 
     const task = db.createTask({
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       title: "S2.1a · Isolate report writers",
       assignedSeatId: "seat_builder",
     });
@@ -95,7 +112,7 @@ describe("v1.0.9 — Authoritative Owner Directives Ledger, GM Sync & Anti-Overr
 
     // Simulate older answered pause decision before owner clicked Resume on escalation.
     const oldDec = db.askDecision({
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       taskId: task.id,
       prompt: "Pause permissions test?",
       choices: ["Pause", "Continue"],
@@ -103,27 +120,26 @@ describe("v1.0.9 — Authoritative Owner Directives Ledger, GM Sync & Anti-Overr
     db.answerDecision(oldDec.id, "إبقاء اختبار الصلاحيات معلّقًا حتى أطلب استئنافه");
 
     const esc = db.createEscalation({
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       taskId: task.id,
       level: "human",
       obstacleSummary: "Permissions check held",
     });
     const siblingEsc = db.createEscalation({
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       taskId: task.id,
       level: "project_gm",
       obstacleSummary: "Duplicate stale L1 obstacle",
     });
 
     const { room, sendCalls, spawnCalls } = makeRoom({
-      thr_exec_gm_busy: "running",
+      thr_exec_gm_busy: "active",
       thr_proj_gm_idle: "idle",
     });
 
     await applyHumanEscalationChoice(room, db, {
       escalationId: esc.id,
       choice: "حل العائق المباشر واستئناف التنفيذ",
-      delayDispatchMs: 0,
     });
 
     // Task hold flags cleared cleanly.
@@ -132,23 +148,24 @@ describe("v1.0.9 — Authoritative Owner Directives Ledger, GM Sync & Anti-Overr
     expect(freshTask.blockedReason).toBe("");
     // Sibling open escalation closed as superseded.
     expect(db.getEscalation(siblingEsc.id)?.level).toBe("resolved");
-    // Busy Exec GM got steered; idle Project GM was NOT woken up.
+    // The working Exec GM is steered; the idle Project GM gets the click as one normal message.
     const execSteers = sendCalls.filter((c) => c.threadId === "thr_exec_gm_busy");
-    expect(execSteers.length).toBeGreaterThanOrEqual(1);
-    expect(execSteers[0]?.mode).toBe("steer");
+    expect(execSteers.map((c) => c.mode)).toEqual(["steer"]);
     expect(execSteers[0]?.text).toContain("AUTHORITATIVE OWNER DIRECTIVE");
-    expect(sendCalls.some((c) => c.threadId === "thr_proj_gm_idle")).toBe(false);
+    const projectGmMessages = sendCalls.filter((c) => c.threadId === "thr_proj_gm_idle");
+    expect(projectGmMessages.map((c) => c.mode)).toEqual(["auto"]);
+    expect(projectGmMessages[0]?.text).toContain("حل العائق المباشر واستئناف التنفيذ");
     // Worker feedback carries directive ID.
     expect(spawnCalls[0]?.prompt ?? "").toContain("SUPERSEDES EARLIER PAUSES/HOLDS");
 
     // GM prompt & team status surface the directive.
-    const digest = formatOwnerDirectivesForPrompt(db, { projectId: "proj_siraj" });
+    const digest = formatOwnerDirectivesForPrompt(db, { projectId: "proj_sable" });
     expect(digest).toContain("escalation_choice");
-    const gmPrompt = formatGmInstructions(db.getSnapshot(), "proj_siraj", "", "", digest);
+    const gmPrompt = formatGmInstructions(db.getSnapshot(), "proj_sable", "", "", digest);
     expect(gmPrompt).toContain("Owner Authority Rule");
     expect(gmPrompt).toContain("escalation_choice");
 
-    const teamStatus = buildProjectTeamStatus(db, "proj_siraj") as unknown as {
+    const teamStatus = buildProjectTeamStatus(db, "proj_sable") as unknown as {
       recentOwnerDirectives: Array<{ actionKind: string; taskId: string | null }>;
     };
     expect(teamStatus.recentOwnerDirectives[0]?.actionKind).toBe("escalation_choice");
@@ -157,15 +174,15 @@ describe("v1.0.9 — Authoritative Owner Directives Ledger, GM Sync & Anti-Overr
 
   it("blocks blind GM stop/defer via checkOwnerDirectiveStopGuard until acknowledgedOwnerDirectiveId matches", async () => {
     const db = createTestDb();
-    db.syncProjects([{ id: "proj_siraj", name: "Siraj", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_sable", name: "Sable", kind: "standard" }]);
     const task = db.createTask({
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       title: "S2.1a",
       assignedSeatId: "seat_builder",
     });
     const { room } = makeRoom();
     const directive = await recordAndSyncOwnerDirective(room, db, {
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       taskId: task.id,
       sourceKind: "escalation",
       sourceId: "esc_1",
@@ -209,7 +226,7 @@ describe("v1.0.9 — Authoritative Owner Directives Ledger, GM Sync & Anti-Overr
       contextKind: "escalate_human",
       escalationId: "esc_fake_conflict",
       escalationCreatedAt: directive.createdAt + 1000,
-      escalationText: "تعارضت إشارتان منك حول آخر 10% من سراج",
+      escalationText: "تعارضت إشارتان منك حول آخر 10% من Sable",
       isGenuineHumanWall: true,
       acknowledgedOwnerDirectiveId: directive.id,
     });
@@ -230,35 +247,19 @@ describe("v1.0.9 — Authoritative Owner Directives Ledger, GM Sync & Anti-Overr
     expect(sameEscBlocked.blocked).toBe(true);
   });
 
-  it("unlocks guard when owner undoes escalation choice or clicks Stop / Pause", async () => {
+  it("unlocks guard when owner clicks Stop / Pause", async () => {
     const db = createTestDb();
-    db.syncProjects([{ id: "proj_siraj", name: "Siraj", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_sable", name: "Sable", kind: "standard" }]);
     const task = db.createTask({
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       title: "S2.1a",
       assignedSeatId: "seat_builder",
     });
-    const esc = db.createEscalation({
-      projectId: "proj_siraj",
-      taskId: task.id,
-      level: "human",
-      obstacleSummary: "Hold",
-    });
     const { room } = makeRoom();
-
-    await applyHumanEscalationChoice(room, db, {
-      escalationId: esc.id,
-      choice: "Resume now",
-      delayDispatchMs: 5000,
-    });
-    expect(checkOwnerDirectiveStopGuard(db, { taskId: task.id }).blocked).toBe(true);
-
-    await undoEscalationChoice(room, db, esc.id);
-    expect(checkOwnerDirectiveStopGuard(db, { taskId: task.id }).blocked).toBe(false);
 
     // Resume then owner manual stop -> stop supersedes resume and unlocks guard.
     await recordAndSyncOwnerDirective(room, db, {
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       taskId: task.id,
       sourceKind: "manual_dispatch",
       sourceId: task.id,
@@ -268,7 +269,7 @@ describe("v1.0.9 — Authoritative Owner Directives Ledger, GM Sync & Anti-Overr
     expect(checkOwnerDirectiveStopGuard(db, { taskId: task.id }).blocked).toBe(true);
 
     await recordAndSyncOwnerDirective(room, db, {
-      projectId: "proj_siraj",
+      projectId: "proj_sable",
       taskId: task.id,
       sourceKind: "manual_stop",
       sourceId: task.id,
@@ -276,5 +277,263 @@ describe("v1.0.9 — Authoritative Owner Directives Ledger, GM Sync & Anti-Overr
       summary: "Owner stopped task",
     });
     expect(checkOwnerDirectiveStopGuard(db, { taskId: task.id }).blocked).toBe(false);
+  });
+});
+
+describe("an owner click reaches the GMs exactly once", () => {
+  function setup(threadStatuses: Record<string, ThreadStatus>) {
+    const db = createTestDb();
+    db.syncProjects([
+      { id: "proj_sable", name: "Sable", kind: "standard" },
+      { id: "proj_atlas", name: "Atlas", kind: "standard" },
+      { id: "proj_tundra", name: "Tundra", kind: "standard" },
+    ]);
+    db.setGmThreadId("thr_exec");
+    db.setExecutiveOpsThreadId("thr_exec_ops");
+    db.updateProjectProfile({ projectId: "proj_sable", gmThreadId: "thr_sable_gm" });
+    db.updateProjectProfile({ projectId: "proj_atlas", gmThreadId: "thr_atlas_gm" });
+    const task = db.createTask({ projectId: "proj_sable", title: "Isolate report writers" });
+    return { db, task, ...makeRoom(threadStatuses) };
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const modesByThread = (calls: Array<{ threadId: string; mode?: string }>) =>
+    Object.fromEntries(calls.map((c) => [c.threadId, c.mode]));
+
+  it("steers every GM room that is working, the hidden obstacle room included, and wakes no idle one besides the responsible GM", async () => {
+    const { db, task, room, sendCalls } = setup({
+      thr_sable_gm: "active",
+      thr_sable_ops: "starting",
+      thr_exec: "idle",
+      thr_exec_ops: "active",
+    });
+    db.updateProjectProfile({ projectId: "proj_sable", projectGmOpsThreadId: "thr_sable_ops" });
+    await recordAndSyncOwnerDirective(room, db, {
+      projectId: "proj_sable",
+      taskId: task.id,
+      sourceKind: "manual_dispatch",
+      actionKind: "manual_dispatch",
+      summary: "Owner manually started or resumed task execution",
+    });
+    await settle();
+    expect(sendCalls).toHaveLength(3);
+    expect(modesByThread(sendCalls)).toEqual({
+      thr_sable_gm: "steer",
+      thr_sable_ops: "steer",
+      thr_exec_ops: "steer",
+    });
+    expect(sendCalls[0]!.text).toContain("Do NOT stop/defer");
+  });
+
+  it("messages an idle Project GM once, and the Executive GM when the project has no usable GM room", async () => {
+    const { db, task, room, sendCalls } = setup({});
+    const click = {
+      sourceKind: "approve",
+      actionKind: "approve_task",
+      summary: "Owner approved task",
+    } as const;
+    await recordAndSyncOwnerDirective(room, db, { ...click, projectId: "proj_sable", taskId: task.id });
+    await settle();
+    expect(modesByThread(sendCalls)).toEqual({ thr_sable_gm: "auto" });
+
+    sendCalls.length = 0;
+    await recordAndSyncOwnerDirective(room, db, { ...click, projectId: "proj_tundra" });
+    await settle();
+    expect(modesByThread(sendCalls)).toEqual({ thr_exec: "auto" });
+
+    sendCalls.length = 0;
+    vi.mocked(room.sdk.threads.get).mockImplementation(async ({ threadId }) => {
+      if (threadId === "thr_atlas_gm") throw new Error("Thread not found");
+      return { id: threadId, status: "active", archivedAt: null, deletedAt: null } as never;
+    });
+    await recordAndSyncOwnerDirective(room, db, { ...click, projectId: "proj_atlas" });
+    await settle();
+    expect(sendCalls).toHaveLength(2);
+    expect(modesByThread(sendCalls)).toEqual({ thr_exec: "steer", thr_exec_ops: "steer" });
+  });
+
+  it("does not hold the owner's click while Cloudroom is slow", async () => {
+    const { db, task, room } = setup({});
+    vi.mocked(room.sdk.threads.get).mockImplementation(() => new Promise(() => undefined));
+    const directive = await recordAndSyncOwnerDirective(room, db, {
+      projectId: "proj_sable",
+      taskId: task.id,
+      sourceKind: "manual_stop",
+      actionKind: "stop_agent",
+      summary: "Owner manually stopped task agent",
+    });
+    expect(directive.actionKind).toBe("stop_agent");
+  });
+
+  it("still delivers when Cloudroom cannot say whether the GM is working", async () => {
+    const { db, task, room, sendCalls } = setup({});
+    vi.mocked(room.sdk.threads.get).mockRejectedValue(new Error("fetch failed"));
+    await recordAndSyncOwnerDirective(room, db, {
+      projectId: "proj_sable",
+      taskId: task.id,
+      sourceKind: "manual_stop",
+      actionKind: "stop_agent",
+      summary: "Owner manually stopped task agent",
+    });
+    await settle();
+    expect(sendCalls).toHaveLength(1);
+    expect(modesByThread(sendCalls)).toEqual({ thr_sable_gm: "steer" });
+  });
+
+  it("does not repeat a message whose outcome is unknown", async () => {
+    const { db, task, room } = setup({});
+    vi.mocked(room.sdk.threads.send).mockRejectedValue(new Error("request timed out after 75 seconds"));
+    await recordAndSyncOwnerDirective(room, db, {
+      projectId: "proj_sable",
+      taskId: task.id,
+      sourceKind: "approve",
+      actionKind: "approve_task",
+      summary: "Owner approved task",
+    });
+    await settle();
+    expect(room.sdk.threads.send).toHaveBeenCalledTimes(1);
+    expect(room.log.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells a GM to leave stopped work stopped, and to drop a choice the owner took back", async () => {
+    const { db, task, room, sendCalls } = setup({ thr_sable_gm: "active" });
+    for (const actionKind of ["stop_agent", "pause_project", "undo_decision", "approve_task"] as const) {
+      sendCalls.length = 0;
+      await recordAndSyncOwnerDirective(room, db, {
+        projectId: "proj_sable",
+        taskId: actionKind === "pause_project" ? null : task.id,
+        sourceKind: "ui",
+        actionKind,
+        summary: `Owner click ${actionKind}`,
+      });
+      await settle();
+      expect(sendCalls).toHaveLength(1);
+      expect(sendCalls[0]!.text).not.toContain("Do NOT stop/defer");
+      expect(sendCalls[0]!.text).toMatch(
+        actionKind === "undo_decision"
+          ? /wait for his new choice/
+          : actionKind === "approve_task"
+            ? /do not reopen it/i
+            : /until the owner himself resumes/,
+      );
+    }
+  });
+
+  it("sends one message for a click on all projects and steers the Project GMs that are working", async () => {
+    const { db, room, sendCalls } = setup({ thr_atlas_gm: "active" });
+    await pauseOrResumeProject(room, db, null, true);
+    await settle();
+    expect(sendCalls).toHaveLength(2);
+    expect(modesByThread(sendCalls)).toEqual({ thr_atlas_gm: "steer", thr_exec: "auto" });
+    expect(sendCalls[0]!.text).toContain("all projects");
+    expect(db.listOwnerDirectives({ limit: 20 }).map((d) => d.projectId).sort()).toEqual([
+      "proj_atlas",
+      "proj_sable",
+      "proj_tundra",
+    ]);
+  });
+
+  it("tells the GM about an approval", async () => {
+    const { db, task, room, sendCalls } = setup({ thr_sable_gm: "active" });
+    await approveTask(room, db, task.id, "Looks good");
+    await settle();
+    const messages = sendCalls.filter((c) => c.text.includes("approve_task"));
+    expect(modesByThread(messages)).toEqual({ thr_sable_gm: "steer" });
+  });
+
+  it("does not send an answered card to the Project GM a second time as a directive", async () => {
+    const { db, room, sendCalls } = setup({ thr_sable_gm: "active", thr_exec: "active" });
+    const card = db.askDecision({
+      projectId: "proj_sable",
+      prompt: "Billing provider?",
+      choices: ["Stripe", "Paddle"],
+      category: "requirements",
+      blocking: true,
+    });
+    await submitDecisionAnswersAndResume(room, db, [{ id: card.id, selectedChoices: ["Stripe"] }]);
+    await settle();
+    const toProjectGm = sendCalls.filter((c) => c.text.includes("Stripe") && c.threadId !== "thr_exec");
+    expect(toProjectGm).toHaveLength(1);
+    expect(toProjectGm[0]!.text).toContain("Billing provider?");
+    const toExecutive = sendCalls.filter((c) => c.threadId === "thr_exec");
+    expect(toExecutive.map((c) => c.mode)).toEqual(["steer"]);
+    expect(toExecutive[0]!.text).toContain("Billing provider?");
+  });
+
+  it("brings an answer that got lost along with the last one, and starts work once", async () => {
+    const { db, room, sendCalls } = setup({});
+    const ask = (prompt: string, choice: string) =>
+      db.askDecision({
+        projectId: "proj_sable",
+        prompt,
+        choices: [choice],
+        category: "requirements",
+        blocking: true,
+      }).id;
+    const billing = ask("Billing provider?", "Stripe");
+    const currency = ask("Supported currencies?", "USD");
+    vi.mocked(room.sdk.threads.send).mockRejectedValueOnce(new Error("request timed out after 75 seconds"));
+    const first = await submitDecisionAnswersAndResume(room, db, [
+      { id: billing, selectedChoices: ["Stripe"] },
+    ]);
+    expect(first.resumedProjects).toEqual([]);
+    const last = await submitDecisionAnswersAndResume(room, db, [
+      { id: currency, selectedChoices: ["USD"] },
+    ]);
+    expect(last.resumedProjects).toEqual(["proj_sable"]);
+    expect(sendCalls).toHaveLength(1);
+    expect(sendCalls[0]!.text).toContain("Proceed now");
+    expect(sendCalls[0]!.text).toContain("Billing provider?\n  Answer: Stripe");
+    expect(sendCalls[0]!.text).toContain("Supported currencies?\n  Answer: USD");
+  });
+
+  it("starts work once when the last two questions are answered at the same moment", async () => {
+    const { db, room, sendCalls } = setup({});
+    const ids = ["Billing provider?", "Supported currencies?"].map(
+      (prompt) =>
+        db.askDecision({
+          projectId: "proj_sable",
+          prompt,
+          choices: ["Yes"],
+          category: "requirements",
+          blocking: true,
+        }).id,
+    );
+    const results = await Promise.all(
+      ids.map((id) => submitDecisionAnswersAndResume(room, db, [{ id, selectedChoices: ["Yes"] }])),
+    );
+    expect(results.flatMap((r) => r.resumedProjects)).toEqual(["proj_sable"]);
+    const everything = sendCalls.map((c) => c.text).join("\n");
+    expect(everything.split("Proceed now")).toHaveLength(2);
+    expect(everything).toContain("Billing provider?");
+    expect(everything).toContain("Supported currencies?");
+  });
+
+  it("is neither refused nor cut when agents flood the same GM", async () => {
+    const { db, task, room, sendCalls } = setup({ thr_sable_gm: "active" });
+    const send = vi.mocked(room.sdk.threads.send);
+    const record = send.getMockImplementation()!;
+    send.mockImplementation(async (args) => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return record(args);
+    });
+    const flood = Array.from({ length: 5 }, (_, i) =>
+      enqueueSerializedThreadSend(room, "thr_sable_gm", `Agent message ${i + 1} ${"x".repeat(1400)}`),
+    );
+    const directive = await recordAndSyncOwnerDirective(room, db, {
+      projectId: "proj_sable",
+      taskId: task.id,
+      sourceKind: "manual_stop",
+      actionKind: "stop_agent",
+      summary: "Owner manually stopped task agent",
+    });
+    expect(await Promise.all(flood)).toEqual([true, true, true, true, true]);
+    const sentText = () => sendCalls.map((c) => c.text).join("\n");
+    await vi.waitFor(() => expect(sentText()).toContain(directive.id));
+    const everything = sentText();
+    expect(everything.split(directive.id)).toHaveLength(2);
+    expect(everything).toContain("until the owner himself resumes");
+    for (let i = 1; i <= 5; i += 1) {
+      expect(everything).toContain(`Agent message ${i} ${"x".repeat(1400)}`);
+    }
   });
 });

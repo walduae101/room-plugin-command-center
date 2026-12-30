@@ -1,22 +1,39 @@
-import type {
-  ModelChoiceEntry,
-  ProviderHealthEntry,
-  ProviderPacingRegime,
-  RiskLevel,
+import {
+  balancesByDifficulty,
+  getEnabledAutoModelPlan,
+  isStrictModelAllowlistActive,
+  isUncensoredModel,
+  type AutoModelPlanEntry,
+  type IgnoredModelChoice,
+  type ModelChoiceEntry,
+  type ModelExclusionReason,
+  type ProviderPacingRegime,
+  type RiskLevel,
 } from "../shared/ui-model";
 import { getCachedCapabilities } from "./capability-registry";
 import type { CommandCenterDb } from "./db";
+import { clampEffortToSupported } from "./efforts";
+import { redactSensitiveText } from "./redaction";
 import {
+  classifyModelTier,
   computeAntigravityBucketPacing,
   getCatalogModelsForProvider,
+  getOfferedModelsForProvider,
+  getOrdinaryWorkPlan,
   isAntigravity3pModel,
-  isAntigravity3pWindow,
   isCloudCreditsBilledModel,
   isFreeUnlimitedModel,
   type CatalogModelInfo,
   type ModelTier,
 } from "./provider-telemetry";
-import { resolveEffectivePrioritySlots } from "./unified-model-controller";
+import { EFFORT_REPAIRS } from "./review-rounds";
+import {
+  explainNoModel,
+  getModelAvailability,
+  leaveOutPausedModels,
+  resolveEffectivePrioritySlots,
+  slotChoice,
+} from "./unified-model-controller";
 
 const REASONING_LADDER = ["low", "medium", "high", "xhigh", "max"] as const;
 
@@ -41,34 +58,16 @@ const EXTERNAL_OBSTACLE_RE =
 function promoteReasoning(level: string | undefined, steps: number): string {
   if (steps <= 0) return level ?? "medium";
   const cur = (level ?? "medium").toLowerCase();
-  if (cur === "ultra" || cur === "ultracode") return level!;
+  if (cur === "ultra" || cur === "ultracode" || cur === "persistent") return level!;
   const idx = REASONING_LADDER.indexOf(cur as (typeof REASONING_LADDER)[number]);
   if (idx === -1) return "high";
   return REASONING_LADDER[Math.min(REASONING_LADDER.length - 1, idx + steps)]!;
 }
 
-export function clampEffortToSupported(
-  desired: string | undefined | null,
-  supportedEfforts: readonly string[],
-): string | null {
-  if (supportedEfforts.length === 0) return null;
-  const clean = (desired ?? "").toLowerCase().trim();
-  if (clean && supportedEfforts.includes(clean)) return clean;
-  if (!clean) return supportedEfforts[Math.min(1, supportedEfforts.length - 1)]!;
-  // Map ladder indices to nearest supported effort (never emit unsupported effort -> avoids HTTP 400).
-  const targetIdx = REASONING_LADDER.indexOf(clean as (typeof REASONING_LADDER)[number]);
-  if (targetIdx === -1) return supportedEfforts[supportedEfforts.length - 1]!;
-  let best = supportedEfforts[0]!;
-  let bestDist = Infinity;
-  for (const cand of supportedEfforts) {
-    const cIdx = REASONING_LADDER.indexOf(cand as (typeof REASONING_LADDER)[number]);
-    const dist = cIdx === -1 ? 99 : Math.abs(cIdx - targetIdx);
-    if (dist < bestDist || (dist === bestDist && cIdx <= targetIdx)) {
-      best = cand;
-      bestDist = dist;
-    }
-  }
-  return best;
+/** Until the provider has said which efforts the model has, the owner's own choice stands. */
+function ownEffort(wanted: string, model: CatalogModelInfo | undefined): string {
+  if (!model?.offer || model.offer === "unconfirmed") return wanted;
+  return clampEffortToSupported(wanted, model.supportedEfforts, model.defaultReasoningEffort) ?? wanted;
 }
 
 export function classifyTaskComplexity(input: {
@@ -264,8 +263,58 @@ function resolvePrioritySlots(
   }));
 }
 
+/** Nothing in the list is usable: the entry that returns first leads, unknown returns come last. */
+function soonestBackFirst<T extends { availableAt: number | null }>(blocked: readonly T[]): T[] {
+  const at = (x: T) => x.availableAt ?? Number.MAX_SAFE_INTEGER;
+  return [...blocked].sort((a, b) => at(a) - at(b));
+}
+
+/**
+ * No allowed model can start a chat now. Nothing was started: keep the work waiting until `retryAt`
+ * (null: it is up to the owner, or nobody knows) and show the owner `ownerMessage`.
+ */
+export class NoModelAvailableError extends Error {
+  readonly retryAt: number | null;
+  readonly ownerMessage: { ar: string; en: string };
+
+  constructor(
+    db: CommandCenterDb,
+    choices: ReadonlyArray<{ providerId: string; model?: string | null }>,
+    opts: { label: string; cause?: unknown },
+  ) {
+    const { retryAt, ownerMessage } = explainNoModel(db, choices);
+    const failed = opts.cause === undefined ? "" : ` Last error: ${redactSensitiveText(String(opts.cause)).slice(0, 300)}`;
+    super(
+      `${opts.label}: no healthy provider among ${choices.length} allowed candidate(s). ${ownerMessage.en}${failed}`,
+      { cause: opts.cause },
+    );
+    this.name = "NoModelAvailableError";
+    this.retryAt = retryAt;
+    this.ownerMessage = ownerMessage;
+  }
+}
+
+/** For the owner's activity list and for the answers to his managers. */
+export const MODEL_EXCLUSION_NOTE: Record<ModelExclusionReason, string> = {
+  list_empty: "the list of selected models has no active model",
+  not_in_list: "not in the list of selected models",
+  uncensored_only_after_refusal: "uncensored models only answer after a safety refusal",
+  cloudroom_credits_off: "Cloudroom credits are off for this work",
+  no_longer_offered: "its provider no longer offers it",
+};
+
+/** One short clause for the activity list; empty when every own model was used as asked. */
+export function describeIgnoredChoices(ignored: readonly IgnoredModelChoice[]): string {
+  return ignored
+    .slice(0, 3)
+    .map((c) => `own model ${c.model || c.providerId} skipped: ${MODEL_EXCLUSION_NOTE[c.reason]}`)
+    .join("; ");
+}
+
 export type SmartHarnessSelection = {
   candidates: ModelChoiceEntry[];
+  /** The agent's or GM's own models that the owner's list and switches do not allow. */
+  ignoredChoices: IgnoredModelChoice[];
   permissionMode: string | null;
   source:
     | "project_custom"
@@ -282,6 +331,8 @@ export type SmartHarnessSelection = {
   degradedForSavings: boolean;
   redeemUpgraded: boolean;
   quotaRouted: boolean;
+  /** How many of the first candidates the owner chose himself; the rest only stands in for them. */
+  ownCandidates?: number;
   localFallbackSuggested: boolean;
   uncensoredMode: boolean;
   pacingRegime: ProviderPacingRegime;
@@ -321,6 +372,9 @@ export function buildSmartHarnessCandidates(
   const healthMap = new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
   const outcomeStats = db.getModelOutcomeStatsMap(args.seatId ?? null, 14);
   const excludeSet = new Set((args.excludeProviderIds ?? []).filter(Boolean));
+  // Effort rises first: the first repairs count as the same work, so its model stays the right one.
+  const repairs = Math.max(args.attemptIndex, args.criticRevisionCount ?? 0);
+  const needsStrongerModel = repairs > EFFORT_REPAIRS || (args.loopGuardCount ?? 0) >= 1;
   const complexity = classifyTaskComplexity({
     riskLevel: args.riskLevel,
     seatRole: args.seatRole,
@@ -328,9 +382,9 @@ export function buildSmartHarnessCandidates(
     gmScope: args.gmScope,
     stageName: args.stageName,
     subtaskCount: args.subtaskCount,
-    attemptIndex: args.attemptIndex,
+    attemptIndex: needsStrongerModel ? args.attemptIndex : 0,
     loopGuardCount: args.loopGuardCount,
-    criticRevisionCount: args.criticRevisionCount,
+    criticRevisionCount: needsStrongerModel ? args.criticRevisionCount : 0,
   });
 
   const isStruggling =
@@ -339,11 +393,247 @@ export function buildSmartHarnessCandidates(
     (args.criticRevisionCount ?? 0) >= 1;
   const shouldPromoteForStruggle =
     policy.enabled && policy.autoUpgradeOnStruggle && isStruggling;
-  const promoteSteps = shouldPromoteForStruggle
-    ? args.attemptIndex >= 2 || (args.criticRevisionCount ?? 0) >= 1
-      ? 2
-      : 1
-    : 0;
+  const promoteSteps = shouldPromoteForStruggle ? Math.max(1, Math.min(EFFORT_REPAIRS, repairs)) : 0;
+
+  const evalEntryHealth = (
+    pid: string,
+    model: string,
+  ): {
+    blocked: boolean;
+    availableAt: number | null;
+    regime: ProviderPacingRegime;
+    remainingPct: number;
+  } => {
+    const h = healthMap.get(pid);
+    const availability = getModelAvailability(db, { providerId: pid, model }, now, healthMap);
+    const state = { blocked: !availability.usable, availableAt: availability.availableAt };
+    if (pid === "acp-antigravity") {
+      const bp = computeAntigravityBucketPacing(
+        h?.windows ?? [],
+        h?.status ?? "unknown",
+        h?.status === "blocked" ? h.resetsAtMs : null,
+        policy,
+        isAntigravity3pModel(model) ? "3p" : "1p",
+        now,
+      );
+      return { ...state, regime: bp.pacingRegime, remainingPct: bp.remainingPct ?? 70 };
+    }
+    // Multi-account aware scoring: judge by the best usable sibling account when switching is on.
+    const siblings =
+      policy.autoSwitchAccounts && h?.accounts && h.accounts.length > 1
+        ? h.accounts.filter(
+            (a) =>
+              a.usable &&
+              a.pacingRegime !== "blocked" &&
+              !(a.limitedUntilMs && a.limitedUntilMs > now),
+          )
+        : [];
+    const worth = (a: (typeof siblings)[number]) =>
+      (policy.autoRedeemSurplus && a.pacingRegime === "redeem_surplus" ? 50 : 0) +
+      (a.remainingPct ?? 70) -
+      (a.pacingRegime === "conserve" ? 20 : 0);
+    const best = [...siblings].sort((a, b) => worth(b) - worth(a))[0];
+    return {
+      ...state,
+      regime: best?.pacingRegime ?? h?.pacingRegime ?? "unknown",
+      remainingPct:
+        best?.remainingPct ??
+        h?.remainingPct ??
+        (h?.usedPercent !== null && h?.usedPercent !== undefined
+          ? Math.max(0, 100 - h.usedPercent)
+          : 70),
+    };
+  };
+
+  const buildFromExplicitPlan = (
+    planEntries: readonly AutoModelPlanEntry[],
+    labelPrefix: string,
+    allowRerank: boolean,
+  ) => {
+    const planScored: Array<{
+      slotId: string;
+      score: number;
+      regime: ProviderPacingRegime;
+      blocked: boolean;
+      availableAt: number | null;
+      excluded: boolean;
+      degraded: boolean;
+      redeemed: boolean;
+      entry: ModelChoiceEntry;
+    }> = [];
+
+    const tierOf = ({ providerId, model }: AutoModelPlanEntry) =>
+      getCatalogModelsForProvider(providerId).find((m) => m.model === model)?.tier ?? classifyModelTier(providerId, model);
+    // "Balanced" promises a light model for easy work, also when the light ones stand at the end of a long list.
+    const lightFirst =
+      policy.modelOrder === "balanced" && allowRerank && complexity === "simple" && !args.isGm && !shouldPromoteForStruggle;
+    const entries = lightFirst ? [...planEntries].sort((a, b) => tierIndex(tierOf(a)) - tierIndex(tierOf(b))) : planEntries;
+
+    entries.forEach((item, idx) => {
+      const pid = item.providerId;
+      const health = evalEntryHealth(pid, item.model);
+      const excluded =
+        excludeSet.has(pid) ||
+        excludeSet.has(`${pid}:${item.model}`) ||
+        excludeSet.has(`${pid}/${item.model}`);
+      const catalogModel = getCatalogModelsForProvider(pid).find((m) => m.model === item.model);
+      const tier = tierOf(item);
+
+      let degraded = false;
+      let redeemed = false;
+      let resolvedEffort = item.reasoningEffort?.trim().toLowerCase() || "auto";
+      if (resolvedEffort === "auto") {
+        let desiredEffort = baseEffortForComplexity(complexity);
+        if (policy.enabled) {
+          if (
+            policy.autoDegradeSimpleTasks &&
+            health.regime === "conserve" &&
+            !args.isGm &&
+            !shouldPromoteForStruggle &&
+            (complexity === "simple" || (complexity === "standard" && args.attemptIndex === 0))
+          ) {
+            desiredEffort = complexity === "simple" ? "low" : "medium";
+            degraded = true;
+          }
+          if (policy.autoRedeemSurplus && health.regime === "redeem_surplus") {
+            desiredEffort = promoteReasoning(desiredEffort, 1);
+            redeemed = true;
+          }
+          if (shouldPromoteForStruggle) {
+            desiredEffort = promoteReasoning(desiredEffort, promoteSteps);
+          }
+        }
+        resolvedEffort =
+          catalogModel && catalogModel.supportedEfforts.length > 0
+            ? clampEffortToSupported(desiredEffort, catalogModel.supportedEfforts) ??
+              catalogModel.defaultReasoningEffort ??
+              desiredEffort
+            : catalogModel?.defaultReasoningEffort ?? desiredEffort;
+      } else {
+        resolvedEffort = ownEffort(resolvedEffort, catalogModel);
+      }
+
+      // Preserve user order (#1 -> #2 -> #3) as ranking backbone.
+      let score = 10_000 - idx * 100;
+      if (health.blocked) score -= 100_000;
+      if (excluded) score -= 20_000;
+      // Cloudroom credits stay the last resort; smart balance must not lift them.
+      if (isCloudCreditsBilledModel(pid, item.model, catalogModel?.creditsPer1M)) score -= 5_000;
+
+      if (policy.enabled && allowRerank) {
+        if (
+          !args.isGm &&
+          !shouldPromoteForStruggle &&
+          complexity === "simple" &&
+          policy.autoDegradeSimpleTasks
+        ) {
+          if (tier === "economy") {
+            score += 260;
+            degraded = true;
+          } else if (tier === "standard") {
+            score += 120;
+          }
+        } else if (
+          args.isGm ||
+          complexity === "complex" ||
+          complexity === "critical" ||
+          shouldPromoteForStruggle
+        ) {
+          if (tier === "frontier") score += 260;
+          else if (tier === "standard") score += 80;
+        }
+        if (policy.autoRedeemSurplus && health.regime === "redeem_surplus") {
+          score += 320;
+          redeemed = true;
+        }
+        if (health.regime === "conserve") {
+          score -= 80;
+        }
+        score += Math.round((health.remainingPct / 100) * 30);
+        const stat = outcomeStats.get(`${pid}/${item.model}`);
+        if (stat && stat.passed + stat.failed >= 2) {
+          score += Math.max(-15, Math.min(15, Math.round((stat.rate - 0.5) * 30)));
+        }
+      }
+
+      planScored.push({
+        slotId: `${pid}:${item.model}`,
+        score,
+        regime: health.regime,
+        blocked: health.blocked,
+        availableAt: health.availableAt,
+        excluded,
+        degraded,
+        redeemed,
+        entry: {
+          providerId: pid,
+          model: item.model,
+          reasoningLevel: resolvedEffort,
+          permissionMode: args.fallbackPerm ?? null,
+        },
+      });
+    });
+
+    planScored.sort((a, b) => b.score - a.score);
+    const healthyNonExcluded = planScored.filter((s) => !s.blocked && !s.excluded);
+    const healthyExcluded = planScored.filter((s) => !s.blocked && s.excluded);
+    const usable = [...healthyNonExcluded, ...healthyExcluded];
+    const ordered = usable.length > 0 ? usable : soonestBackFirst(planScored);
+    const top = ordered[0];
+
+    const reasons = [
+      `${labelPrefix}(${planEntries.length})`,
+      allowRerank ? "smart-balance" : "waterfall",
+    ];
+    if (top?.redeemed) reasons.push("redeem-surplus");
+    if (top?.degraded) reasons.push("conserve-savings");
+    if (shouldPromoteForStruggle) reasons.push(`struggle-upgrade+${promoteSteps}`);
+    if (excludeSet.size > 0) reasons.push(`excluded:${[...excludeSet].join(",")}`);
+
+    return {
+      candidates: ordered.map((s) => s.entry),
+      promotedReasoning: shouldPromoteForStruggle,
+      degradedForSavings: Boolean(top?.degraded),
+      redeemUpgraded: Boolean(top?.redeemed),
+      quotaRouted:
+        planScored.some((s) => !s.blocked && s.regime === "conserve") &&
+        healthyNonExcluded.length > 0 &&
+        top?.regime !== "conserve",
+      pacingRegime: top?.regime ?? "unknown",
+      routingReason: reasons.join(" · "),
+    };
+  };
+
+  if (args.requireUncensored) {
+    if (!policy.uncensoredEscalationEnabled || !policy.allowCloudCreditsForUncensored) {
+      return {
+        candidates: [],
+        promotedReasoning: false,
+        degradedForSavings: false,
+        redeemUpgraded: false,
+        quotaRouted: false,
+        pacingRegime: "blocked",
+        routingReason: "uncensored-disabled",
+      };
+    }
+    const uncPlan = policy.uncensoredModelPlan.filter((e) => e.enabled !== false);
+    if (uncPlan.length > 0) {
+      return buildFromExplicitPlan(uncPlan, "uncensored-plan", balancesByDifficulty(policy));
+    }
+    const strictUnc = getEnabledAutoModelPlan(policy).filter((e) =>
+      isUncensoredModel(e.providerId, e.model),
+    );
+    if (strictUnc.length > 0) {
+      return buildFromExplicitPlan(strictUnc, "uncensored-strict", balancesByDifficulty(policy));
+    }
+  } else if (isStrictModelAllowlistActive(policy)) {
+    // An exclusive list without a usable entry allows nothing; it never opens every provider.
+    return buildFromExplicitPlan(
+      getOrdinaryWorkPlan(policy),
+      "strict-plan",
+      balancesByDifficulty(policy),
+    );
+  }
 
   const slots = resolvePrioritySlots(db, Boolean(args.requireUncensored));
   const scored: Array<{
@@ -352,6 +642,7 @@ export function buildSmartHarnessCandidates(
     score: number;
     regime: ProviderPacingRegime;
     blocked: boolean;
+    availableAt: number | null;
     excluded: boolean;
     entry: ModelChoiceEntry;
     degraded: boolean;
@@ -360,85 +651,29 @@ export function buildSmartHarnessCandidates(
 
   for (const slot of slots) {
     const pid = slot.providerId;
-    const h = healthMap.get(pid);
-    const has3pWindows =
-      slot.bucket !== undefined && (h?.windows ?? []).some((w) => isAntigravity3pWindow(w.label));
-    // Multi-account aware scoring: evaluate the best usable sibling account when enabled.
-    const multiUsable =
-      !slot.bucket &&
-      policy.autoSwitchAccounts &&
-      h?.accounts &&
-      h.accounts.length > 1
-        ? h.accounts.filter(
-            (a) =>
-              a.usable &&
-              a.pacingRegime !== "blocked" &&
-              !(a.limitedUntilMs && a.limitedUntilMs > now),
-          )
-        : [];
-    const bestMultiAcc =
-      multiUsable.length > 0
-        ? [...multiUsable].sort((a, b) => {
-            const sa =
-              (policy.autoRedeemSurplus && a.pacingRegime === "redeem_surplus" ? 50 : 0) +
-              (a.remainingPct ?? 70) -
-              (a.pacingRegime === "conserve" ? 20 : 0);
-            const sb =
-              (policy.autoRedeemSurplus && b.pacingRegime === "redeem_surplus" ? 50 : 0) +
-              (b.remainingPct ?? 70) -
-              (b.pacingRegime === "conserve" ? 20 : 0);
-            return sb - sa;
-          })[0]!
-        : null;
-
-    let blocked: boolean;
-    let regime: ProviderPacingRegime;
-    let remainingPct: number;
-
-    if (slot.bucket && pid === "acp-antigravity") {
-      const bp = computeAntigravityBucketPacing(
-        h?.windows ?? [],
-        h?.status ?? "unknown",
-        h?.status === "blocked" ? h.resetsAtMs : null,
-        policy,
-        slot.bucket,
-        now,
-      );
-      blocked =
-        h?.ready === false ||
-        bp.effectiveStatus === "blocked" ||
-        (!has3pWindows && !db.isProviderHealthy(pid, now));
-      regime = bp.pacingRegime;
-      remainingPct = bp.remainingPct ?? 70;
-    } else {
-      blocked =
-        bestMultiAcc !== null
-          ? false
-          : !db.isProviderHealthy(pid, now) || h?.pacingRegime === "blocked";
-      regime = bestMultiAcc?.pacingRegime ?? h?.pacingRegime ?? "unknown";
-      remainingPct =
-        bestMultiAcc?.remainingPct !== null && bestMultiAcc?.remainingPct !== undefined
-          ? bestMultiAcc.remainingPct
-          : h?.remainingPct !== null && h?.remainingPct !== undefined
-            ? h.remainingPct
-            : h?.usedPercent !== null && h?.usedPercent !== undefined
-              ? Math.max(0, 100 - h.usedPercent)
-              : 70;
-    }
-
+    const { blocked, availableAt, regime, remainingPct } = evalEntryHealth(
+      pid,
+      slotChoice(slot).model ?? "",
+    );
     const excluded = excludeSet.has(pid) || excludeSet.has(slot.slotId);
     let score = slot.slotBase;
     if (blocked) score -= 1000;
     if (excluded) score -= 400;
 
-    if (policy.enabled && slot.slotBase >= 700) {
+    // Expiring quota lifts a slot, but never Cloudroom credits: they stay the last resort.
+    if (policy.enabled && slot.slotBase >= 700 && !slot.cloudCreditsFallback) {
       if (regime === "redeem_surplus" && policy.autoRedeemSurplus) score += 150;
       if (regime === "conserve") score -= 25;
       score += Math.round((remainingPct / 100) * 15);
     }
 
-    const rawCatalog = getCatalogModelsForProvider(pid).filter((m) =>
-      args.requireUncensored ? m.isUncensored : !m.isUncensored,
+    const rawCatalog = leaveOutPausedModels(
+      getOfferedModelsForProvider(pid).filter((m) =>
+        args.requireUncensored ? m.isUncensored : !m.isUncensored,
+      ),
+      healthMap.get(pid),
+      now,
+      policy.autoSwitchAccounts,
     );
 
     if (slot.freeOnly) {
@@ -455,6 +690,7 @@ export function buildSmartHarnessCandidates(
           score: score - idx,
           regime,
           blocked,
+          availableAt,
           excluded,
           degraded: false,
           redeemed: false,
@@ -510,7 +746,7 @@ export function buildSmartHarnessCandidates(
 
       // Auto-upgrade on genuine struggle (within model's supported efforts).
       if (shouldPromoteForStruggle) {
-        targetTierIdx = Math.min(2, targetTierIdx + 1);
+        if (needsStrongerModel) targetTierIdx = Math.min(2, targetTierIdx + 1);
         desiredEffort = promoteReasoning(desiredEffort, promoteSteps);
       }
     }
@@ -552,6 +788,7 @@ export function buildSmartHarnessCandidates(
       score,
       regime,
       blocked,
+      availableAt,
       excluded,
       degraded,
       redeemed,
@@ -566,8 +803,11 @@ export function buildSmartHarnessCandidates(
 
   scored.sort((a, b) => b.score - a.score);
 
+  // A blocked slot is offered only when nothing else is left, and excluded ones come last.
   const healthyNonExcluded = scored.filter((s) => !s.blocked && !s.excluded);
-  const top = healthyNonExcluded[0] ?? scored.find((s) => !s.blocked) ?? scored[0];
+  const usable = [...healthyNonExcluded, ...scored.filter((s) => !s.blocked && s.excluded)];
+  const ordered = usable.length > 0 ? usable : soonestBackFirst(scored);
+  const top = ordered[0];
   const anyConservedSkipped =
     scored.some((s) => !s.blocked && s.regime === "conserve") &&
     healthyNonExcluded.length > 0 &&
@@ -581,15 +821,6 @@ export function buildSmartHarnessCandidates(
   if (shouldPromoteForStruggle) reasonParts.push(`struggle-upgrade+${promoteSteps}`);
   if (excludeSet.size > 0) reasonParts.push(`excluded:${[...excludeSet].join(",")}`);
   if (reasonParts.length === 0) reasonParts.push(`balanced:${complexity}`);
-
-  // Strict rule: never fall back to blocked slots when any healthy slot exists;
-  // keep excluded healthy slots behind non-excluded healthy slots.
-  const ordered =
-    healthyNonExcluded.length > 0
-      ? [...healthyNonExcluded, ...scored.filter((s) => !s.blocked && s.excluded)]
-      : scored.some((s) => !s.blocked)
-        ? scored.filter((s) => !s.blocked)
-        : scored;
 
   return {
     candidates: ordered.map((s) => s.entry),
@@ -662,6 +893,7 @@ export function selectAdaptiveModelCandidates(
     });
     return {
       candidates: uncensored.candidates,
+      ignoredChoices: [],
       permissionMode: seat?.permissionMode ?? null,
       source: args.isGm ? (args.gmScope === "project" ? "project_gm_auto" : "exec_gm_auto") : "seat_auto",
       promotedReasoning: uncensored.promotedReasoning,
@@ -683,6 +915,7 @@ export function selectAdaptiveModelCandidates(
         return {
           mode: s.choices.length > 0 ? ("custom" as const) : ("auto" as const),
           choices: s.choices,
+          ignoredChoices: s.ignoredChoices,
           permissionMode: s.permissionMode,
           poolStrategy: "priority_fallback" as const,
           source: s.source,
@@ -700,7 +933,9 @@ export function selectAdaptiveModelCandidates(
     : 0;
   const avoidSoftThrottled = !args.isPriorityTurn && !isHighRisk;
 
-  const isBlocked = (providerId: string): boolean => !db.isProviderHealthy(providerId, now);
+  const ignoredNote = describeIgnoredChoices(spec.ignoredChoices);
+  const isBlocked = (choice: ModelChoiceEntry): boolean =>
+    !getModelAvailability(db, choice, now, healthMap).usable;
   const isSoftThrottled = (providerId: string): boolean => {
     const h = healthMap.get(providerId);
     if (!h) return false;
@@ -727,11 +962,10 @@ export function selectAdaptiveModelCandidates(
       fallbackPerm: spec.permissionMode,
     });
     const localModels = getCachedCapabilities()?.localModels ?? [];
-    const allCloudBlocked =
-      smart.candidates.length > 0 &&
-      smart.candidates.every((c) => isBlocked(c.providerId));
+    const allCloudBlocked = smart.candidates.length > 0 && smart.candidates.every(isBlocked);
     return {
       candidates: smart.candidates,
+      ignoredChoices: spec.ignoredChoices,
       permissionMode: spec.permissionMode,
       source: spec.source,
       promotedReasoning: smart.promotedReasoning,
@@ -746,7 +980,7 @@ export function selectAdaptiveModelCandidates(
       ),
       uncensoredMode: false,
       pacingRegime: smart.pacingRegime,
-      routingReason: smart.routingReason,
+      routingReason: ignoredNote ? `${smart.routingReason} · ${ignoredNote}` : smart.routingReason,
     };
   }
 
@@ -758,40 +992,17 @@ export function selectAdaptiveModelCandidates(
   const blocked: ModelChoiceEntry[] = [];
 
   for (const raw of spec.choices) {
-    if (!policy.allowCloudCreditsForStandardTasks && raw.providerId === "cloudroom-agent") {
-      continue;
-    }
     const catalogModel = getCatalogModelsForProvider(raw.providerId).find(
       (m) => m.model === raw.model,
     );
-    const desiredEffort =
-      promoteSteps > 0 ? promoteReasoning(raw.reasoningLevel, promoteSteps) : raw.reasoningLevel;
-    const clampedEffort =
-      catalogModel && catalogModel.supportedEfforts.length > 0
-        ? clampEffortToSupported(desiredEffort, catalogModel.supportedEfforts) ??
-          raw.reasoningLevel
-        : desiredEffort;
-    const choice: ModelChoiceEntry = { ...raw, reasoningLevel: clampedEffort };
+    const promoted = promoteReasoning(raw.reasoningLevel, promoteSteps);
+    const reasoningLevel =
+      promoteSteps > 0
+        ? clampEffortToSupported(promoted, catalogModel?.supportedEfforts ?? []) ?? promoted
+        : ownEffort(raw.reasoningLevel, catalogModel);
+    const choice: ModelChoiceEntry = { ...raw, reasoningLevel };
 
-    const h = healthMap.get(choice.providerId);
-    if (h?.ready === false) {
-      continue;
-    }
-    if (choice.providerId === "acp-antigravity" && (h?.windows ?? []).some((w) => isAntigravity3pWindow(w.label))) {
-      const bucket = isAntigravity3pModel(choice.model) ? "3p" : "1p";
-      const bp = computeAntigravityBucketPacing(
-        h?.windows ?? [],
-        h?.status ?? "unknown",
-        h?.status === "blocked" ? h.resetsAtMs : null,
-        policy,
-        bucket,
-        now,
-      );
-      if (bp.effectiveStatus === "blocked") {
-        blocked.push(choice);
-        continue;
-      }
-    } else if (isBlocked(choice.providerId)) {
+    if (isBlocked(choice)) {
       blocked.push(choice);
       continue;
     }
@@ -809,7 +1020,8 @@ export function selectAdaptiveModelCandidates(
   const healthyCustom = [...healthyFresh, ...healthyOther, ...softThrottled];
   const seenKey = new Set([...healthyCustom, ...blocked].map((c) => `${c.providerId}/${c.model}`));
   const emergencyFallbacks: ModelChoiceEntry[] = [];
-  if (policy.enabled) {
+  // The owner's exclusive list stands behind an own choice even while Smart Harness is off.
+  if (policy.enabled || isStrictModelAllowlistActive(policy)) {
     const smartFallback = buildSmartHarnessCandidates(db, {
       seatId: args.seatId,
       seatRole: seat?.role ?? (args.isGm ? "General Manager" : ""),
@@ -828,29 +1040,7 @@ export function selectAdaptiveModelCandidates(
     });
     for (const c of smartFallback.candidates) {
       const k = `${c.providerId}/${c.model}`;
-      if (seenKey.has(k) || excludeSet.has(c.providerId) || isBlocked(c.providerId)) {
-        continue;
-      }
-      const ch = healthMap.get(c.providerId);
-      if (ch?.ready === false) {
-        continue;
-      }
-      if (
-        c.providerId === "acp-antigravity" &&
-        (ch?.windows ?? []).some((w) => isAntigravity3pWindow(w.label))
-      ) {
-        const bp = computeAntigravityBucketPacing(
-          ch?.windows ?? [],
-          ch?.status ?? "unknown",
-          ch?.status === "blocked" ? ch.resetsAtMs : null,
-          policy,
-          isAntigravity3pModel(c.model) ? "3p" : "1p",
-          now,
-        );
-        if (bp.effectiveStatus === "blocked") {
-          continue;
-        }
-      }
+      if (seenKey.has(k) || excludeSet.has(c.providerId) || isBlocked(c)) continue;
       seenKey.add(k);
       emergencyFallbacks.push(c);
     }
@@ -866,39 +1056,24 @@ export function selectAdaptiveModelCandidates(
     softThrottled.length > 0 &&
     healthyFresh.length + healthyOther.length > 0;
   const localModels = getCachedCapabilities()?.localModels ?? [];
-  const allCloudBlocked =
-    finalCandidates.length > 0
-      ? finalCandidates.every((c) => {
-          const ch = healthMap.get(c.providerId);
-          if (ch?.ready === false) return true;
-          if (
-            c.providerId === "acp-antigravity" &&
-            (ch?.windows ?? []).some((w) => isAntigravity3pWindow(w.label))
-          ) {
-            const bp = computeAntigravityBucketPacing(
-              ch?.windows ?? [],
-              ch?.status ?? "unknown",
-              ch?.status === "blocked" ? ch.resetsAtMs : null,
-              policy,
-              isAntigravity3pModel(c.model) ? "3p" : "1p",
-              now,
-            );
-            return bp.effectiveStatus === "blocked";
-          }
-          return isBlocked(c.providerId);
-        })
-      : healthyCustom.length === 0;
-  const topProvider = finalCandidates[0]?.providerId;
-  const topRegime = topProvider ? healthMap.get(topProvider)?.pacingRegime ?? "unknown" : "unknown";
+  const allCloudBlocked = finalCandidates.every(isBlocked);
+  const topChoice = finalCandidates[0];
+  const topRegime: ProviderPacingRegime = !topChoice
+    ? "unknown"
+    : isBlocked(topChoice)
+      ? "blocked"
+      : healthMap.get(topChoice.providerId)?.pacingRegime ?? "unknown";
 
   return {
     candidates: finalCandidates,
+    ignoredChoices: spec.ignoredChoices,
     permissionMode: spec.permissionMode,
     source: spec.source,
     promotedReasoning: promoteSteps > 0,
     degradedForSavings: false,
     redeemUpgraded: false,
     quotaRouted,
+    ownCandidates: healthyCustom.length,
     localFallbackSuggested: Boolean(
       args.allowLocalFallback !== false &&
         args.riskLevel === "low" &&
@@ -907,7 +1082,7 @@ export function selectAdaptiveModelCandidates(
     ),
     uncensoredMode: false,
     pacingRegime: topRegime,
-    routingReason: `custom-pool(${spec.source})${emergencyFallbacks.length > 0 ? "+smart-fallback" : ""}`,
+    routingReason: `custom-pool(${spec.source})${emergencyFallbacks.length > 0 ? "+smart-fallback" : ""}${ignoredNote ? ` · ${ignoredNote}` : ""}`,
   };
 }
 
@@ -921,26 +1096,23 @@ export function selectCrossProviderCriticHint(
 ): string | null {
   const now = Date.now();
   const policy = db.getSmartHarnessPolicy();
-  const allowCredits = Boolean(policy.allowCloudCreditsForStandardTasks);
+  const listed = isStrictModelAllowlistActive(policy)
+    ? new Set(getOrdinaryWorkPlan(policy).map((e) => e.providerId))
+    : null;
   const ctrlSynced = db.getUnifiedModelControllerState().cloudroomConfigSynced;
-  const candidates = db
-    .listProviderHealth()
-    .filter((h) => {
+  const candidates = db.listProviderHealth().filter((h) => {
+    if (h.providerId === builderProviderId) return false;
+    if (listed) {
+      if (!listed.has(h.providerId)) return false;
+    } else {
       if (h.providerId === "uncensored") return false;
-      if (!allowCredits && h.providerId === "cloudroom-agent") return false;
-      if (h.ready === false) return false;
+      if (h.providerId === "cloudroom-agent" && !policy.allowCloudCreditsForStandardTasks) return false;
       if (ctrlSynced && h.enabledInCloudroom === false) return false;
-      if (h.providerId === builderProviderId) return false;
-      if (!db.isProviderHealthy(h.providerId, now)) return false;
-      if (
-        h.providerId === "acp-antigravity" &&
-        (h.windows ?? []).some((w) => isAntigravity3pWindow(w.label))
-      ) {
-        const p3 = computeAntigravityBucketPacing(h.windows ?? [], h.status, null, policy, "3p", now);
-        const p1 = computeAntigravityBucketPacing(h.windows ?? [], h.status, null, policy, "1p", now);
-        return p3.effectiveStatus !== "blocked" || p1.effectiveStatus !== "blocked";
-      }
-      return h.usedPercent === null || h.usedPercent < 90;
-    });
+    }
+    if (!getModelAvailability(db, { providerId: h.providerId }, now).usable) return false;
+    return (
+      h.providerId === "acp-antigravity" || h.usedPercent === null || h.usedPercent < 90
+    );
+  });
   return candidates[0]?.providerId ?? null;
 }

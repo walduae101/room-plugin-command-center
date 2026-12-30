@@ -34,9 +34,10 @@ import {
   emptyBoardSnapshot,
   evaluateHumanOnlyClaim,
   formatWorkerInstructions,
+  INSTRUCTIONS_LIMIT,
 } from "../src/shared/model";
-import { CapabilitiesHub } from "../src/app/CapabilitiesHub";
-import { DeskMonitor } from "../src/app/DeskMonitor";
+import { applySnapshot, resetUiStateForTest } from "../src/app/store";
+import { Settings } from "./settings-fixture";
 
 describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge & Bidirectional Live Takeover", () => {
   const tempDirs: string[] = [];
@@ -177,7 +178,7 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
     };
   }
 
-  it("Pillar 1: discovers live host capabilities & injects Execution Ladder digest within <= 3500 chars", async () => {
+  it("Pillar 1: discovers live host capabilities & injects Execution Ladder digest within within the limit of the host", async () => {
     const db = makeDb("full_autonomous");
     const room = makeBaseRoom();
     const inv = await discoverHostCapabilities(room as never, {
@@ -201,11 +202,16 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
     expect(digest).toContain("MCP(media-kit:24)");
     expect(digest).toContain("GUI(room-cli computer-use)");
     expect(digest).toContain("LiveTakeover");
+    expect(digest).not.toContain("allowedInThisThread");
+    const withoutAsking = formatCapabilitiesForPrompt(inv, defaultCapabilityPolicyForMode("full_autonomous"), 420, "agent", true);
+    expect(withoutAsking).toContain("Computer Use only if `room-cli computer-use status` shows allowedInThisThread");
+    expect(withoutAsking).not.toContain("call run_steps");
+    expect(withoutAsking).toContain("MCP(media-kit:24)");
 
     const task = db.createTask({ projectId: "proj_atlas", title: "Verify UI in browser" });
     const inst = formatWorkerInstructions(db.getSnapshot(), task, null, null, [], digest);
     expect(inst).toContain("Tools Ladder:");
-    expect(inst.length).toBeLessThanOrEqual(3500);
+    expect(inst.length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
   });
 
   it("Pillar 2: applies permissionMode=full on full_autonomous, auto on supervised, and blocks offloading browser/GUI/MCP/terminal tasks to humans", async () => {
@@ -221,7 +227,7 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
     const dbSup = makeDb("supervised");
     const taskSup = dbSup.createTask({ projectId: "proj_atlas", title: "Run supervised flow" });
     (room.sdk.threads.spawn as ReturnType<typeof vi.fn>).mockClear();
-    await dispatchTaskStep(room as never, dbSup, taskSup.id);
+    await dispatchTaskStep(room as never, dbSup, taskSup.id, { ownerExplicit: true });
     expect(room.sdk.threads.spawn).toHaveBeenCalledWith(
       expect.objectContaining({ permissionMode: "auto" }),
     );
@@ -379,10 +385,7 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
       visibility: "visible",
     });
 
-    const cap = await captureTaskBrowserEvidence(room as never, db, {
-      taskId: task.id,
-      tabId: "tab_1",
-    });
+    const cap = await captureTaskBrowserEvidence(room as never, db, { taskId: task.id });
     expect(cap.ok).toBe(true);
     expect(cap.filePath && fs.existsSync(cap.filePath)).toBe(true);
     expect(db.listEvidenceForTask(task.id).length).toBe(1);
@@ -504,43 +507,10 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
     }
   });
 
-  it("Pillar 6: renders CapabilitiesHub & DeskMonitor live approvals/takeover tray in Arabic RTL with Western digits and 0 nested buttons", async () => {
+  it("Pillar 6: finds and connects a service in the Arabic settings, with Western digits and 0 nested buttons", async () => {
     const db = makeDb("full_autonomous");
-    const task = db.createTask({ projectId: "proj_atlas", title: "اختبار واجهة سطح المكتب" });
-    db.updateTask(task.id, { stage: "doing", activeThreadId: "thr_ui" }, "owner");
-    const tko = db.createTakeoverSession({
-      taskId: task.id,
-      projectId: "proj_atlas",
-      threadId: "thr_ui",
-      kind: "captcha_or_2fa",
-      status: "waiting_human",
-      summary: "مطلوب إكمال رمز 2FA للمتابعة",
-      instructionsAr: "أكمل الرمز في التبويب ثم اضغط استئناف.",
-      instructionsEn: "Finish 2FA then resume.",
-    });
-
     const snap = emptyBoardSnapshot();
     snap.projects = db.getSnapshot().projects;
-    snap.tasks = [db.getTask(task.id)!];
-    snap.takeoverSessions = [tko];
-    snap.pendingInteractions = [
-      {
-        id: "int_ui_1",
-        threadId: "thr_ui",
-        taskId: task.id,
-        projectId: "proj_atlas",
-        taskTitle: task.title,
-        category: "computer_use_approval",
-        pluginId: "computer-use",
-        rendererId: "computer-use-approval",
-        title: "السماح بالتحكم في التطبيق؟",
-        detail: "App: Notepad · Tool: run_steps",
-        availableDecisions: ["thread", "always", "deny"],
-        questions: [],
-        createdAt: Date.now(),
-        expiresAt: null,
-      },
-    ];
     snap.capabilities = {
       hostId: "host_1",
       hostName: "Atlas-PC",
@@ -576,13 +546,13 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
       refreshedAt: Date.now(),
     };
 
-    const responded: unknown[] = [];
-    const resumed: unknown[] = [];
     const connected: unknown[] = [];
 
+    resetUiStateForTest();
+    applySnapshot(snap);
     const hub = renderSlot(
-      { component: CapabilitiesHub },
-      { project: snap.projects[0]!, capabilities: snap.capabilities, locale: "ar" },
+      { component: Settings },
+      { locale: "ar", at: "new service" },
       {
         pluginId: "command-center",
         rpc: {
@@ -594,54 +564,13 @@ describe("AI Agent Orchestration v3.0 — Full Capabilities, Interaction Bridge 
         },
       },
     );
-    expect(hub.container.textContent).toContain("القدرات الكاملة وموصّلات MCP");
+    expect(hub.container.textContent).toContain("القدرات والخدمات");
     expect(hub.container.textContent).toContain("media-kit");
-    expect(hub.container.textContent).toContain("24 أداة");
     expect(hub.container.querySelectorAll("button button").length).toBe(0);
     expect(/[٠-٩۰-۹]/.test(hub.container.textContent ?? "")).toBe(false);
-    fireEvent.click(hub.getByRole("button", { name: "+ ربط موصّل MCP" }));
-    fireEvent.click(hub.getByRole("button", { name: "ربط" }));
-    await waitFor(() => expect(connected.length).toBe(1));
+    fireEvent.change(hub.getByRole("searchbox", { name: "ابحث عن خدمة" }), { target: { value: "postgres" } });
+    fireEvent.click(hub.getByRole("button", { name: "أضفها: Supabase" }));
+    await waitFor(() => expect(connected).toEqual([{ slugOrName: "supabase" }]));
     hub.lifecycle.unmount();
-
-    const desk = renderSlot(
-      { component: DeskMonitor },
-      {
-        snapshot: snap,
-        selectedProject: snap.projects[0]!,
-        locale: "ar",
-        onInspectTask: vi.fn(),
-      },
-      {
-        pluginId: "command-center",
-        rpc: {
-          getLiveDeskSnapshot: () => ({
-            activeSwarms: [],
-            providerHealth: [],
-            recentBrief: null,
-            snapshot: snap,
-          }),
-          respondPendingInteraction: (input: unknown) => {
-            responded.push(input);
-            return { snapshot: { ...snap, pendingInteractions: [] } };
-          },
-          resumeTaskFromTakeover: (input: unknown) => {
-            resumed.push(input);
-            return { session: { ...tko, status: "resumed" }, snapshot: { ...snap, takeoverSessions: [] } };
-          },
-        },
-      },
-    );
-    expect(desk.container.textContent).toContain("موافقة Computer Use");
-    expect(desk.container.textContent).toContain("مطلوب إكمال رمز 2FA للمتابعة");
-    expect(desk.container.querySelectorAll("button button").length).toBe(0);
-    expect(/[٠-٩۰-۹]/.test(desk.container.textContent ?? "")).toBe(false);
-
-    fireEvent.click(desk.getByRole("button", { name: "سماح لهذه الجلسة" }));
-    await waitFor(() => expect(responded.length).toBe(1));
-
-    fireEvent.click(desk.getByRole("button", { name: "أنهيت — استئناف الوكيل" }));
-    await waitFor(() => expect(resumed.length).toBe(1));
-    desk.lifecycle.unmount();
   });
 });

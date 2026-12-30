@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { useRealtime, useRpc } from "@cloudroom-dev/plugin-sdk/app";
-import { toast } from "sonner";
+import { toast } from "./toast";
 import type { rpcContract } from "../../server";
 import { useBoardUi } from "./store";
+import { arabic } from "../shared/arabic";
 
 export const UPDATE_BAR_OWNER_KEY = "__ccCpUpdateBarOwner";
 
-export type SelfUpdateBarState = {
+type SelfUpdateBarState = {
   checkedAt: number | null;
   hasUpdate: boolean;
   fromVersion: string | null;
@@ -18,17 +19,48 @@ export type SelfUpdateBarState = {
   lastError: string | null;
 };
 
-export function SelfUpdateBar({
-  previewStatus,
-}: {
-  previewStatus?: SelfUpdateBarState;
-}) {
+/**
+ * The version the owner asked for, and its release name. After his click in Cloudroom the new version
+ * loads a new bar, so the note must outlive this one. A browser may block its storage: then only the
+ * confirmation of the update is missing.
+ */
+const AWAITED_KEY = "cc_update_awaited";
+type AwaitedUpdate = [version: string | null, release: string];
+
+function readAwaited(): AwaitedUpdate | null {
+  try {
+    return JSON.parse(sessionStorage.getItem(AWAITED_KEY) ?? "null") as AwaitedUpdate | null;
+  } catch {
+    return null;
+  }
+}
+
+function writeAwaited(note: AwaitedUpdate | null): void {
+  try {
+    if (note) sessionStorage.setItem(AWAITED_KEY, JSON.stringify(note));
+    else sessionStorage.removeItem(AWAITED_KEY);
+  } catch {
+    // Blocked storage, see above.
+  }
+}
+
+/** The release number. After an installation from Git `toVersion` is a commit id. */
+function releaseName(status: SelfUpdateBarState): string {
+  const release = /\d+\.\d+\.\d+[\w.+-]*/.exec(`${status.toVersion ?? ""} ${status.display ?? ""}`);
+  return release ? `v${release[0]}` : "";
+}
+
+function announceUpdated(release: string, ar: boolean): void {
+  toast.success(
+    ar ? arabic`تم التحديث إلى ${release || arabic`الإصدار الجديد`}.` : `Updated to ${release || "the new version"}.`,
+  );
+}
+
+export function SelfUpdateBar() {
   const rpc = useRpc<typeof rpcContract>();
   const { locale } = useBoardUi();
   const ar = locale === "ar";
-  const [status, setStatus] = useState<SelfUpdateBarState | null>(
-    previewStatus ?? null,
-  );
+  const [status, setStatus] = useState<SelfUpdateBarState | null>(null);
   const [busy, setBusy] = useState(false);
   const [suppressedByCompanion, setSuppressedByCompanion] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
@@ -46,7 +78,6 @@ export function SelfUpdateBar({
   }, []);
 
   useEffect(() => {
-    if (previewStatus) return;
     let cancelled = false;
     rpc
       .call("getSelfUpdateStatus", null)
@@ -57,14 +88,20 @@ export function SelfUpdateBar({
     return () => {
       cancelled = true;
     };
-  }, [rpc, previewStatus]);
+  }, [rpc]);
 
   useRealtime("self-update-ready", (payload) => {
-    if (previewStatus) return;
     if (payload && typeof payload === "object" && "hasUpdate" in payload) {
       setStatus(payload as SelfUpdateBarState);
     }
   });
+
+  useEffect(() => {
+    const awaited = readAwaited();
+    if (!awaited || !status?.fromVersion || status.fromVersion !== awaited[0]) return;
+    writeAwaited(null);
+    announceUpdated(awaited[1], ar);
+  }, [status, ar]);
 
   if (
     suppressedByCompanion ||
@@ -75,36 +112,55 @@ export function SelfUpdateBar({
     return null;
   }
 
-  const versionLabel = status.toVersion
-    ? status.toVersion.startsWith("v")
-      ? status.toVersion
-      : `v${status.toVersion.slice(0, 12)}`
-    : "";
+  const versionLabel = releaseName(status);
   const applying = busy || status.applying;
 
   const handleApply = async () => {
     if (applying) return;
     setBusy(true);
+    writeAwaited([status.toVersion, versionLabel]);
     try {
       const res = await rpc.call("applySelfUpdate", null);
+      const stillOpen = res.waitingApproval || res.outcome === "busy" || res.outcome === "no-answer";
+      if (!stillOpen) writeAwaited(null);
       setStatus(res.status);
+      // For the owner this is the same as an answer that got lost: the update may still go through.
+      if (res.outcome === "no-answer") throw new Error(res.outcome);
       if (res.waitingApproval) {
         toast.info(
-          ar
-            ? "بانتظار موافقة التحديث في نافذة Cloudroom Desktop"
-            : "Waiting for approval in Cloudroom Desktop",
+          ar ? arabic`وافق على التحديث في نافذة Cloudroom.` : "Approve the update in the Cloudroom window.",
         );
-      } else if (res.ok) {
-        toast.success(
+      } else if (stillOpen) {
+        toast.info(ar ? arabic`التحديث جارٍ بالفعل.` : "The update is already running.");
+      } else if (res.outcome === "updated") {
+        announceUpdated(versionLabel, ar);
+      } else if (res.outcome === "current") {
+        toast.info(ar ? arabic`لديك أحدث إصدار.` : "You already have the latest version.");
+      } else if (res.outcome === "rolled-back") {
+        toast.error(
           ar
-            ? "تم تحديث Command Center دون فقدان أي بيانات"
-            : "Command Center updated cleanly",
+            ? arabic`لم يعمل الإصدار الجديد، فأعاد Cloudroom الإصدار السابق.`
+            : "The new version did not start, so Cloudroom went back to the previous one.",
+        );
+      } else if (res.outcome === "too-many-requests") {
+        toast.error(
+          ar
+            ? arabic`تنتظرك طلبات كثيرة في نافذة Cloudroom. أجب عنها ثم حاول مرة أخرى.`
+            : "Too many requests are waiting for you in the Cloudroom window. Answer them, then try again.",
         );
       } else {
-        toast.error(res.error ?? (ar ? "تعذّر التحديث" : "Update failed"));
+        toast.error(
+          ar
+            ? arabic`لم يكتمل التحديث. حاول مرة أخرى لاحقاً.`
+            : "The update did not finish. Try again later.",
+        );
       }
     } catch {
-      toast.error(ar ? "تعذّر تطبيق التحديث" : "Could not apply update");
+      toast.error(
+        ar
+          ? arabic`لم يصل رد من Cloudroom. إذا اكتمل التحديث فسيختفي هذا الشريط.`
+          : "Cloudroom did not answer. This bar goes away if the update went through.",
+      );
     } finally {
       setBusy(false);
     }
@@ -114,28 +170,30 @@ export function SelfUpdateBar({
     <div
       className="cc-update-bar-host"
       role="region"
-      aria-label={ar ? "إشعار تحديث Command Center" : "Command Center update notification"}
+      aria-label={ar ? arabic`إشعار تحديث Command Center` : "Command Center update notification"}
       dir={ar ? "rtl" : "ltr"}
     >
       <div className="cc-update-pill">
         <span className="cc-update-dot" aria-hidden="true" />
         <span className="cc-update-text">
           <span className="cc-update-title">
-            {ar ? "يتوفر تحديث" : "Update ready"}
+            {ar ? arabic`يتوفر تحديث` : "Update ready"}
           </span>
-          <span aria-hidden="true" className="cc-update-sep">·</span>
           <span className="cc-update-sub cc-ltr-num">
             Command Center {versionLabel}
           </span>
-          <span aria-hidden="true" className="cc-update-sep">·</span>
           <span className="cc-update-note">
             {status.waitingApproval
               ? ar
-                ? "بانتظار التأكيد في Cloudroom."
-                : "Waiting for approval in Cloudroom."
-              : ar
-                ? "تستمر الوكلاء الجارية تلقائياً."
-                : "Running agents resume automatically."}
+                ? arabic`وافق على الطلب في نافذة Cloudroom.`
+                : "Approve the request in the Cloudroom window."
+              : applying
+                ? ar
+                  ? arabic`قد يطلب Cloudroom موافقتك.`
+                  : "Cloudroom may ask you to approve."
+                : ar
+                  ? arabic`تستمر الوكلاء الجارية تلقائياً.`
+                  : "Running agents resume automatically."}
           </span>
         </span>
         <button
@@ -146,16 +204,16 @@ export function SelfUpdateBar({
         >
           {applying
             ? ar
-              ? "جاري التحديث..."
+              ? arabic`جاري التحديث...`
               : "Updating..."
             : ar
-              ? "تحديث الآن"
+              ? arabic`تحديث الآن`
               : "Update now"}
         </button>
         <button
           type="button"
           className="cc-update-dismiss"
-          aria-label={ar ? "إخفاء شريط التحديث" : "Dismiss update banner"}
+          aria-label={ar ? arabic`إخفاء شريط التحديث` : "Dismiss update banner"}
           onClick={() =>
             void rpc
               .call("dismissSelfUpdate", { version: status.toVersion ?? undefined })

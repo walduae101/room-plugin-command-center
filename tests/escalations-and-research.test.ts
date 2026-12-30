@@ -3,14 +3,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  createFakePluginHost,
-  makePluginAgentConfigurationContext,
-  makeThreadResponse,
-} from "@cloudroom-dev/plugin-sdk/testing";
+import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
 import { CommandCenterDb } from "../src/server/db";
 import { L1_TIMEOUT_MS, sweepTimedOutEscalations } from "../src/server/escalations";
+import { byHand, createFakePluginHost } from "./by-hand";
 
 describe("Command Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder", () => {
   const tempDirs: string[] = [];
@@ -116,7 +113,7 @@ describe("Command Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder",
   it("routes worker help & failures to L1 Project GM without bothering owner, and resolves cleanly", async () => {
     const { harness, sent, realtimeEvents } = await setup();
 
-    const created = (await harness.behavior.callRpc("createTask", {
+    const created = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "T3.2 Load test",
       pipelineTemplateId: "pipe_quick",
@@ -176,7 +173,7 @@ describe("Command Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder",
   it("escalates L1 -> L2 Executive GM (manual & timeout) and L2 can resolve without notifying owner", async () => {
     const { bb, harness, sent, realtimeEvents } = await setup();
 
-    const created = (await harness.behavior.callRpc("createTask", {
+    const created = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Fix build pipeline",
       pipelineTemplateId: "pipe_quick",
@@ -225,10 +222,10 @@ describe("Command Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder",
     await harness.lifecycle.dispose();
   });
 
-  it("escalates L2 -> L3 human, auto-launches L3.5 Research Advisor for Top 3 solutions, and supports 1-click apply + undo", async () => {
+  it("escalates L2 -> L3 human, auto-launches L3.5 Research Advisor for Top 3 solutions, and supports 1-click apply", async () => {
     const { harness, spawned, realtimeEvents } = await setup();
 
-    const created = (await harness.behavior.callRpc("createTask", {
+    const created = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Production SSH cutover",
       pipelineTemplateId: "pipe_quick",
@@ -259,8 +256,9 @@ describe("Command Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder",
     const l2Human = await findTool(harness, "gm", "hq_escalate_to_human");
     await l2Human.execute({
       escalationId: esc1.id,
-      plainSummary: "يلزم فتح منفذ SSH مؤقتاً على خادم CloudHost أو تأجيل الإطلاق.",
+      plainSummary: "هل نفتح باباً مؤقتاً لإدارة خادمك من بعيد، أم نؤجل الإطلاق؟",
       whyHumanNeeded: "صلاحيات جدار الحماية السحابي بيد المالك فقط.",
+      ownerGate: "physical_hardware_or_keys",
       choices: ["فتح مؤقت", "تأجيل"],
     });
 
@@ -336,28 +334,11 @@ describe("Command Center v4: L1 -> L2 -> L3 -> L3.5 Research Escalation Ladder",
     expect(escReady.researchSolutions[0]?.recommended).toBe(true);
     expect(escReady.researchSolutions[1]?.recommended).toBe(false);
 
-    // 1-Click apply with 5s undo buffer, then UNDO cancels dispatch and restores card
-    await harness.behavior.callRpc("applyEscalationChoice", {
-      escalationId: esc1.id,
-      solutionRank: 1,
-      delayDispatchMs: 5000,
-    });
-    const afterUndo = (await harness.behavior.callRpc("undoEscalationChoice", {
-      escalationId: esc1.id,
-    })) as {
-      snapshot: { escalations: Array<{ level: string; resolvedBy: string }> };
-    };
-    expect(afterUndo.snapshot.escalations[0]).toMatchObject({
-      level: "human",
-      resolvedBy: "none",
-    });
-
-    // Apply immediately (delayDispatchMs: 0) -> resolves and redispatches worker
+    // His choice resolves it and starts the worker again
     const spawnsBefore = spawned.length;
-    await harness.behavior.callRpc("applyEscalationChoice", {
+    await byHand(harness).applyEscalationChoice({
       escalationId: esc1.id,
       solutionRank: 1,
-      delayDispatchMs: 0,
     });
     expect(spawned.length).toBeGreaterThan(spawnsBefore);
 

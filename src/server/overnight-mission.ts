@@ -1,76 +1,62 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
+import { isParkedTask } from "../shared/governance-policy";
+import { isolated } from "../shared/isolated";
+import { planNight, quietTonight } from "../shared/overnight-scope";
 import {
-  DEFAULT_PHONE_PUSH_SETTINGS,
   computeProjectProgress,
-  type MorningHandoverIssueItem,
-  type MorningHandoverProjectSummary,
+  getUnmetDependencies,
+  isBudgetPause,
+  isMergeUnderWay,
+  ownerTime,
   type MorningHandoverReport,
+  type NightChanges,
   type OvernightMissionState,
-  type OvernightProjectCheckpoint,
+  type TaskItem,
 } from "../shared/ui-model";
-import { isGenuineHumanWallText } from "./escalations";
+import { sayInBoardLanguage } from "./board-language";
+import { isDailyBudgetUsedUp } from "./cost-governor";
 import type { CommandCenterDb } from "./db";
+import { isGenuineHumanWallText, questionAbout } from "./escalations";
+import { withoutMerges } from "./merge-train";
 import {
-  healFullAutonomousProjects,
-  publishSnapshot,
-} from "./orchestrator";
-import { sendPhonePushAlert } from "./phone-push";
-import { createProjectSafetyCheckpoint } from "./project-memory";
+  announceMorningReport,
+  buildMorningHandoverReport,
+  clearMorningReportState,
+  continueMorningChecks,
+} from "./morning-report";
+import {
+  applyNightSettings,
+  clearNightSettingsState,
+  listNightChanges,
+  noteHostSettings,
+  putBoardSettingsBack,
+  putNightSettingsBack,
+  quietHoursOf,
+  readHostSettings,
+  runCmdBestEffort,
+  turnOnHostSettings,
+} from "./night-settings";
+import { healFullAutonomousProjects, publishSnapshot } from "./orchestrator";
+import { runPreflightSelfHeal } from "./preflight";
+import { redactSensitiveText } from "./redaction";
+import { HEAD_REFS, SAFETY_LIMITS, createSafetyCheckpoints, restoreProjectSafetyPoint } from "./safety-copies";
 import { keepTeamActiveAndCollaborating } from "./team-orchestrator";
-import {
-  detectProjectVerifyCommands,
-  runProjectVerificationHarness,
-} from "./verification-harness";
+import { findNoModelReason } from "./unified-model-controller";
 
-const MIN_WAKEUP_DELAY_MS = 30 * 60 * 1000;
+/** A night started shortly before the wake-up hour still gets this long. */
+const MIN_NIGHT_MS = 30 * 60 * 1000;
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 
-const lastVerificationByProject = new Map<
-  string,
-  { passed: boolean | null; summary: string; at: number }
->();
+let starting: Promise<unknown> | null = null;
 
 export function clearOvernightMissionState(): void {
-  lastVerificationByProject.clear();
-}
-
-function runCmdBestEffort(
-  bin: string,
-  args: readonly string[],
-  opts?: { cwd?: string; timeoutMs?: number },
-): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    try {
-      const isWinCmdShim = process.platform === "win32" && /\.cmd$/i.test(bin);
-      const execBin = isWinCmdShim ? "cmd.exe" : bin;
-      const execArgs = isWinCmdShim ? ["/d", "/s", "/c", bin, ...args] : [...args];
-      execFile(
-        execBin,
-        execArgs,
-        {
-          cwd: opts?.cwd,
-          timeout: opts?.timeoutMs ?? 5000,
-          windowsHide: true,
-          maxBuffer: 1024 * 1024,
-        },
-        (err, stdout, stderr) => {
-          resolve({
-            ok: !err,
-            stdout: String(stdout ?? "").trim(),
-            stderr: String(stderr ?? err?.message ?? "").trim(),
-          });
-        },
-      );
-    } catch (err) {
-      resolve({ ok: false, stdout: "", stderr: String(err) });
-    }
-  });
-}
-
-function roomCliBin(): string {
-  return process.platform === "win32" ? "room-cli.cmd" : "room-cli";
+  starting = null;
+  clearNightSettingsState();
+  clearMorningReportState();
 }
 
 function formatStamp(now = new Date()): string {
@@ -78,408 +64,224 @@ function formatStamp(now = new Date()): string {
   return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
 }
 
-export async function checkHostKeepAwakeStatus(): Promise<
-  "always" | "working" | "off" | "unknown"
-> {
-  if (process.env.VITEST) return "working";
-  const res = await runCmdBestEffort(roomCliBin(), ["keep-awake", "status", "--json"], {
-    timeoutMs: 4000,
-  });
-  if (!res.ok || !res.stdout) return "unknown";
-  try {
-    const parsed = JSON.parse(res.stdout) as { level?: string };
-    const lvl = String(parsed.level ?? "").toLowerCase();
-    if (lvl === "always" || lvl === "working" || lvl === "off") return lvl;
-    return "unknown";
-  } catch {
-    return "unknown";
-  }
+/** The next time the clock shows this hour. */
+function findWakeUp(startedAt: number, hour: number): number {
+  const wake = new Date(startedAt);
+  wake.setHours(hour, 0, 0, 0);
+  if (wake.getTime() <= startedAt) wake.setDate(wake.getDate() + 1);
+  return Math.max(wake.getTime(), startedAt + MIN_NIGHT_MS);
 }
 
-export async function ensureHostKeepAwakeWorking(): Promise<
-  "always" | "working" | "off" | "unknown"
-> {
-  const current = await checkHostKeepAwakeStatus();
-  if (current === "always" || current === "working" || current === "unknown") {
-    return current;
-  }
-  const res = await runCmdBestEffort(
-    roomCliBin(),
-    ["keep-awake", "level", "working", "--json"],
-    { timeoutMs: 4000 },
-  );
-  return res.ok ? "working" : "off";
-}
-
-export async function enableHostAutoCompact(): Promise<boolean> {
-  if (process.env.VITEST) return true;
-  const res = await runCmdBestEffort(roomCliBin(), ["auto-compact", "on"], {
-    timeoutMs: 4000,
-  });
-  return res.ok;
-}
+export type NightOptions = {
+  projectIds?: string[];
+  /** Also the projects that are not fully autonomous: they get full autonomy for this night only. */
+  includeOthers?: boolean;
+  wakeUpHour?: number;
+  quietHoursEnabled?: boolean;
+  quietStartHour?: number;
+  quietEndHour?: number;
+  enableAutoCompact?: boolean;
+  now?: number;
+};
 
 /**
- * Starts Overnight Mission Mode (Decision 1. ب direct merges + safety checkpoints,
- * Decision 2. ب full speed with no global cap or forced model downgrade):
- * - Checks host keep-awake & optionally turns on auto-compact.
- * - Saves a private `pre_overnight` Git checkpoint ref for every enrolled project.
- * - Auto-discovers & enables verification commands and 2h scheduled QA when unset.
- * - Configures Quiet Hours & pre-research on human walls, then heals and launches teams.
+ * Starts a night: every project that works tonight gets a safety copy and the settings a night needs,
+ * and its team gets to work. The night ends at `wakeAt` or when the owner stops it, and then puts back
+ * what it changed (see `night-settings.ts`).
  */
 export async function startOvernightMission(
   room: RoomPluginApi,
   db: CommandCenterDb,
-  opts?: {
-    projectIds?: string[];
-    wakeUpHour?: number;
-    quietHoursEnabled?: boolean;
-    quietStartHour?: number;
-    quietEndHour?: number;
-    enableAutoCompact?: boolean;
-    now?: number;
-  },
-): Promise<{ mission: OvernightMissionState; preflightWarnings: string[] }> {
-  const now = opts?.now ?? Date.now();
-  const snap = db.getSnapshot();
-  const preflightWarnings: string[] = [];
-
-  const targets =
-    opts?.projectIds && opts.projectIds.length > 0
-      ? snap.projects.filter(
-          (p) => opts.projectIds!.includes(p.projectId) && !p.pausedByOwner && !p.hidden,
-        )
-      : snap.projects.filter(
-          (p) =>
-            p.status === "active" &&
-            !p.pausedByOwner &&
-            !p.hidden &&
-            p.autonomyMode === "full_autonomous",
-        );
-
-  const keepAwakeStatus = await ensureHostKeepAwakeWorking();
-  if (keepAwakeStatus === "off") {
-    preflightWarnings.push(
-      snap.locale === "ar"
-        ? "تعذّر تفعيل منع النوم تلقائياً — شغّل `room-cli keep-awake level working` قبل النوم."
-        : "Could not enable keep-awake automatically — run `room-cli keep-awake level working` before sleep.",
-    );
+  opts: NightOptions = {},
+): Promise<{ mission: OvernightMissionState }> {
+  // A second start would replace the way back to before the night with one into the middle of it.
+  if (starting || db.getOvernightMission()?.active) {
+    throw new Error("NIGHT_ALREADY_ON: the overnight mode is on already.");
   }
+  const start = startNight(room, db, opts);
+  starting = start;
+  try {
+    return await start;
+  } finally {
+    if (starting === start) starting = null;
+  }
+}
 
-  let autoCompactEnabled = false;
-  if (opts?.enableAutoCompact !== false) {
-    autoCompactEnabled = await enableHostAutoCompact();
-    if (!autoCompactEnabled) {
-      preflightWarnings.push(
-        snap.locale === "ar"
-          ? "ضغط السياق المضيف (auto-compact) غير مؤكّد — سيواصل المراقب ضغط الخيوط يدوياً عند 75%."
-          : "Host auto-compact could not be confirmed — watchdog will still compact threads at 75%.",
+async function startNight(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  opts: NightOptions,
+): Promise<{ mission: OvernightMissionState }> {
+  const clickedAt = Date.now();
+  const say = sayInBoardLanguage(db);
+  putBoardSettingsBack(db, opts.now ?? clickedAt, true);
+  const findProjects = (withPoint?: ReadonlyMap<string, unknown>) => {
+    const { runs } = planNight(db.listProjects(), db.getSnapshot().tasks, (p) => isDailyBudgetUsedUp(db, p), opts);
+    const projects = withPoint ? runs.filter((p) => withPoint.has(p.projectId)) : runs;
+    if (projects.length === 0) {
+      throw new Error(
+        "NIGHT_WITHOUT_PROJECTS: no project would work tonight. Give one a goal and full autonomy, or start the night on the board.",
       );
     }
-  }
-
-  const pushPrev = db.getPhonePushSettings();
-  const quietHoursEnabled = opts?.quietHoursEnabled ?? true;
-  const quietStartHour = Math.max(
-    0,
-    Math.min(
-      23,
-      Math.round(
-        opts?.quietStartHour ??
-          pushPrev.quietStartHour ??
-          DEFAULT_PHONE_PUSH_SETTINGS.quietStartHour ??
-          23,
-      ),
-    ),
-  );
-  const quietEndHour = Math.max(
-    0,
-    Math.min(
-      23,
-      Math.round(
-        opts?.quietEndHour ??
-          pushPrev.quietEndHour ??
-          DEFAULT_PHONE_PUSH_SETTINGS.quietEndHour ??
-          7,
-      ),
-    ),
-  );
-  const wakeUpHour = Math.max(
-    0,
-    Math.min(23, Math.round(opts?.wakeUpHour ?? quietEndHour)),
-  );
-
-  db.setPhonePushSettings({
-    quietHoursEnabled,
-    quietStartHour,
-    quietEndHour,
-    onMorningHandover: true,
-  });
-
-  const checkpoints: OvernightProjectCheckpoint[] = [];
-  for (const proj of targets) {
-    const prog = computeProjectProgress(proj.projectId, snap.tasks, snap.subtasks);
-    const cp = await createProjectSafetyCheckpoint(
+    return projects;
+  };
+  const [points, before] = await Promise.all([
+    createSafetyCheckpoints(
       room,
       db,
-      proj.projectId,
+      findProjects().map((p) => p.projectId),
       "pre_overnight",
-    ).catch(() => ({
-      ok: false,
-      checkpointRef: null as string | null,
-      checkpointSha: null as string | null,
-      dirtyCheckpointRef: null as string | null,
-      dirtyFileCount: 0,
-      error: "checkpoint_unavailable",
-    }));
+      clickedAt + SAFETY_LIMITS.timeoutMs,
+    ),
+    readHostSettings(),
+    runPreflightSelfHeal(room, db),
+  ]);
 
-    if (!cp.ok) {
-      preflightWarnings.push(
-        snap.locale === "ar"
-          ? `${proj.name}: تعذّر حفظ نقطة أمان Git (${cp.error ?? "غير متاح"}).`
-          : `${proj.name}: Git safety checkpoint skipped (${cp.error ?? "unavailable"}).`,
-      );
-    }
-
-    let verifyBootstrapped: string[] = [];
-    const needsVerify =
-      !proj.verifyCommands || proj.verifyCommands.length === 0;
-    if (needsVerify && proj.sourcePath) {
-      verifyBootstrapped = detectProjectVerifyCommands(proj.sourcePath);
-    }
-
-    db.updateProjectProfile({
-      projectId: proj.projectId,
-      status: "active",
-      autonomyMode: "full_autonomous",
-      autoAdvancePipeline: true,
-      autopilotEnabled: true,
-      autoResearchBeforeHuman: true,
-      ...(verifyBootstrapped.length > 0
-        ? { verifyCommands: verifyBootstrapped }
-        : {}),
-      ...(proj.scheduledQaIntervalHours === 0
-        ? { scheduledQaIntervalHours: 2 }
-        : {}),
-    });
-
-    checkpoints.push({
-      projectId: proj.projectId,
-      projectName: proj.name,
-      checkpointRef: cp.checkpointRef,
-      checkpointSha: cp.checkpointSha,
-      dirtyCheckpointRef: cp.dirtyCheckpointRef,
-      verifyCommandsBootstrapped: verifyBootstrapped,
-      startedDoneCount: prog.doneTasks,
-      startedTotalCount: prog.totalTasks,
-    });
-  }
-
+  // The owner may have paused or changed a project meanwhile. From here on nothing waits until the night is stored.
+  const now = opts.now ?? Date.now();
+  const projects = findProjects(points);
+  const own = quietHoursOf(db.getPhonePushSettings());
+  const quietHours = own.quietHoursEnabled
+    ? quietTonight(own, opts.quietEndHour ?? own.quietEndHour)
+    : {
+        quietHoursEnabled: opts.quietHoursEnabled ?? true,
+        quietStartHour: opts.quietStartHour ?? own.quietStartHour,
+        quietEndHour: opts.quietEndHour ?? own.quietEndHour,
+      };
+  const wakeUpHour = opts.wakeUpHour ?? quietHours.quietEndHour;
+  const wants = {
+    autoCompact: opts.enableAutoCompact !== false && before.autoCompact === false,
+    keepAwake: before.keepAwake === "off",
+  };
+  const left = db.getOvernightMission()?.changed;
+  const changed: NightChanges = {
+    ...listNightChanges(db, projects, quietHours),
+    // What the last night turned on and could not turn off yet is this night's to turn off.
+    autoCompact: wants.autoCompact || left?.autoCompact === true,
+    keepAwake: wants.keepAwake || left?.keepAwake === true,
+  };
+  const snap = db.getSnapshot();
+  const wakeAt = findWakeUp(now, wakeUpHour);
+  // A folder that is empty or not here has nothing to lose.
+  const uncopied = projects.filter(({ projectId }) => {
+    const { ok, problem } = points.get(projectId)!;
+    return !ok && problem !== "no_folder" && problem !== "empty_folder";
+  });
+  const more = uncopied.length > 6 ? uncopied.length - 6 : "";
   const mission: OvernightMissionState = {
     active: true,
     startedAt: now,
     endedAt: null,
+    wakeAt,
+    changed,
+    warnings: [
+      ...(findNoModelReason(db, now)?.needsOwner
+        ? [say("لم يكن أي نموذج جاهزاً عند بداية الليل.", "No model was ready when the night began.")]
+        : []),
+      ...(uncopied.length > 0
+        ? [
+            say(
+              `لم تُحفظ نسخة قبل الليل من: ${uncopied.slice(0, 6).map((p) => isolated(p.name)).join("، ")}${more && `، وغيرها (${more})`}.`,
+              `No copy was saved before the night of: ${uncopied.slice(0, 6).map((p) => isolated(p.name)).join(", ")}${more && `, and ${more} more`}.`,
+            ),
+          ]
+        : []),
+    ],
     wakeUpHour,
-    keepAwakeStatus,
-    autoCompactEnabled,
-    quietHoursEnabled,
-    quietStartHour,
-    quietEndHour,
-    projectIds: targets.map((p) => p.projectId),
-    checkpoints,
+    keepAwakeStatus: before.keepAwake ?? "unknown",
+    autoCompactEnabled: opts.enableAutoCompact !== false,
+    ...quietHours,
+    projectIds: projects.map((p) => p.projectId),
+    checkpoints: projects.map((project) => {
+      const point = points.get(project.projectId)!;
+      const progress = computeProjectProgress(project.projectId, snap.tasks, snap.subtasks);
+      return {
+        projectId: project.projectId,
+        projectName: project.name,
+        checkpointRef: point.checkpointRef,
+        checkpointSha: point.checkpointSha,
+        dirtyCheckpointRef: point.dirtyCheckpointRef,
+        verifyCommandsBootstrapped:
+          changed.projects.find((c) => c.projectId === project.projectId)?.night.verifyCommands ?? [],
+        startedDoneCount: progress.doneTasks,
+        startedTotalCount: progress.totalTasks,
+      };
+    }),
     providerFailovers: 0,
     autoDecomposedTasks: 0,
     morningPushSentAt: null,
   };
+  // The report of the last night goes: its way back leads to before that night, and this one gets its own.
+  db.setMorningHandover(null);
   db.setOvernightMission(mission);
-
+  applyNightSettings(db, changed);
+  const until = ownerTime(wakeAt, wakeAt, db.getLocale());
   db.logActivity({
     projectId: null,
     taskId: null,
-    actorSeatId: "seat_gm",
+    actorSeatId: null,
     kind: "overnight_mission_started",
-    summary: `Started Overnight Mission across ${targets.length} project(s) (wake ${wakeUpHour}:00, quiet ${quietStartHour}:00-${quietEndHour}:00, keep-awake=${keepAwakeStatus}).`,
+    summary: `${db.viaLocalCall("Overnight mode started", "بدأ الوضع الليلي")}. ${say(
+      `المشاريع: ${projects.length}. ينتهي عند ${until}.`,
+      `Projects: ${projects.length}. It ends at ${until}.`,
+    )}`,
   });
-
-  // Immediately heal & awaken all enrolled teams so progress starts before the owner leaves.
-  for (const proj of targets) {
-    await healFullAutonomousProjects(room, db, {
-      projectId: proj.projectId,
-      now,
-    }).catch(() => undefined);
-    await keepTeamActiveAndCollaborating(room, db, proj.projectId, {
-      now,
-    }).catch(() => undefined);
-  }
-
   publishSnapshot(room, db);
-  return { mission, preflightWarnings };
+  void wakeTeams(room, db, mission).catch(() => undefined);
+
+  void prepareHost(room, db, now, wants).catch(() => undefined);
+  return { mission };
 }
 
-/**
- * Generates (and optionally executes final verification harnesses for) the Morning Handover Report.
- */
-export async function buildMorningHandoverReport(
+/** In the background: Cloudroom's commands can take seconds, and the night is on already. */
+async function prepareHost(
   room: RoomPluginApi,
   db: CommandCenterDb,
-  opts?: { runFinalVerify?: boolean; now?: number },
-): Promise<MorningHandoverReport> {
-  const now = opts?.now ?? Date.now();
-  const snap = db.getSnapshot();
-  const mission = db.getOvernightMission();
-  const since = mission?.startedAt ?? now - 12 * 3600 * 1000;
-  const projectIds =
-    mission && mission.projectIds.length > 0
-      ? mission.projectIds
-      : snap.projects
-          .filter((p) => p.status === "active" && p.autonomyMode === "full_autonomous")
-          .map((p) => p.projectId);
-
-  const projects: MorningHandoverProjectSummary[] = [];
-  let totalCompletedOvernight = 0;
-  let totalMergedOvernight = 0;
-  let totalTokensToday = 0;
-  let totalCreditsToday = 0;
-
-  for (const pid of projectIds) {
-    const project = snap.projects.find((p) => p.projectId === pid);
-    if (!project) continue;
-    const prog = computeProjectProgress(pid, snap.tasks, snap.subtasks);
-    const cp = mission?.checkpoints.find((c) => c.projectId === pid) ?? null;
-    const memory = db.getProjectMemory(pid);
-    const checkpointSha = cp?.checkpointSha ?? memory?.checkpointSha ?? null;
-    const checkpointRef = cp?.checkpointRef ?? memory?.checkpointRef ?? null;
-
-    const projTasks = snap.tasks.filter((t) => t.projectId === pid);
-    const completedOvernight = Math.max(
-      0,
-      cp ? prog.doneTasks - cp.startedDoneCount : projTasks.filter((t) => t.stage === "done" && t.updatedAt >= since).length,
-    );
-    const projActivities = snap.activity.filter(
-      (a) => a.projectId === pid && a.createdAt >= since,
-    );
-    const mergedBranches = projActivities.filter(
-      (a) => a.kind === "merge_train_merged",
-    ).length;
-    const rolledBackAndReopened = projActivities.filter(
-      (a) => a.kind === "merge_train_reopened_for_fix" || a.kind === "merge_train_rolled_back",
-    ).length;
-
-    let verificationPassed: boolean | null =
-      lastVerificationByProject.get(pid)?.passed ?? null;
-    let verificationSummary =
-      lastVerificationByProject.get(pid)?.summary ?? "";
-
-    if (opts?.runFinalVerify && project.sourcePath && fs.existsSync(project.sourcePath)) {
-      const cmds =
-        project.verifyCommands && project.verifyCommands.length > 0
-          ? project.verifyCommands
-          : detectProjectVerifyCommands(project.sourcePath);
-      if (cmds.length > 0) {
-        const harness = await runProjectVerificationHarness(project.sourcePath, cmds).catch(
-          () => null,
-        );
-        if (harness && harness.ran) {
-          verificationPassed = harness.passed;
-          verificationSummary = harness.summary.slice(0, 400);
-          lastVerificationByProject.set(pid, {
-            passed: verificationPassed,
-            summary: verificationSummary,
-            at: now,
-          });
-        }
-      }
-    }
-
-    const quarantinedTasks: MorningHandoverIssueItem[] = [];
-    const humanWalls: MorningHandoverIssueItem[] = [];
-    for (const t of projTasks) {
-      if (t.stage === "done") continue;
-      const esc =
-        snap.escalations.find((e) => e.taskId === t.id && e.level === "human") ??
-        snap.escalations.find((e) => e.taskId === t.id) ??
-        null;
-      const hasSolutions = Boolean(
-        esc && esc.researchSolutions && esc.researchSolutions.length > 0,
-      );
-      if (t.stage === "blocked" && t.blockedKind === "morning_quarantine") {
-        quarantinedTasks.push({
-          taskId: t.id,
-          title: t.title,
-          reason: (t.blockedReason || t.lastError || "").slice(0, 300),
-          escalationId: esc?.id ?? null,
-          hasSolutions,
-        });
-      } else if (
-        (esc && esc.level === "human") ||
-        (t.stage === "blocked" &&
-          isGenuineHumanWallText(`${t.title}\n${t.blockedReason}\n${t.criticSummary}`))
-      ) {
-        humanWalls.push({
-          taskId: t.id,
-          title: t.title,
-          reason: (
-            esc?.plainSummary ||
-            t.blockedReason ||
-            t.criticSummary ||
-            ""
-          ).slice(0, 300),
-          escalationId: esc?.id ?? null,
-          hasSolutions,
-        });
-      }
-    }
-
-    const cost = snap.costSummaryByProject?.[pid];
-    const tokensToday = cost?.todayTokens ?? 0;
-    const estimatedCreditsToday = Number((cost?.estimatedCredits ?? 0).toFixed(4));
-
-    totalCompletedOvernight += completedOvernight;
-    totalMergedOvernight += mergedBranches;
-    totalTokensToday += tokensToday;
-    totalCreditsToday += estimatedCreditsToday;
-
-    projects.push({
-      projectId: pid,
-      projectName: project.name,
-      completedOvernight,
-      totalDone: prog.doneTasks,
-      totalTasks: prog.totalTasks,
-      verifiedPct: prog.verifiedPct,
-      mergedBranches,
-      rolledBackAndReopened,
-      verificationPassed,
-      verificationSummary,
-      checkpointSha,
-      checkpointRef,
-      canRollback: Boolean(
-        checkpointSha &&
-          SHA40_RE.test(checkpointSha) &&
-          project.sourcePath &&
-          fs.existsSync(project.sourcePath),
-      ),
-      tokensToday,
-      estimatedCreditsToday,
-      quarantinedTasks,
-      humanWalls,
-    });
-  }
-
-  const report: MorningHandoverReport = {
-    generatedAt: now,
-    missionStartedAt: mission?.startedAt ?? null,
-    missionActive: Boolean(mission?.active),
-    totalCompletedOvernight,
-    totalMergedOvernight,
-    totalTokensToday,
-    totalCreditsToday: Number(totalCreditsToday.toFixed(4)),
-    providerFailovers: mission?.providerFailovers ?? 0,
-    projects,
-  };
-  db.setMorningHandover(report);
-  return report;
+  night: number,
+  wants: { autoCompact: boolean; keepAwake: boolean },
+): Promise<void> {
+  if (!wants.autoCompact && !wants.keepAwake) return;
+  noteHostSettings(db, night, await turnOnHostSettings(wants));
+  publishSnapshot(room, db);
 }
 
+/** The first tasks start now instead of at the next look of the watchdog. */
+async function wakeTeams(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  { startedAt, projectIds }: OvernightMissionState,
+): Promise<void> {
+  for (const projectId of projectIds) {
+    const mission = db.getOvernightMission();
+    if (!mission?.active || mission.startedAt !== startedAt) return;
+    await healFullAutonomousProjects(room, db, { projectId }).catch(() => undefined);
+    await keepTeamActiveAndCollaborating(room, db, projectId).catch(() => undefined);
+  }
+  publishSnapshot(room, db);
+}
+
+function endNight(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  mission: OvernightMissionState,
+  now: number,
+  ownerIsThere: boolean,
+): void {
+  db.updateOvernightMission(mission.startedAt, { active: false, endedAt: now });
+  putNightSettingsBack(room, db, now, ownerIsThere);
+  const say = sayInBoardLanguage(db);
+  db.logActivity({
+    projectId: null,
+    taskId: null,
+    actorSeatId: null,
+    kind: "overnight_mission_stopped",
+    summary: ownerIsThere
+      ? db.viaLocalCall("Overnight mode ended", "انتهى الوضع الليلي")
+      : say("انتهى الوضع الليلي في موعده.", "Overnight mode ended at its time."),
+  });
+}
+
+/** Ends the night at once. The final checks of its report go on in the background. */
 export async function stopOvernightMission(
   room: RoomPluginApi,
   db: CommandCenterDb,
@@ -488,31 +290,23 @@ export async function stopOvernightMission(
   mission: OvernightMissionState | null;
   handover: MorningHandoverReport | null;
 }> {
+  // A night that is just starting is ended too, as soon as it can be.
+  await starting?.catch(() => undefined);
   const now = opts?.now ?? Date.now();
-  const prev = db.getOvernightMission();
-  let nextMission: OvernightMissionState | null = null;
-  if (prev) {
-    nextMission = { ...prev, active: false, endedAt: now };
-    db.setOvernightMission(nextMission);
-    db.logActivity({
-      projectId: null,
-      taskId: null,
-      actorSeatId: "seat_gm",
-      kind: "overnight_mission_stopped",
-      summary: "Ended Overnight Mission mode.",
-    });
-  }
+  const mission = db.getOvernightMission();
+  if (mission?.active) endNight(room, db, mission, now, true);
   const handover =
     opts?.generateHandover !== false
-      ? await buildMorningHandoverReport(room, db, { runFinalVerify: true, now })
+      ? buildMorningHandoverReport(room, db, { checks: true, now })
       : db.getMorningHandover();
   publishSnapshot(room, db);
-  return { mission: nextMission, handover };
+  return { mission: db.getOvernightMission(), handover };
 }
 
 /**
- * Periodic watchdog tick: generates the consolidated Morning Handover report
- * and fires ONE push notification when all enrolled AI tasks finish OR wake-up hour arrives.
+ * Every look of the watchdog: ends the night at its time, also when the computer slept through it, and
+ * tells the owner once when nothing is left that a team could finish without him. After the night it
+ * goes on with what could not be put back or checked yet, for example because of a restart.
  */
 export async function tickOvernightMissionLifecycle(
   room: RoomPluginApi,
@@ -520,211 +314,275 @@ export async function tickOvernightMissionLifecycle(
   now = Date.now(),
 ): Promise<{ handoverTriggered: boolean; reason?: "all_done" | "wake_up_hour" }> {
   const mission = db.getOvernightMission();
-  if (!mission || !mission.active || mission.morningPushSentAt) {
+  if (!mission?.active) {
+    putNightSettingsBack(room, db, now);
+    continueMorningChecks(room, db);
     return { handoverTriggered: false };
   }
-  const snap = db.getSnapshot();
-  const enrolledTasks = snap.tasks.filter(
-    (t) => mission.projectIds.includes(t.projectId) && t.ownerKind === "agent",
-  );
-  const remainingRunnable = enrolledTasks.filter((t) => {
-    if (t.stage === "done") return false;
-    if (
-      t.stage === "blocked" &&
-      (t.blockedKind === "morning_quarantine" ||
-        isGenuineHumanWallText(`${t.title}\n${t.blockedReason}\n${t.criticSummary}`))
-    ) {
-      return false;
-    }
-    return true;
-  });
-
-  const allDone = enrolledTasks.length > 0 && remainingRunnable.length === 0;
-  const elapsedMs = mission.startedAt ? now - mission.startedAt : 0;
-  const curHour = new Date(now).getHours();
-  const reachedWakeHour =
-    elapsedMs >= MIN_WAKEUP_DELAY_MS && curHour === mission.wakeUpHour;
-
-  if (!allDone && !reachedWakeHour) {
+  const startedAt = mission.startedAt ?? now;
+  const isOver = now >= (mission.wakeAt ?? findWakeUp(startedAt, mission.wakeUpHour));
+  if (!isOver && (mission.morningPushSentAt || !isNightsWorkDone(db, mission, now))) {
+    continueMorningChecks(room, db);
     return { handoverTriggered: false };
   }
 
-  const reason: "all_done" | "wake_up_hour" = allDone ? "all_done" : "wake_up_hour";
-  const report = await buildMorningHandoverReport(room, db, {
-    runFinalVerify: true,
-    now,
-  });
-  db.setOvernightMission({
-    ...mission,
-    morningPushSentAt: now,
-  });
-
-  const ar = snap.locale === "ar";
-  const title = ar
-    ? `تقرير الصباح جاهز: أُنجزت ${report.totalCompletedOvernight} مهمة`
-    : `Morning Handover ready: ${report.totalCompletedOvernight} task(s) done`;
-  const text = ar
-    ? `تم دمج ${report.totalMergedOvernight} فرعاً عبر ${report.projects.length} مشاريع (تحويلات تلقائية: ${report.providerFailovers}).`
-    : `Merged ${report.totalMergedOvernight} branch(es) across ${report.projects.length} project(s) (failovers: ${report.providerFailovers}).`;
-
-  room.realtime.publish("owner-attention", {
-    kind: "milestone",
-    projectId: null,
-    projectName: ar ? "تقرير الصباح" : "Morning Handover",
-    taskId: null,
-    title,
-    reason: text,
-    createdAt: now,
-  });
-  await sendPhonePushAlert(room, db, {
-    category: "morning_handover",
-    threadId: db.getGmThreadId(),
-    title,
-    text,
-    now,
-    bypassQuietHours: true,
-  }).catch(() => undefined);
-
-  db.logActivity({
-    projectId: null,
-    taskId: null,
-    actorSeatId: "seat_gm",
-    kind: "morning_handover_ready",
-    summary: `Morning Handover generated (${reason}): ${report.totalCompletedOvernight} completed, ${report.totalMergedOvernight} merged.`,
-  });
+  const reason = isOver ? "wake_up_hour" : "all_done";
+  const told = mission.morningPushSentAt ? db.getMorningHandover() : null;
+  if (isOver) endNight(room, db, mission, now, false);
+  const report = buildMorningHandoverReport(room, db, { checks: true, now });
+  const handoverTriggered = !told || countNews(told) !== countNews(report);
+  if (handoverTriggered) {
+    db.updateOvernightMission(mission.startedAt, { morningPushSentAt: now });
+    announceMorningReport(room, db, report, reason);
+  }
   publishSnapshot(room, db);
-  return { handoverTriggered: true, reason };
+  return { handoverTriggered, reason };
 }
 
+/** What the owner is told about: a report with the same numbers is no news. */
+const countNews = (report: MorningHandoverReport): string =>
+  [
+    report.totalCompletedOvernight,
+    report.totalMergedOvernight,
+    ...report.projects.map((p) => p.openIssueCount),
+  ].join();
+
+/** Every open task of tonight waits for the owner, was put aside, or builds on such a task. */
+function isNightsWorkDone(db: CommandCenterDb, mission: OvernightMissionState, now: number): boolean {
+  const tasks = new Map<string, TaskItem>();
+  for (const projectId of mission.projectIds) {
+    const project = db.getProject(projectId);
+    if (!project || project.hidden || (project.pausedByOwner && !isBudgetPause(project))) continue;
+    for (const task of db.listProjectTasks(projectId)) tasks.set(task.id, task);
+  }
+  const isAskedAbout = (task: TaskItem): boolean => {
+    const obstacle = db.findOpenEscalationByTask(task.id);
+    return obstacle !== null && (obstacle.level === "human" || questionAbout(db, task.id) !== null);
+  };
+  const waitsForOwner = (task: TaskItem): boolean =>
+    task.ownerKind !== "agent" ||
+    isParkedTask(task) ||
+    (task.stage === "review" && task.reviewLane === "owner") ||
+    (task.stage === "blocked" &&
+      isGenuineHumanWallText(`${task.title}\n${task.blockedReason}\n${task.criticSummary}`)) ||
+    isAskedAbout(task) ||
+    db.findOpenTakeoverByTask(task.id) !== null;
+  const known = new Map<string, boolean>();
+  const isStuck = (task: TaskItem): boolean => {
+    const answer = known.get(task.id);
+    if (answer !== undefined) return answer;
+    known.set(task.id, false);
+    const stuck =
+      waitsForOwner(task) ||
+      (task.stage === "backlog" && getUnmetDependencies(task, tasks).some((id) => isStuck(tasks.get(id)!)));
+    known.set(task.id, stuck);
+    return stuck;
+  };
+  const ofAgents = [...tasks.values()].filter((t) => t.ownerKind === "agent");
+  const isOpen = (t: TaskItem) => t.stage !== "done" || isMergeUnderWay(t.mergeStatus);
+  if (ofAgents.length === 0 || !ofAgents.filter(isOpen).every(isStuck)) return false;
+  const doneBefore = mission.checkpoints.reduce((sum, c) => sum + c.startedDoneCount, 0);
+  const doneNow = [...tasks.values()].filter((t) => t.stage === "done").length;
+  return doneNow > doneBefore || now - (mission.startedAt ?? now) >= MIN_NIGHT_MS;
+}
+
+/** Rollback git commands get a long limit: killing `git reset` midway would leave a half-written tree. */
+const ROLLBACK_GIT_TIMEOUT_MS = 120_000;
+/** He waits for the number before he decides. */
+const PREVIEW_TIMEOUT_MS = 20_000;
+
+/** The way back of a project; its commit when it uses Git, else a copy in the plugin's folder. */
+const pointBeforeNight = (db: CommandCenterDb, projectId: string) =>
+  db.getOvernightMission()?.checkpoints.find((c) => c.projectId === projectId);
+
 /**
- * Safely rolls back a project's Git working tree to its saved `pre_overnight` checkpoint SHA.
- * NEVER permanently drops uncommitted edits: if dirty, saves a private stash ref first.
+ * What a return to before the night would undo: the number of files that are different now, or null when they
+ * could not be counted. Files made since then stay in a project whose copy is in the plugin's folder.
  */
-export async function rollbackProjectToOvernightCheckpoint(
-  room: RoomPluginApi,
+export async function previewOvernightRollback(
   db: CommandCenterDb,
   projectId: string,
-): Promise<{
+): Promise<{ changedFiles: number | null; newFilesStay: boolean }> {
+  const cp = pointBeforeNight(db, projectId);
+  const cwd = db.getProject(projectId)?.sourcePath;
+  if (cp?.checkpointRef && !cp.checkpointSha) return { changedFiles: null, newFilesStay: true };
+  if (!cp?.checkpointSha || !cwd) return { changedFiles: null, newFilesStay: false };
+  const folder = await fsp.mkdtemp(path.join(os.tmpdir(), "cc-night-"));
+  try {
+    // A copy of his index, so that his own stays as it is and only changed files have to be read.
+    const env = { GIT_INDEX_FILE: path.join(folder, "index") };
+    const git = (args: string[], own?: typeof env) =>
+      runCmdBestEffort("git", args, { cwd, env: own, timeoutMs: PREVIEW_TIMEOUT_MS });
+    const index = await git(["rev-parse", "--git-path", "index"]);
+    await fsp.copyFile(path.resolve(cwd, index.stdout), env.GIT_INDEX_FILE).catch(() => undefined);
+    const read = await git(["read-tree", "--reset", cp.dirtyCheckpointRef ?? cp.checkpointSha], env);
+    const list = await git(["ls-files", "-z", "-m", "-d", "-o", "--exclude-standard", "--", ":/"], env);
+    if (!read.ok || !list.ok) return { changedFiles: null, newFilesStay: false };
+    // A folder in the list is a repository of its own, which stays as it is.
+    const names = new Set(list.stdout.split("\0").filter((name) => name && !name.endsWith("/")));
+    return { changedFiles: names.size, newFilesStay: false };
+  } finally {
+    await fsp.rm(folder, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+  }
+}
+
+type RollbackResult = {
   ok: boolean;
   restoredSha: string | null;
   stashedRef: string | null;
+  previousHeadRef: string | null;
   message: string;
-}> {
-  const ar = db.getLocale() === "ar";
+};
+
+/** Takes a project back to before the night. A merge or check that is under way there ends first. */
+export function rollbackProjectToOvernightCheckpoint(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  projectId: string,
+): Promise<RollbackResult> {
+  const cwd = db.getProject(projectId)?.sourcePath;
+  const cp = pointBeforeNight(db, projectId);
+  const rollBack = async (): Promise<RollbackResult> => {
+    if (!cp?.checkpointRef || cp.checkpointSha) return resetToOvernightCheckpoint(room, db, projectId);
+    const pointId = cp.checkpointRef.slice(HEAD_REFS.length);
+    const { ok, message } = await restoreProjectSafetyPoint(room, db, projectId, "private", pointId);
+    return { ok, message, restoredSha: null, stashedRef: null, previousHeadRef: null };
+  };
+  return cwd ? withoutMerges(projectId, cwd, rollBack) : rollBack();
+}
+
+/**
+ * Rolls a project back to the commit saved before the overnight mission, with the edits that were not
+ * committed at that time.
+ * Nothing is lost: uncommitted edits (tracked and untracked) and the commits being left
+ * are pinned under `refs/command-center/pre-rollback/` first. If any of that cannot be
+ * confirmed, nothing is reset.
+ */
+async function resetToOvernightCheckpoint(
+  room: RoomPluginApi,
+  db: CommandCenterDb,
+  projectId: string,
+): Promise<RollbackResult> {
+  const say = sayInBoardLanguage(db);
+  let stashedRef: string | null = null;
+  let previousHeadRef: string | null = null;
+  const fail = (why: string, message: string): RollbackResult => {
+    room.log.warn(`No return to before the night for ${projectId}: ${redactSensitiveText(why).slice(0, 300)}`);
+    return { ok: false, restoredSha: null, stashedRef, previousHeadRef, message };
+  };
+  const NOT_SAVED = say(
+    "تعذّر حفظ نسخة مما في المشروع الآن، فلم يتغيّر شيء.",
+    "What is in the project now could not be saved first, so nothing was changed.",
+  );
+
   const project = db.getProject(projectId);
   if (!project?.sourcePath || !fs.existsSync(project.sourcePath)) {
-    return {
-      ok: false,
-      restoredSha: null,
-      stashedRef: null,
-      message: ar ? "لا يوجد مجلد محلي صالح لهذا المشروع." : "No accessible local repository.",
-    };
+    return fail(
+      "no folder",
+      say(
+        "مجلد هذا المشروع غير موجود على هذا الجهاز، فلم يتغيّر شيء.",
+        "The folder of this project is not on this computer, so nothing was changed.",
+      ),
+    );
   }
-  const mission = db.getOvernightMission();
-  const cp = mission?.checkpoints.find((c) => c.projectId === projectId) ?? null;
-  const targetSha =
-    cp?.checkpointSha ?? db.getProjectMemory(projectId)?.checkpointSha ?? null;
-  if (!targetSha || !SHA40_RE.test(targetSha)) {
-    return {
-      ok: false,
-      restoredSha: null,
-      stashedRef: null,
-      message: ar
-        ? "لا توجد نقطة أمان Git صالحة للتراجع إليها."
-        : "No valid pre-overnight Git checkpoint SHA found.",
-    };
-  }
-
   const cwd = project.sourcePath;
-  const inside = await runCmdBestEffort("git", ["rev-parse", "--is-inside-work-tree"], { cwd });
-  if (!inside.ok || inside.stdout !== "true") {
-    return {
-      ok: false,
-      restoredSha: null,
-      stashedRef: null,
-      message: ar ? "المجلد ليس مستودع Git." : "Project directory is not a Git repo.",
-    };
+  const git = (...args: string[]) =>
+    runCmdBestEffort("git", args, { cwd, timeoutMs: ROLLBACK_GIT_TIMEOUT_MS });
+
+  // A mission that lists this project but saved no commit has no "before the night" point;
+  // a later checkpoint from project memory would silently restore the wrong state.
+  const cp = pointBeforeNight(db, projectId);
+  const targetSha = cp ? cp.checkpointSha : (db.getProjectMemory(projectId)?.checkpointSha ?? null);
+  if (!targetSha || !SHA40_RE.test(targetSha)) {
+    return fail(
+      "no commit was saved",
+      say(
+        "لا توجد نسخة لهذا المشروع من قبل الليل، فلم يتغيّر شيء.",
+        "There is no copy of this project from before the night, so nothing was changed.",
+      ),
+    );
   }
 
-  let stashedRef: string | null = null;
-  const dirty = await runCmdBestEffort("git", ["status", "--porcelain", "-u"], { cwd });
-  if (dirty.ok && dirty.stdout.length > 0) {
-    const hasUntracked = dirty.stdout.split(/\r?\n/).some((line) => line.startsWith("?? "));
-    if (hasUntracked) {
-      const refName = `refs/command-center/pre-rollback/${formatStamp()}`;
-      const stashPush = await runCmdBestEffort(
-        "git",
-        ["stash", "push", "-u", "-m", "command-center-pre-overnight-rollback"],
-        { cwd },
-      );
-      if (!stashPush.ok) {
-        return {
-          ok: false,
-          restoredSha: null,
-          stashedRef: null,
-          message: ar
-            ? "تعذّر حفظ الملفات غير المتتبّعة قبل التراجع؛ تم إلغاء العملية لحماية ملفاتك."
-            : "Could not stash untracked files safely; rollback aborted.",
-        };
-      }
-      await runCmdBestEffort("git", ["update-ref", refName, "stash@{0}"], { cwd });
-      stashedRef = refName;
+  const inside = await git("rev-parse", "--is-inside-work-tree");
+  const head = await git("rev-parse", "HEAD");
+  if (!inside.ok || inside.stdout !== "true" || !head.ok || !SHA40_RE.test(head.stdout)) {
+    return fail(inside.stderr || head.stderr || "no commit here", NOT_SAVED);
+  }
+
+  const refBase = `refs/command-center/pre-rollback/${formatStamp()}`;
+  if (head.stdout !== targetSha) {
+    const headRef = `${refBase}-head`;
+    const pinned = await git("update-ref", headRef, head.stdout);
+    if (!pinned.ok) return fail(pinned.stderr, NOT_SAVED);
+    previousHeadRef = headRef;
+  }
+
+  const dirty = await git("status", "--porcelain", "-u");
+  if (!dirty.ok) return fail(dirty.stderr, NOT_SAVED);
+  let isPutAside = false;
+  /** With files that Git does not know yet, saving takes them out of the folder. */
+  const stopAndPutBack = async (why: string, message: string) => {
+    if (!isPutAside || (await git("stash", "pop", "--index")).ok) return fail(why, message);
+    return fail(
+      why,
+      say(
+        "لم يرجع المشروع، وما لم يُحفظ فيه خرج من مجلده. نسخته محفوظة، فاطلب من فريقك أن يعيده.",
+        "The project did not go back, and what was not saved in it left its folder. A copy is kept: ask your team to bring it back.",
+      ),
+    );
+  };
+  if (dirty.stdout.length > 0) {
+    const label = "command-center-pre-overnight-rollback";
+    let saved = "stash@{0}";
+    if (dirty.stdout.split(/\r?\n/).some((line) => line.startsWith("?? "))) {
+      const push = await git("stash", "push", "-u", "-m", label);
+      if (!push.ok) return fail(push.stderr, NOT_SAVED);
+      isPutAside = true;
     } else {
-      const stash = await runCmdBestEffort(
-        "git",
-        ["stash", "create", "command-center-pre-overnight-rollback"],
-        { cwd },
-      );
-      if (!stash.ok || !stash.stdout) {
-        return {
-          ok: false,
-          restoredSha: null,
-          stashedRef: null,
-          message: ar
-            ? "تعذّر حفظ التعديلات غير الملتزمة قبل التراجع؛ تم إلغاء العملية لحماية ملفاتك."
-            : "Could not stash uncommitted edits safely; rollback aborted.",
-        };
-      }
-      const refName = `refs/command-center/pre-rollback/${formatStamp()}`;
-      const upd = await runCmdBestEffort("git", ["update-ref", refName, stash.stdout], { cwd });
-      if (!upd.ok) {
-        return {
-          ok: false,
-          restoredSha: null,
-          stashedRef: null,
-          message: ar
-            ? "تعذّر تثبيت نسخة الاحتياط للتعديلات المحلية؛ تم إلغاء التراجع."
-            : "Could not pin pre-rollback stash ref; rollback aborted.",
-        };
-      }
-      stashedRef = refName;
+      const stash = await git("stash", "create", label);
+      if (!stash.ok || !SHA40_RE.test(stash.stdout)) return fail(stash.stderr, NOT_SAVED);
+      saved = stash.stdout;
     }
+    const pinned = await git("update-ref", refBase, saved);
+    if (!pinned.ok) return stopAndPutBack(pinned.stderr, NOT_SAVED);
+    stashedRef = refBase;
   }
 
-  const reset = await runCmdBestEffort("git", ["reset", "--hard", targetSha], { cwd });
+  const reset = await git("reset", "--hard", targetSha);
   if (!reset.ok) {
-    return {
-      ok: false,
-      restoredSha: null,
-      stashedRef,
-      message: reset.stderr.slice(0, 200) || (ar ? "فشل التراجع في Git." : "Git reset failed."),
-    };
+    return stopAndPutBack(
+      reset.stderr,
+      say(
+        "لم يرجع المشروع إلى ما قبل الليل. ما كان فيه محفوظ.",
+        "The project did not go back to before the night. What was in it is kept.",
+      ),
+    );
   }
 
+  // What he had not committed when the night began belongs to "before the night" as well.
+  const draft = cp?.dirtyCheckpointRef;
+  const isDraftBack = !draft || (await git("checkout", draft, "--", ".")).ok;
+  if (draft) await git("reset", "-q");
+
+  const message = [
+    say("رجع المشروع إلى ما كان عليه قبل الليل.", "The project is back as it was before the night."),
+    !isDraftBack &&
+      say(
+        "ما لم يكن محفوظاً فيه حينها لم يعد، ونسخته محفوظة.",
+        "What was not saved in it at that time is not back; a copy of it is kept.",
+      ),
+    (stashedRef || previousHeadRef) &&
+      say("يحتفظ فريقك بنسخة مما كان فيه.", "Your team keeps a copy of what was in it."),
+  ]
+    .filter(Boolean)
+    .join(" ");
   db.logActivity({
     projectId,
     taskId: null,
     actorSeatId: null,
     kind: "overnight_checkpoint_rolled_back",
-    summary: `Rolled back ${project.name} to checkpoint ${targetSha.slice(0, 8)}${stashedRef ? ` (stashed dirty tree to ${stashedRef})` : ""}.`,
+    summary: message,
   });
   publishSnapshot(room, db);
-  return {
-    ok: true,
-    restoredSha: targetSha,
-    stashedRef,
-    message: ar
-      ? `تم التراجع إلى النقطة ${targetSha.slice(0, 8)}${stashedRef ? " وحُفظت تعديلاتك المحلية في مرجع أمان." : "."}`
-      : `Rolled back to ${targetSha.slice(0, 8)}${stashedRef ? ` (dirty tree saved to ${stashedRef}).` : "."}`,
-  };
+  return { ok: true, restoredSha: targetSha, stashedRef, previousHeadRef, message };
 }

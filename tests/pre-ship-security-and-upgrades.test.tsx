@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import {
   createFakePluginHost,
@@ -32,17 +32,12 @@ import {
   clearAutonomousContinuationState,
   EXECUTIVE_OPS_TOOL_NAMES,
 } from "../src/server/orchestrator";
-import { runPreflightCheck, runPreflightSelfHeal } from "../src/server/preflight";
-import { buildQuickIgnitePitch } from "../src/server/goal-planner";
-import { computePortfolioVelocity } from "../src/shared/portfolio-velocity";
-import { buildLiveExecutiveFollowUps } from "../src/shared/executive-followups";
+import { startOvernightMission } from "../src/server/overnight-mission";
 import { emptyBoardSnapshot } from "../src/shared/ui-model";
 import { registerCommandCenterHttpRoutes } from "../src/server/http-routes";
 import { ProjectIconCache, type ProjectIconAsset } from "../src/server/project-icons";
 import { CommandPalette } from "../src/app/CommandPalette";
-import { VelocityPulseStrip } from "../src/app/VelocityPulseStrip";
 import { ApprovalEvidenceView } from "../src/app/ApprovalEvidenceView";
-import { ExecutiveLiveFollowUps } from "../src/app/ExecutiveLiveFollowUps";
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -113,22 +108,22 @@ describe("Pre-Ship Deep Audit Security & Reliability Fixes", () => {
     expect(isSafeAbsoluteLocalPath("/con.txt")).toBe(false);
     expect(isSafeAbsoluteLocalPath("/foo:stream::$DATA")).toBe(false);
     expect(isSafeAbsoluteLocalPath("C:\\projects\\a\\..\\b\\img.png")).toBe(false);
-    expect(isSensitiveLocalFile("C:\\Users\\PC\\AppData\\Local\\Google\\Chrome\\User Data\\Profile 1\\Preferences.json")).toBe(true);
-    expect(isSensitiveLocalFile("C:\\Users\\PC\\.gemini\\antigravity\\brain\\12345678abcd\\scratch\\secret.json")).toBe(true);
-    expect(isSensitiveLocalFile("C:\\Users\\PC\\.gemini\\antigravity\\brain\\12345678abcd\\scratch\\screen.png")).toBe(false);
+    expect(isSensitiveLocalFile("C:\\Users\\demo\\AppData\\Local\\Google\\Chrome\\User Data\\Profile 1\\Preferences.json")).toBe(true);
+    expect(isSensitiveLocalFile("C:\\Users\\demo\\.gemini\\antigravity\\brain\\12345678abcd\\scratch\\secret.json")).toBe(true);
+    expect(isSensitiveLocalFile("C:\\Users\\demo\\.gemini\\antigravity\\brain\\12345678abcd\\scratch\\screen.png")).toBe(false);
     expect(isSensitiveLocalFile("C:\\projects\\repo\\.git\\worktrees\\wt1\\config")).toBe(true);
     expect(
-      isSafeExternalWorkerArtifactPath("C:\\Users\\PC\\AppData\\Local\\AryoonQA\\report.json"),
+      isSafeExternalWorkerArtifactPath("C:\\Users\\demo\\AppData\\Local\\AtlasQA\\report.json"),
     ).toBe(false);
     expect(
-      isSafeExternalWorkerArtifactPath("C:\\Users\\PC\\AppData\\Local\\Google\\Chrome\\screen.png"),
+      isSafeExternalWorkerArtifactPath("C:\\Users\\demo\\AppData\\Local\\Google\\Chrome\\screen.png"),
     ).toBe(false);
     // Live QA screenshots stay 100% functional!
     expect(
-      isSafeExternalWorkerArtifactPath("C:\\Users\\PC\\AppData\\Local\\AryoonQA\\screen.png"),
+      isSafeExternalWorkerArtifactPath("C:\\Users\\demo\\AppData\\Local\\AtlasQA\\screen.png"),
     ).toBe(true);
     expect(
-      isSafeExternalWorkerArtifactPath("C:\\Users\\PC\\AppData\\Local\\Aryoon\\qa\\home.webp"),
+      isSafeExternalWorkerArtifactPath("C:\\Users\\demo\\AppData\\Local\\Atlas\\qa\\home.webp"),
     ).toBe(true);
   });
 
@@ -434,57 +429,65 @@ describe("5 Pre-Ship Upgrades", () => {
       {
         ...snap.projects[0]!,
         projectId: "p_maj",
-        name: "Majalis",
+        name: "Meridian",
         ultimateGoal: "Ship 10 games",
       } as never,
     ];
-    const onSelectProject = vi.fn();
+    const onOpenProject = vi.fn();
     render(
       <CommandPalette
+        isAtWork={() => false}
         open
         onClose={vi.fn()}
         snapshot={snap}
         visibleProjects={snap.projects}
         locale="ar"
-        onSelectProject={onSelectProject}
-        onOpenExecutiveGm={vi.fn()}
-        onOpenProjectGm={vi.fn()}
+        onShowCard={vi.fn()}
+        onOpenProject={onOpenProject}
+        onOpenProjectSettings={vi.fn()}
+        onDeleteProject={vi.fn()}
+        onOpenTask={vi.fn()}
+        onOpenAllProjects={vi.fn()}
+        onOpenResults={vi.fn()}
+        onOpenChat={vi.fn()}
         onOpenSettings={vi.fn()}
+        onOpenNight={vi.fn()}
+        onStop={vi.fn()}
+        onNewProject={vi.fn()}
         onOpenGithubImport={vi.fn()}
         onToggleLocale={vi.fn()}
-        onRefresh={vi.fn()}
-        onRunPreflight={vi.fn()}
       />,
     );
-    const input = screen.getByRole("searchbox");
-    fireEvent.change(input, { target: { value: "Majalis" } });
-    fireEvent.click(screen.getByText("Majalis"));
-    expect(onSelectProject).toHaveBeenCalledWith("p_maj", "plan");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: "Meridian" } });
+    fireEvent.click(screen.getByText("Meridian"));
+    expect(onOpenProject).toHaveBeenCalledWith("p_maj");
   });
 
-  it("Upgrade 2: PreFlightCheck detects same-wave ownedPaths conflict and Self-Heal cleans orphan .tmp", async () => {
-    const cacheDir = makeTempDir("cc-cache-");
-    tempDirs.push(cacheDir);
-    const tmpFile = path.join(cacheDir, "evc_deadbeef.png.123.tmp");
+  it("Upgrade 2: a night tidies up the copies of evidence before it starts, and never fails over them", async () => {
+    const dir = makeTempDir("cc-cache-");
+    tempDirs.push(dir);
+    const tmpFile = path.join(dir, "evidence-cache", "evc_deadbeef.png.123.tmp");
+    fs.mkdirSync(path.dirname(tmpFile));
     fs.writeFileSync(tmpFile, "junk");
     const oldDate = new Date(Date.now() - 10 * 60_000);
     fs.utimesSync(tmpFile, oldDate, oldDate);
 
-    const db = new CommandCenterDb(new Database(":memory:"));
+    const sqlite = new Database(path.join(dir, "data.db"));
+    const db = new CommandCenterDb(sqlite);
     db.syncProjects([
       { id: "p_pf", name: "PF", kind: "standard", gitRemoteUrl: null, sources: [] },
     ]);
-    db.createTask({ projectId: "p_pf", title: "Task A", ownedPaths: ["src/auth/"] });
-    db.createTask({ projectId: "p_pf", title: "Task B", ownedPaths: ["src/auth/login.ts"] });
+    db.updateProjectProfile({ projectId: "p_pf", autonomyMode: "full_autonomous" });
+    db.upsertProviderHealth({ providerId: "codex", status: "blocked", resetsAtMs: Date.now() - 1000 });
 
-    const report = await runPreflightCheck(db, { cacheRoot: cacheDir });
-    expect(report.waveForecast.conflicts.length).toBe(1);
-    expect(report.storage.orphanTmpCount).toBe(1);
-
-    const room = { log: { info: vi.fn(), warn: vi.fn() } };
-    const healed = await runPreflightSelfHeal(room as never, db, { cacheRoot: cacheDir });
-    expect(healed.storage.orphanTmpCount).toBe(0);
-    expect(healed.healedSummary?.length).toBeGreaterThan(0);
+    // This room answers nothing at all.
+    const room = { log: { info: vi.fn(), warn: vi.fn() }, realtime: { publish: vi.fn() }, sdk: {} };
+    const { mission } = await startOvernightMission(room as never, db, { projectIds: ["p_pf"] });
+    expect(mission.active).toBe(true);
+    expect(fs.existsSync(tmpFile)).toBe(false);
+    expect(db.listProviderHealth()).toMatchObject([{ providerId: "codex", status: "allowed" }]);
+    sqlite.close();
   });
 
   it("Upgrade 3: ApprovalEvidenceView Lightbox toggles Before/After Visual Diff Slider", () => {
@@ -530,8 +533,6 @@ describe("5 Pre-Ship Upgrades", () => {
               highlights: [],
               caveats: [],
               attachments: atts,
-              workerReplyExcerpt: "",
-              diffSummary: null,
               subtaskCounts: { done: 0, total: 0 },
               evidenceCount: 1,
             },
@@ -540,55 +541,8 @@ describe("5 Pre-Ship Upgrades", () => {
       },
     );
     fireEvent.click(screen.getByRole("button", { name: /Before home/i }));
-    fireEvent.click(screen.getByRole("button", { name: /مقارنة قبل \/ بعد/ }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "قارن قبل وبعد" }));
     expect(screen.getByRole("slider", { name: /مؤشر مقارنة قبل وبعد/ })).toBeTruthy();
   });
 
-  it("Upgrade 4: buildQuickIgnitePitch reads repo metadata safely & ExecutiveLiveFollowUps triggers Quick-Ignite with stable IDs", async () => {
-    const repoDir = makeTempDir("cc-ignite-");
-    tempDirs.push(repoDir);
-    fs.writeFileSync(path.join(repoDir, "README.md"), "# Demo App\nAPI_KEY=sk-1234567890abcdef1234\n", "utf8");
-    fs.writeFileSync(path.join(repoDir, "package.json"), JSON.stringify({ name: "demo", description: "Fast tool", scripts: { test: "vitest" } }), "utf8");
-
-    const db = new CommandCenterDb(new Database(":memory:"));
-    db.setLocale("ar");
-    db.syncProjects([
-      { id: "p_dorm", name: "DormantDemo", kind: "standard", gitRemoteUrl: null, sources: [{ path: repoDir, isDefault: true }] },
-    ]);
-    const pitch = await buildQuickIgnitePitch(db, "p_dorm");
-    expect(pitch.detectedStack).toContain("Node/TypeScript");
-    expect(pitch.prompt).not.toContain("sk-1234567890abcdef1234");
-    expect(pitch.prompt).toContain("Quick-Ignite");
-
-    const snap = db.getSnapshot();
-    const followUps = buildLiveExecutiveFollowUps(snap, { locale: "ar", lens: "inactive" });
-    expect(followUps.some((f) => f.id === "inactive_proj_p_dorm")).toBe(true);
-    const onQuickIgnite = vi.fn(async () => undefined);
-    render(
-      <ExecutiveLiveFollowUps
-        snapshot={snap}
-        locale="ar"
-        onSendPrompt={vi.fn(async () => undefined)}
-        onSaveCustomFollowUps={vi.fn(async () => undefined)}
-        onQuickIgnite={onQuickIgnite}
-      />,
-    );
-    fireEvent.click(screen.getByRole("tab", { name: /خاملة وبلا هدف/ }));
-    fireEvent.click(screen.getByRole("button", { name: "شرارة انطلاق" }));
-    expect(onQuickIgnite).toHaveBeenCalledWith("p_dorm");
-  });
-
-  it("Upgrade 5: VelocityPulseStrip renders 7-day SVG sparkline & KPI pills with Western 0-9 numerals", () => {
-    const snap = emptyBoardSnapshot();
-    snap.projects = [{ projectId: "p1", name: "One", ultimateGoal: "Go", hidden: false } as never];
-    snap.tasks = [
-      { id: "t1", projectId: "p1", title: "Done 1", stage: "done", approvalSource: "gm_executive", ownerKind: "agent", updatedAt: Date.now(), createdAt: Date.now() } as never,
-    ];
-    const vel = computePortfolioVelocity(snap);
-    expect(vel.doneLast24h).toBe(1);
-    expect(vel.autoApprovalPct).toBe(100);
-    const { container } = render(<VelocityPulseStrip snapshot={snap} locale="ar" />);
-    expect(container.querySelector("svg.cc-velocity-svg")).toBeTruthy();
-    expect(container.textContent).not.toMatch(/[٠-٩۰-۹]/);
-  });
 });

@@ -1,3 +1,5 @@
+import { onlySignsApp } from "./owner-gates";
+import { arabic } from "./arabic";
 /**
  * Browser-safe Human-Only Policy evaluator for Cloudroom Command Center.
  * Ensures AI agents never offload AI-doable work (CLI, uploads, backups, HTTP checks,
@@ -15,17 +17,17 @@ export const HUMAN_ONLY_REASONS = [
 export type HumanOnlyReason = (typeof HUMAN_ONLY_REASONS)[number];
 
 export const HUMAN_ONLY_REASON_LABELS_AR: Record<HumanOnlyReason, string> = {
-  physical_device_or_hardware: "جهاز أو عتاد فعلي",
-  personal_login_2fa_captcha: "دخول شخصي / 2FA / CAPTCHA",
-  payment_legal_or_owner_signoff: "دفع / موافقة قانونية / اعتماد نهائي",
-  missing_external_secret_or_permission: "سر أو صلاحية سحابية خارجية مفقودة",
+  physical_device_or_hardware: arabic`جهاز بين يديك`,
+  personal_login_2fa_captcha: arabic`تسجيل دخول بحسابك`,
+  payment_legal_or_owner_signoff: arabic`دفع أو أمر قانوني أو موافقتك`,
+  missing_external_secret_or_permission: arabic`كلمة مرور أو إذن لديك أنت`,
 };
 
 export const HUMAN_ONLY_REASON_LABELS_EN: Record<HumanOnlyReason, string> = {
-  physical_device_or_hardware: "Physical device / hardware",
-  personal_login_2fa_captcha: "Personal login / 2FA / CAPTCHA",
-  payment_legal_or_owner_signoff: "Payment / legal / owner sign-off",
-  missing_external_secret_or_permission: "Missing external secret / permission",
+  physical_device_or_hardware: "A device in your hands",
+  personal_login_2fa_captcha: "Signing in with your account",
+  payment_legal_or_owner_signoff: "A payment, a legal matter or your yes",
+  missing_external_secret_or_permission: "A password or a permission that only you have",
 };
 
 export type HumanPolicyVerdict =
@@ -39,9 +41,21 @@ export type HumanPolicyEvaluation = {
   verdict: HumanPolicyVerdict;
   aiSignals: string[];
   humanSignals: string[];
+  /** In the owner's words. Only what `requireJustification` misses is said to the manager. */
   explanationAr: string;
   explanationEn: string;
 };
+
+/** What a manager hears who wants to give the owner something that he does not have to do himself. */
+export function humanOnlyRefusal({ verdict, aiSignals, humanSignals, explanationEn }: HumanPolicyEvaluation): string {
+  const signals = aiSignals.join(", ");
+  const why = !signals
+    ? explanationEn
+    : humanSignals.length > 0
+      ? `Task mixes a human gate with AI-doable steps (${signals}); split it so AI executes everything it can.`
+      : `AI can achieve this directly without human intervention (${signals}).`;
+  return `HUMAN_ONLY_REJECTED (${verdict}): ${why}`;
+}
 
 const AI_DOABLE_RULES: ReadonlyArray<{ id: string; re: RegExp }> = [
   {
@@ -111,8 +125,9 @@ export function evaluateHumanOnlyClaim(input: {
   requireJustification?: boolean;
 }): HumanPolicyEvaluation {
   const text = `${input.title}\n${input.targetOutcome ?? ""}\n${input.description ?? ""}`;
-  const aiSignals = AI_DOABLE_RULES.filter((r) => r.re.test(text)).map((r) => r.id);
-  const humanSignals = GENUINE_HUMAN_RULES.filter((r) => r.re.test(text)).map((r) => r.id);
+  const signsApp = onlySignsApp(text);
+  const aiSignals = [...AI_DOABLE_RULES.filter((r) => r.re.test(text)).map((r) => r.id), ...(signsApp ? ["app_signing"] : [])];
+  const humanSignals = signsApp ? [] : GENUINE_HUMAN_RULES.filter((r) => r.re.test(text)).map((r) => r.id);
   const justification = (input.humanOnlyJustification ?? "").trim();
 
   if (input.hasAgentSubtasks) {
@@ -122,9 +137,9 @@ export function evaluateHumanOnlyClaim(input: {
       aiSignals,
       humanSignals,
       explanationAr:
-        "هذه المهمة تحتوي مهام فرعية للوكيل الآلي؛ يجب أن تبقى للوكيل (Swarm) مع فصل الخطوة البشرية الحتمية فقط.",
+        arabic`في هذا العمل خطوات للفريق. سلّمه له، وتبقى لك خطوتك وحدها.`,
       explanationEn:
-        "This task contains agent subtasks; keep the task assigned to an agent/Swarm and isolate only the irreducible human-only gate.",
+        "Some steps of this work are for the team. Give it the work, and only your own step stays with you.",
     };
   }
 
@@ -134,8 +149,8 @@ export function evaluateHumanOnlyClaim(input: {
       verdict: "mixed_needs_split",
       aiSignals,
       humanSignals,
-      explanationAr: `المهمة تخلط بين خطوة بشرية وخطوات يستطيع AI تنفيذها (${aiSignals.join(", ")})؛ يجب فصلها لينفذ AI كل ما يمكنه.`,
-      explanationEn: `Task mixes a human gate with AI-doable steps (${aiSignals.join(", ")}); split it so AI executes everything it can.`,
+      explanationAr: arabic`بعض هذا العمل يحتاجك، وبعضه يستطيع الفريق القيام به وحده.`,
+      explanationEn: "Part of this work needs you, and part of it the team can do on its own.",
     };
   }
 
@@ -145,8 +160,8 @@ export function evaluateHumanOnlyClaim(input: {
       verdict: "ai_doable",
       aiSignals,
       humanSignals,
-      explanationAr: `يستطيع AI تنفيذ هذه المهمة مباشرة دون تدخل بشري (${aiSignals.join(", ")}).`,
-      explanationEn: `AI can achieve this directly without human intervention (${aiSignals.join(", ")}).`,
+      explanationAr: arabic`يستطيع الفريق القيام بهذا وحده.`,
+      explanationEn: "The team can do this on its own.",
     };
   }
 
@@ -158,7 +173,7 @@ export function evaluateHumanOnlyClaim(input: {
         aiSignals,
         humanSignals,
         explanationAr:
-          "يجب تحديد humanOnlyReason وكتابة تبرير humanOnlyJustification (15 حرفاً على الأقل) يثبت أن AI لا يستطيع تنفيذ الخطوة.",
+          arabic`يجب تحديد humanOnlyReason وكتابة تبرير humanOnlyJustification (15 حرفاً على الأقل) يثبت أن AI لا يستطيع تنفيذ الخطوة.`,
         explanationEn:
           "Must provide humanOnlyReason and humanOnlyJustification (>= 15 chars) proving AI cannot achieve this step.",
       };
@@ -175,7 +190,7 @@ export function evaluateHumanOnlyClaim(input: {
         aiSignals,
         humanSignals,
         explanationAr:
-          "لا توجد إشارة قاطعة لكون المهمة بشرية فقط؛ قدّم تبريراً ملموساً (>= 25 حرفاً) أو أسندها للوكيل.",
+          arabic`لا توجد إشارة قاطعة لكون المهمة بشرية فقط؛ قدّم تبريراً ملموساً (>= 25 حرفاً) أو أسندها للوكيل.`,
         explanationEn:
           "No clear human-only signal found; provide concrete justification (>= 25 chars) proving why AI cannot run this, or assign to an agent.",
       };
@@ -185,30 +200,19 @@ export function evaluateHumanOnlyClaim(input: {
       verdict: "confirmed_human",
       aiSignals,
       humanSignals,
-      explanationAr: "خطوة بشرية مؤكدة بمبرر موثّق.",
-      explanationEn: "Confirmed human-only step with documented justification.",
+      explanationAr: arabic`هذه خطوة لا يقوم بها غيرك.`,
+      explanationEn: "This is a step that only you can take.",
     };
   }
 
-  if (humanSignals.length > 0 && aiSignals.length === 0) {
+  if ((humanSignals.length > 0 && aiSignals.length === 0) || (input.humanOnlyReason && justification.length >= 15)) {
     return {
       allowed: true,
       verdict: "confirmed_human",
       aiSignals,
       humanSignals,
-      explanationAr: "خطوة بشرية مؤكدة.",
-      explanationEn: "Confirmed human-only step.",
-    };
-  }
-
-  if (input.humanOnlyReason && justification.length >= 15) {
-    return {
-      allowed: true,
-      verdict: "confirmed_human",
-      aiSignals,
-      humanSignals,
-      explanationAr: "خطوة بشرية مؤكدة بمبرر موثّق.",
-      explanationEn: "Confirmed human-only step with documented justification.",
+      explanationAr: arabic`هذه خطوة لا يقوم بها غيرك.`,
+      explanationEn: "This is a step that only you can take.",
     };
   }
 
@@ -218,9 +222,9 @@ export function evaluateHumanOnlyClaim(input: {
     aiSignals,
     humanSignals,
     explanationAr:
-      "لم يُثبت أن هذه الخطوة تتطلب تدخلاً بشرياً حتمياً — يُنصح بتحويلها للوكيل الآلي.",
+      arabic`لم يذكر أحد لماذا تحتاجك هذه الخطوة. قد يستطيع الفريق القيام بها.`,
     explanationEn:
-      "Unverified human-only claim — recommended to hand off to AI.",
+      "Nobody has said why this step needs you. The team may be able to take it.",
   };
 }
 
@@ -311,9 +315,9 @@ export function auditSnapshotHumanItems<
               aiSignals: [...evaluation.aiSignals, "ai_doable_subtask"],
               humanSignals: evaluation.humanSignals,
               explanationAr:
-                "المهمة تضم خطوات فرعية يستطيع AI تنفيذها؛ يجب تحويل المهمة للوكيل مع إبقاء الخطوات الجسدية الحتمية فقط للبشر.",
+                arabic`في هذا العمل خطوات يستطيع الفريق القيام بها. سلّمه له، وتبقى لك خطواتك وحدها.`,
               explanationEn:
-                "Task includes AI-doable subtasks; hand the task to AI while keeping only genuine physical steps human-only.",
+                "The team can take some steps of this work. Give it the work, and only your own steps stay with you.",
             }
           : evaluation;
       taskFindings.push({ task, evaluation: effectiveEval });

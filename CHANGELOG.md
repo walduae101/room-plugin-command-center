@@ -1,5 +1,129 @@
 # Changelog
 
+## 1.1.0 — 2026-12-30
+
+### What is new for you
+
+1. **One calm page.** It shows what needs you, your projects and what was finished. The old tabs and boards are gone.
+2. **One sentence starts a project.** You can also start from a GitHub link or from a folder on your computer.
+3. **Fewer questions.** The team asks you about money, publishing to people, your devices and keys, the law, and the final launch. It decides the rest and tells you.
+4. **What you have settled is not asked again.** A new question is first compared with your answers of the last 7 days in that project.
+5. **You choose between designs by their pictures.** After two hours without an answer the team goes on with the one it recommends.
+6. **Taking back.** You have 8 seconds to undo an answer, an approval or a new project. A change in the settings can be taken back too.
+7. **A finished piece of work shows its result first**, then what changed. You can approve it, ask for changes, or leave it to the manager.
+8. **A new night mode.** Choose the hour and press start. In the morning a report waits for you, and you can take a project back to before the night.
+9. **Settings on one page with four sections.** You set the order of the models with one press.
+10. **Limits you set yourself:** what a project may use in a day and, on Windows, how much of your computer the agents may use.
+11. **Safety points for every project**, also for folders without Git, and a way to restore them.
+12. **Orders and search.** A manager can propose one order that you start with a press, and the search finds projects, work, results and settings in everyday words.
+
+**What changes by itself when you update**
+
+- A new project starts at once and works by itself. The window says so before you press **Start**, and you can change it there. Projects you already have keep their setting.
+- On Windows all agents together may use half of the computer. You can change that under **Share of your computer**.
+- Unless you have saved your own choice, Cloudroom credits are no longer used for work that other models refuse, and the board no longer changes the default provider of Cloudroom.
+
+### ما الجديد لك
+
+<div dir="rtl">
+
+1. **صفحة واحدة هادئة** فيها ما يحتاجك ومشاريعك وما أُنجز. أُزيلت التبويبات واللوحات القديمة.
+2. **جملة واحدة تبدأ مشروعاً.** وتستطيع أن تبدأ أيضاً من رابط GitHub أو من مجلد على جهازك.
+3. **أسئلة أقل.** يسألك الفريق عن المال، والنشر للناس، وأجهزتك ومفاتيحك، والقانون، والإطلاق النهائي. ويقرر الباقي ويخبرك به.
+4. **ما حسمته لا تُسأل عنه من جديد.** يُقارَن كل سؤال جديد أولاً بإجاباتك في ذلك المشروع خلال آخر 7 أيام.
+5. **تختار بين التصاميم من صورها.** إن مرت ساعتان دون إجابة أكمل الفريق بالتصميم الذي يوصي به.
+6. **التراجع.** لديك 8 ثوانٍ لتتراجع عن إجابة أو اعتماد أو مشروع جديد. وتستطيع التراجع أيضاً عن أي تغيير في الإعدادات.
+7. **العمل المنجز يعرض نتيجته أولاً**، ثم ما الذي تغيّر. تعتمده، أو تطلب تعديلاً، أو تترك القرار للمدير.
+8. **وضع ليلي جديد.** اختر الساعة واضغط البدء. ينتظرك تقرير في الصباح، وتستطيع أن تعيد مشروعاً إلى ما قبل الليل.
+9. **الإعدادات في صفحة واحدة بأربعة أقسام.** وترتّب النماذج بضغطة واحدة.
+10. **حدود تضعها أنت:** ما يستهلكه المشروع في اليوم، وعلى Windows كم يستعمل الوكلاء من جهازك.
+11. **نقاط أمان لكل مشروع**، حتى للمجلدات التي لا تستعمل Git، مع طريقة لاسترجاعها.
+12. **الأوامر والبحث.** يستطيع المدير أن يقترح أمراً واحداً تبدؤه بضغطة، ويجد البحث المشاريع والأعمال والنتائج والإعدادات بكلمات عادية.
+
+**ما يتغيّر وحده عند التحديث**
+
+- المشروع الجديد يبدأ فوراً ويعمل وحده. تقول النافذة ذلك قبل أن تضغط **ابدأ**، وتستطيع تغييره من هناك. أما مشاريعك الموجودة فتبقى على إعدادها.
+- على Windows لا يستعمل الوكلاء معاً أكثر من نصف الجهاز. وتستطيع تغيير ذلك في «كم يستهلك فريقك من جهازك».
+- ما لم تحفظ اختيارك بنفسك، لم يعد رصيد Cloudroom يُصرف على ما ترفضه النماذج الأخرى، ولم تعد اللوحة تغيّر المزوّد الافتراضي في Cloudroom.
+
+</div>
+
+### For developers
+
+**Interface**
+
+- `HomePage.tsx`, `ProjectPage.tsx`, `TaskSheet.tsx` and `SettingsPage.tsx` in `src/app` replace the tabs, the studios, the focus deck, the review drawer and the graph of tasks. Their components and `src/shared/portfolio-velocity.ts` are removed.
+- `OwnerCards.tsx` draws every kind of question. `OrderCard.tsx`, `NightSheet.tsx`, `NightReport.tsx`, `NewProject.tsx`, `ModelsSettings.tsx` and `ModelList.tsx` are new.
+- Chats, details and windows open beside the page on a wide screen and over it on a phone. The back gesture and Escape close what was opened last.
+- Pages, windows and lists work with the keyboard, name themselves to screen readers, and stay readable with large letters. Touch targets are 48 px high, and spacing follows 8, 16 and 24 px.
+- The direction of a text follows its language, also for Arabic titles that begin with an English name.
+
+**Questions to the owner**
+
+- `src/shared/owner-gates.ts` is the one place that decides whether a text is about one of the five matters. Each of them is confirmed a second time, whichever button starts it.
+- `src/shared/held-action.ts` and `src/server/held-actions.ts` hold a press for 8 seconds before it is carried out. A held press survives a restart.
+- `src/server/earlier-answers.ts` compares a new question with the owner's earlier answers and fixed rules. Two readings have to name the same answer. The manager then reads `ALREADY_ANSWERED`. The same matter is sent back at most twice, a final launch is always asked, and a yes about money stands only for the work it was given for.
+- `src/server/put-off.ts` keeps matters that the owner looks at later.
+- `src/server/device-request.ts` and `src/server/test-devices.ts`: a locked or missing test device no longer stops work. The agent takes the next device or an emulator and notes what is not yet checked.
+- `src/server/signing-request.ts` sends the question whether an app may be signed back to the manager. A missing or replaced key still reaches the owner.
+- `src/server/proof-of-rights.ts` does the same with questions about rights to pictures, sounds, texts, fonts and names.
+- With full autonomy no agent asks for control of the computer.
+- New tools: `hq_propose_orders`, `hq_answer_permission_request` and `hq_left_over_work`.
+
+**Designs and games**
+
+- `src/server/visible-work.ts` tells a new product, a further page, a limited repair and a review apart, in Arabic and English, and gives each step only the rules it needs.
+- A look is chosen once per project and reaches later pages and the review. `hq_propose_design_options` refuses a second question (`LOOK_IS_SET`, `LOOK_IS_BEING_CHOSEN`) unless `newLookBecause` gives a reason, and refuses one picture for two options (`SAME_PICTURE`) or an option he has seen (`SEEN_BEFORE`).
+- `src/server/game-work.ts` recognises work on a game and gives it to the project's game engineer where there is one.
+- `src/server/evidence-proof.ts` reads from a file itself whether it is a picture, a moving picture, or a recording with or without sound, and whether it is older than the last change. The result is advice for the review and blocks nothing.
+
+**Models and providers**
+
+- `getProviderModelCatalog` reads the models of each provider live, with the efforts each model really supports.
+- `autoModelPlanMode` with `strict_allowlist` keeps routing, the review and the choice of managers to the models of the list. `uncensoredModelPlan` is a separate list for work that other models refuse.
+- `allowCloudCreditsForUncensored` and `syncCloudroomDefaultProvider` are now `false` by default.
+- `src/server/model-order.ts` sorts the list by one of four rules. Projects and single agents can have models of their own.
+- Providers that are blocked or out of quota are skipped when managers and agents start. The review and the planning of goals take the next allowed model after a `429`.
+- `src/server/provider-permissions.ts`: a provider that does not know a permission mode gets the nearest stricter one.
+
+**Orchestration**
+
+- One project has one manager, also when a lookup fails or times out.
+- A step that does not start is retried in place and no longer jumps to `Verify`. A step with a live chat is not started twice.
+- Work that the owner stopped keeps `owner_hold` until he lets it go on himself (`src/server/owner-hold.ts`). Stopping all projects ends every agent.
+- Passing faults of the infrastructure are marked `infra_transient` and no longer count against a provider.
+- `src/server/missed-turns.ts` finds turns whose end nobody handled, for example because the plugin was restarted.
+- Merging never overwrites unsaved edits in the project folder and saves a safety point first. A merge that breaks one of the owner's own checks is taken back. Checks that were only found in the project inform the manager.
+- `src/server/left-over-work.ts` lists branches whose work the main branch does not have. `src/server/reading-copy.ts` moves the folder in which a manager reads to the present state of the project.
+- `src/server/review-rounds.ts` limits all automatic repairs of a task together. After that the task is set aside and tried again later.
+
+**Night, safety points and limits**
+
+- `src/server/overnight-mission.ts` and `src/server/night-settings.ts`: a night changes only what it needs and puts the owner's settings back, unless he has changed them meanwhile.
+- `src/server/safety-copies.ts` keeps points under `refs/command-center/` in a project with Git, and in the plugin's own folder for one without. A point holds at most 50,000 files, 100 MB per file and 500 MB in all.
+- `src/server/machine-limit.ts` limits processor and memory for all agents on Windows. `src/server/resting-agents.ts` ends the sessions of resting agents after 5 minutes once agents use half of the memory they may use.
+- A daily limit that is used up stops a project at its next step or check.
+
+**Speed**
+
+- Windows get a small notice and ask with `getBoardChanges` only for the rows that changed.
+- The regular check reads one list of all chats instead of asking for each chat.
+- The board is read from the database again only after something was written.
+
+**Security and privacy**
+
+- `READ_RPCS` in `src/server/rpc-contract.ts` lists what other plugins may call. Everything that changes, approves, publishes or deletes is refused to them.
+- Commands that change the board for the owner are refused to every chat: `apply-defaults`, `sweep --unblock`, `overnight start` and `overnight stop`.
+- `src/server/redaction.ts` recognises more forms of keys, tokens, cookies and passwords. The errors of all calls are cleaned in one place, together with log lines and tool input.
+- `src/server/command-safety.ts` judges the commands that an agent asks permission for. Only what is known to be harmless passes by itself.
+
+**Repaired**
+
+- The record of what a task ran lists its real commands and files. It was always empty before.
+- Links in older messages of a chat can be previewed again.
+- An answer of the server that does not fit its schema no longer closes the board (`src/server/fit-to-schema.ts`).
+- Text of long questions is not cut where someone decides by it.
+
 ## 1.0.9 — 2026-12-27
 
 - **Authoritative Owner Directives Ledger & Live GM Sync (`src/server/owner-directives.ts`):**

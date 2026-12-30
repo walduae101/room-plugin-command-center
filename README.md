@@ -1,66 +1,193 @@
-# Command Center (`room-plugin-command-center`) `v1.0.9`
+# Command Center
 
-An autonomous Executive GM orchestration board for **Cloudroom** (`>=221.0`, Plugin SDK `>=0.6.65`). Coordinate every project through isolated GM and specialist chats, track honest evidence-backed progress, run Swarm pipelines with DAG dependency locks, and use full host capabilities with bidirectional Live Takeover.
+Command Center is a plugin for Cloudroom. You describe a project in your own words, and a team of AI agents plans it, builds it and shows you the result. You see everything on one page and are asked only when a decision is really yours.
 
-## Highlights
+[العربية](#العربية)
 
-- **Unified Model Controller, Editable Priority & Dual Cloudroom Credits Toggles:** Reads activated/hidden agents and picker order directly from Cloudroom Harness settings (`room.sdk.system.config()`), shows only active agents in exact order, syncs Cloudroom's global `+ New Thread` default provider to the top healthy fallback automatically (returning on recovery), provides a drag-and-drop / accessible reorderable priority list, separates Cloudroom Credits toggles for **Cloud agents** (`false` by default) and **Uncensored agents** (`true` by default), injects live model availability into GMs with `hq_model_controller` mid-work switching, and recovers active workers immediately on provider outage. Includes Antigravity `1P`/`3P` separate quota buckets, multi-account rotation (`accounts.list` / `accounts.use`), active `5`-minute early-reset recovery probes, GM-hired `auto` mode with healthy-first spawn gating, async non-task `failed` auto-rotation, and AI Critic failover.
-- **Safe Declarative Generative UI & Decision Focus Deck:** Task-adaptive interactive cards (`7` archetypes, `12` composable zero-XSS blocks, `Trusted Chrome` protection for critical gates) across all `5` human-interaction surfaces, keyboard triage (`1`/`2`/`3`/`Enter`/`Esc`, `Shift+Ctrl/Cmd+K`, `6.5s` Undo), and live Quota Radar KPI strip.
+## Your first quarter of an hour
 
-- **Executive GM + Per-Project GM + Persistent Agent Chats:** One Golden Executive GM boardroom (with real-time live follow-ups and `1-Click Project Quick-Ignite` for dormant repos) oversees the portfolio while every project has its own isolated GM chat and every specialist seat has its own persistent chat.
-- **Command Palette (`Ctrl+K`), Pre-Flight Doctor & Velocity Sparkline:** Instant fuzzy navigation (`Ctrl+K` / `Cmd+K`), read-only `Pre-Flight` DAG wave & `ownedPaths` conflict forecaster with `1-Click Self-Heal`, pure-SVG `7`-day Velocity Sparkline + Morning Storyboard, and interactive `Before/After` Visual Diff Slider inside the evidence Lightbox.
-- **Project Memory (Brownfield Continuity):** Automatically absorbs achieved work, user preferences, pinned owner rules, architecture notes, and recent Git history into `Project Memory` (with secret redaction and symlink-safe reads).
-- **AI Agent Orchestration (`v2.0` -> `v4.0`):**
-  - **DAG + `ownedPaths` Locks & Merge Train:** Dependency-aware task dispatch, isolated `managed-worktree` execution (with project `hostId`), safe conflict resolution, and pre-rollback dirty-tree protection.
-  - **Deterministic Verification Harness & 2-Stage Critic:** Strict allowlist verification runner with redacted execution receipts (`ExecutionReceipt`) and handoff packets (`HandoffPacket`).
-  - **Loop Guard, Context Hygiene & Playbook:** Detects silent stalls/doom loops, auto-compacts bloated contexts, and injects learned project lessons.
-  - **Adaptive Router & Local Model Fallback:** Health/quota-aware routing with optional local model fallback (`Ollama` / `LM Studio` discovery).
-- **Full Capabilities & Live Takeover (`Capabilities & MCP Hub`):** Discover host permissions, built-in browser, `browser-harness`, `Computer Use`, `MCP` connectors (`OAuth`/custom HTTPS), and persistent `PTY` terminals. Approve pending interactions live (fail-closed with truncation warnings) and hand control back and forth without killing agent tabs or threads.
-- **FinOps Budget, Scheduled QA & Phone Push Alerts:** Daily delta token ledger per project (`task_cost_daily`), soft alerts (`80%`), optional hard auto-pause (`100%`), scheduled QA verification loops, and `Phone Push` relay (urgent events ON by default; milestones OFF).
-- **GitHub Import, Merge Projects & Universal References:** Scan/import GitHub repositories into per-repo folders, merge projects cleanly, and attach docs, PDFs, JSON, links, notes, or local files.
-- **3 Autonomy Modes & 5 Exclusive Owner Gates:** `Supervised`, `Autopilot + Gates`, and `Full Autonomous` — always hard-protecting spend, live public releases, physical hardware/keys/`2FA`, legal decisions, and final launch sign-off.
-- **Bilingual (`EN / AR`) with Western Numerals (`0-9`):** Full English (`LTR`) and Arabic (`RTL`) UI, `Light` / `Dark` WCAG AA contrast, `30` awareness sounds, and interactive chat link preview/recovery.
+1. **Install it.** In Cloudroom Desktop open **Plugins**, click the download icon (**Install plugin from a link**), paste this address and click **Install**:
 
-## Installation
-
-### Direct Install in Cloudroom Desktop (Recommended)
-
-1. Open **Plugins** in Cloudroom Desktop.
-2. Click the download icon (**Install plugin from a link**).
-3. Paste:
    ```text
    https://github.com/walduae101/room-plugin-command-center
    ```
-4. Click **Install**. Cloudroom compiles the plugin locally from source.
 
-### Install via CLI
+   Cloudroom builds the plugin on your computer and asks you to approve it.
+2. **Have one AI account ready.** The agents work with the AI programs that you are signed in to in Cloudroom, for example Codex or Claude Code.
+3. **Open it.** Choose **Command Center** in Cloudroom. A fresh install starts in English. For Arabic, open the gear and change **Language** under **Preferences and alerts**.
+4. **Start a project with one sentence.** Press **New project** and answer "What should your team build?", for example "An online perfume shop that is easy to use on a phone". Press **Start**. The team chooses a name if you give none. You can also paste a GitHub link, choose from your GitHub account, or choose a folder on your computer.
+5. **Answer what the team asks.** The manager of the project makes a plan and gives the work to agents. For something with a screen you are usually shown pictures of a few designs first, and you choose one.
+6. **Look at the result.** Press a finished piece of work to see its pictures, what changed and how it was checked. Then approve it, ask for changes, or leave it to the manager.
+
+Your computer has to stay on and awake, and Cloudroom has to stay open, while the team works.
+
+**Good to know before you start:** a project that you start here works by itself. Its agents run commands and change files on your computer without asking you each time, and the window says so before you press Start. If you want to be asked first, change **When your team asks you** in the settings. Projects that you already have in Cloudroom begin with **Before every task**.
+
+## The page
+
+There is one calm page. From top to bottom it shows:
+
+- One sentence that says what waits for you and what is going on, with a button to stop all projects or resume them.
+- **Needs you**: one card for each question.
+- **Your projects**: what happens in each of them. Pinned projects stay in the order you give them.
+- **Finished recently**: the newest results, with pictures where there are some.
+- A box at the bottom. Write to the manager of all projects there. On the page of a project the box writes to the manager of that project.
+
+A project has a page of its own: what needs you, what happens now, what is being reviewed, what comes next, the team, the results and the goal.
+
+The search button, or `Ctrl+K` (`Cmd+K` on a Mac), finds projects, work, results and settings in everyday words.
+
+You have 8 seconds to take back an answer, an approval, a deletion of work or a new project. Nothing reaches the team before that.
+
+## When the team asks you
+
+With **Only when it must be you**, the team decides everything else itself and tells you. It comes to you for five matters:
+
+- money
+- publishing to people
+- your devices and keys
+- the law
+- the final launch
+
+Before one of these five really happens, you are asked to confirm it once more.
+
+Two things do not come to you. The team signs apps itself with the key that lies on your computer, and asks only if the key is missing or has to be replaced. It also settles by itself whether it may use a picture, sound, text or font. See [Honest limits](#honest-limits).
+
+There is also a choice between designs with pictures. If you do not choose within two hours, the team starts with the one it recommends, and you can still change it. You can switch this choice off with **Show me designs first**.
+
+The team does not ask twice about the same matter. Before a question reaches you, AI compares it with what you have said in this project during the last 7 days and with your fixed rules. If you have settled it, the manager gets your earlier answer instead. There are limits on purpose: a yes to a payment counts only for the work it was given for, the final launch is always asked, and when the comparison is not certain you are asked.
+
+Most cards have other ways to answer: put it off for 2 hours or until tomorrow morning, answer in your own words, ask for the 3 best solutions, or press **I don't understand this** and the manager writes it more clearly.
+
+A manager can also propose one larger order in the chat. Nothing starts until you press **Start the work**.
+
+You can choose three ways of being asked, for all projects or for one: **Only when it must be you**, **For delicate work as well** and **Before every task**.
+
+## Night mode
+
+Press **Night**, choose the hour at which it ends, and press **Start the night**. The team saves a copy of every project first, and then works until that hour. After it your own settings are back, and the work goes on with them. You can choose the projects and keep your phone quiet. Projects that usually ask before every task can join for this one night.
+
+In the morning a card leads to the report: what was finished in each project, what was set aside, and the result of a last check. **Go back to before the night** undoes the night for a project. It shows you first what would go away, and it keeps a copy.
+
+Keep the computer plugged in and awake. If it sleeps, the work stops, and the report says so.
+
+## Settings
+
+The settings are one page with four sections. Each change is saved when you press it and can be taken back.
+
+- **Models**: which model works first (**Strongest first**, **Balanced**, **Free first** or **My own order**), the list of models you allow, Cloudroom credits, quotas and accounts.
+- **Agents and projects**: when your team asks you, designs first or not, how much of your computer the agents may use, and the settings of each project.
+- **Abilities and services**: what the team may use, and connected services.
+- **Preferences and alerts**: alerts on your phone, the morning report, quiet hours, sounds and language.
+
+Below them is **Advanced**, with things you rarely need, such as models for single agents, your taste in designs, and the board as a web page.
+
+A project has its own settings too: models, rules, pictures and files the team goes by, a daily limit, regular checks and safety points.
+
+## Privacy and safety
+
+**What is stored where**
+
+- The board keeps its data in a database on your computer, in Cloudroom's data folder: `<dataDir>/plugins/command-center/data.db`. Pictures and copies that it makes itself lie beside it, outside your project folders.
+- The plugin sends no usage statistics and uses no outside server of its own.
+- The board becomes a web page only if you publish it. You choose whether it is private or open to anyone with the link. Hosting uses your Cloud Credits.
+
+**What goes to AI providers**
+
+- Agents read your goal, your messages and the files they need. That text goes to the provider of the model they work with, under your account and that provider's terms.
+- The board also asks short questions of its own, for example to review work, to name tasks or to compare a question with your earlier answers. They go through Cloudroom to Codex, Claude Code or Antigravity, whichever your model list allows and is available.
+- If you make a list of models, the team uses only the models on it. For work that other models refuse you can choose separate ones.
+
+**Secrets**
+
+- The board hides passwords, keys and tokens that it recognises before it stores or shows text, and it does not show or copy known secret files such as `.env` or key files. It works by patterns, so it can miss a secret in an unusual form. The agents themselves work in your project folder and can read what lies there. Keep secrets out of it where you can.
+
+**Safety points**
+
+- Command Center saves the state of a project before big steps, such as the first start, a night, or new work that goes into the project. You can also save one by hand and restore one from the settings of the project.
+- In a project with Git, safety points are kept in the project's own repository, outside your branches. For a folder without Git, a private copy is kept in the plugin's data folder.
+- With Git, each agent normally works in a copy of its own, and accepted work is then added to the project.
+- Secret files, locked files, files over 100 MB and whatever goes beyond 500 MB in all are left out of a safety point. It is no replacement for a backup of your own.
+
+**Your computer**
+
+- On Windows you can limit how much of the processor and memory all agents together may use. It starts at 50%, and you can change it or switch it off under **Share of your computer**. Android emulators and Gradle or Kotlin build services that run on by themselves count as well, also when you started them. At the memory limit new work waits, and running work goes on.
+- A daily limit for a project stops its work for that day when it is used up, or only tells you, as you choose. There is no limit until you set one.
+
+## Requirements
+
+- Cloudroom 221 or newer (plugin SDK 0.6.65 or newer).
+- At least one AI provider that you are signed in to in Cloudroom.
+- Git, for separate copies for each agent, for safety points and for projects from GitHub.
+- The GitHub program `gh`, signed in, only for **Choose from your GitHub account**.
+
+## Install, update and remove from the command line
 
 ```sh
 room-cli plugin install https://github.com/walduae101/room-plugin-command-center --yes
 ```
 
-Track `v1.x` releases:
+To follow the 1.x versions:
 
 ```sh
 room-cli plugin install git:https://github.com/walduae101/room-plugin-command-center.git@semver:^1.0.0 --yes
 ```
 
-### Local Development Install
+To update, press **Update now** when the board says **Update ready**, or run:
+
+```sh
+room-cli plugin update command-center
+```
+
+With the desktop app you still approve an install or an update in the app.
+
+To remove it:
+
+```sh
+room-cli plugin remove command-center
+```
+
+On Windows, first set **Share of your computer** to **No limit** and wait a minute. Otherwise programs that are already limited stay so until they end. Removing also deletes the plugin's settings in Cloudroom. Your project folders stay where they are. If you want to keep the history of the board, or the safety points of folders without Git, copy `<dataDir>/plugins/command-center` first.
+
+## Honest limits
+
+- The agents use your own AI plans, quotas and credits. Large projects and nights use a lot of them. Cloudroom credits are not used for this work unless you allow it under **Models**.
+- AI agents make mistakes. Checks and an automatic review find many of them, not all.
+- The team does not ask you about rights to pictures, music, texts, fonts or names. It assumes that the material of a project is yours, notes where it comes from, and replaces what turns out to belong to somebody else. Check the rights yourself before you publish.
+- The limit for processor and memory works on Windows only, on computers with up to 64 logical processors.
+- The board has not been tested on iPhone or in Safari.
+- A project folder with more than 50,000 files gets no safety point. In a project with Git only files that are new or changed since the last commit count. The work goes on without one, and the project says so.
+- This is a community plugin. Cloudroom has not reviewed it.
+
+## For developers
+
+### Build and test
 
 ```sh
 npm install
+npm run typecheck
+npm test
 npm run build
+```
+
+`npm run dev` rebuilds and reloads the plugin after every change. To install your own copy:
+
+```sh
 room-cli plugin install path:/absolute/path/to/room-plugin-command-center --yes
 ```
 
-## Switching Language (English / Arabic)
+### Where things are
 
-Fresh installs start in **English (`LTR`)** and switch instantly between English and Arabic (`RTL` with Western `0-9` numerals) with no restart required:
+- `server.ts` registers the tools, calls, routes and commands. The logic behind them is in `src/server`.
+- `app.tsx` is the frame of the interface. The pages and cards are in `src/app`.
+- `src/shared` holds what both sides use, such as the data model and the rules in `owner-gates.ts` that decide what is asked.
+- `tests` holds the tests (Vitest).
 
-1. **More menu (`⋯`):** Click **`Switch to English`** / **`التبديل للعربية`**.
-2. **Settings tab:** Choose **`English (LTR)`** or **`العربية (RTL)`** under **Interface language**.
+### Tools for agents
 
-## CLI Reference
+The plugin gives the agents 33 tools whose names begin with `hq_`, for example `hq_create_task`, `hq_ask_owner_decision`, `hq_propose_design_options`, `hq_propose_orders` and `hq_worker_submit_evidence`. Each one checks the role and the project of the agent that calls it.
+
+### Commands
 
 ```sh
 room-cli command-center status
@@ -73,33 +200,198 @@ room-cli command-center audit-human [projectId]
 room-cli command-center defaults
 room-cli command-center apply-defaults --file ./defaults.json
 room-cli command-center sweep [--unblock <projectId>]
+room-cli command-center overnight <status|start|stop|handover>
 ```
 
-## Security & Data Storage
+Every command works in a terminal that does not belong to a chat. A chat, and a terminal you open inside it, reads only its own project, with `status`, `portfolio`, `tasks`, `agents`, `decisions` and `audit-human`. The Executive GM's chat reads everything and may run `sweep` and `overnight handover`. No chat can run `apply-defaults`, `sweep --unblock`, `overnight start` or `overnight stop`. The activity log records each change made here with its caller.
 
-- All board state lives locally in SQLite (`<dataDir>/plugins/command-center/data.db`), and browser captures are stored outside user Git repositories (`<dataDir>/plugins/command-center/browser-evidence/`).
-- No telemetry or third-party cloud endpoints are embedded in this plugin.
-- HTTP media/report/icon routes enforce `{ auth: "local" }`, `realpath` root containment, sensitive-file blocking (`.env`, `.ssh`, `.aws`, `.npmrc`, `*.pem`, `*.key`, `*.sqlite*`, etc.), UNC blocking, `SVG` namespace sanitization, and `Content-Security-Policy: sandbox; default-src 'none'`.
-- Agent tool handlers enforce caller role and project scope (`fail-closed`) and block public `*.cloudroom.page` publishing without explicit owner confirmation.
+### Security notes
 
-## Development & Verification
+- The routes for pictures, reports and icons accept local calls only. They stay inside allowed folders, refuse known secret files and network paths, and serve reports in a sandbox without outside content.
+- Other plugins may only read the board. Calls that approve, answer, publish, delete or change something are refused to them.
+- Cloudroom does not tell a plugin whether your window or an agent's shell made a local call. Approvals, and actions that go public or cannot be undone, are therefore recorded as made "through a local call".
 
-```sh
-npm run typecheck
-npm test
-npm run build
-```
+Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [GitHub issues](https://github.com/walduae101/room-plugin-command-center/issues).
 
 ---
 
-## البدء السريع (العربية)
+## العربية
 
-لوحة قيادة تنفيذية متكاملة لـ **Cloudroom** تنسّق جميع مشاريعك عبر مدير عام تنفيذي واحد (`Executive GM`) مع محادثة مستقلة لكل مدير مشروع ولكل وكيل، وتضم **Smart AI Harness** مع تعدد الحسابات وموازنة الحصص تلقائيًا (`conserve` / `balanced` / `redeem_surplus`)، وواجهة **Generative UI** التفاعلية الآمنة مع **Decision Focus Deck** (`Shift+Ctrl/Cmd+K` وتراجع `6.5s`)، ومحرك تنسيق `v4.0` يشمل `DAG` و`Merge Train` و`Verification Harness` و`Live Takeover` و`Capabilities & MCP Hub` و`FinOps` وإشعارات الجوال (`Phone Push`).
+<div dir="rtl">
 
-- **التثبيت المباشر من Cloudroom Desktop:** افتح **Plugins** ثم أيقونة التحميل (**Install plugin from a link**)، والصق الرابط `https://github.com/walduae101/room-plugin-command-center` واضغط **Install**.
-- **التثبيت عبر CLI:** `room-cli plugin install https://github.com/walduae101/room-plugin-command-center --yes` (أو متابعة إصدارات `v1.x`: `room-cli plugin install git:https://github.com/walduae101/room-plugin-command-center.git@semver:^1.0.0 --yes`).
-- **تبديل اللغة الفوري (`EN / AR`):** عبر قائمة **`⋯`** (**`التبديل للعربية`** / **`Switch to English`**) أو من تبويب **الإعدادات -> لغة الواجهة**، بدعم كامل لـ `RTL` وأرقام غربية `0-9` فقط وتباين `WCAG AA` في الوضعين الفاتح والداكن.
-- **الحوكمة والأمان:** `3` أوضاع استقلالية مع حماية صلبة لبوابات المالك الـ `5`، وعزل لقطات المتصفح خارج مستودع `Git`، وحجب شامل للأسرار والمسارات الحساسة وروابط `UNC`.
+مركز القيادة (Command Center) إضافة لبرنامج Cloudroom. تصف مشروعك بكلماتك، فيخطط له فريق من وكلاء الذكاء الاصطناعي ويبنيه ويعرض عليك النتيجة. ترى كل شيء في صفحة واحدة، ولا تُسأل إلا حين يكون القرار لك أنت.
+
+### أول ربع ساعة
+
+1. **ثبّتها.** في Cloudroom Desktop افتح **Plugins**، ثم اضغط أيقونة التنزيل (**Install plugin from a link**)، والصق هذا العنوان واضغط **Install**:
+
+   ```text
+   https://github.com/walduae101/room-plugin-command-center
+   ```
+
+   يبني Cloudroom الإضافة على جهازك ويطلب موافقتك عليها.
+2. **جهّز حساباً واحداً للذكاء الاصطناعي.** يعمل الوكلاء ببرامج الذكاء الاصطناعي التي سجّلت الدخول إليها في Cloudroom، مثل Codex أو Claude Code.
+3. **افتحها.** اختر **Command Center** في Cloudroom. تبدأ الإضافة بالإنجليزية بعد التثبيت. للعربية افتح الترس وغيّر **Language** تحت **Preferences and alerts**.
+4. **ابدأ مشروعاً بجملة واحدة.** اضغط **مشروع جديد** وأجب عن سؤال «ماذا تريد أن يبني فريقك؟»، مثل: «متجر عطور على الإنترنت، سهل على الهاتف». ثم اضغط **ابدأ**. إن لم تكتب اسماً اختاره الفريق. وتستطيع أيضاً أن تلصق رابط GitHub، أو تختار من حسابك في GitHub، أو تختار مجلداً من جهازك.
+5. **أجب عما يسألك عنه الفريق.** يضع مدير المشروع خطة ويوزع العمل على الوكلاء. إن كان للعمل شاشة، تُعرض عليك غالباً صور عدة تصاميم أولاً لتختار واحداً.
+6. **انظر إلى النتيجة.** اضغط العمل المنجز لترى صوره وما الذي تغيّر وكيف فُحص. ثم اعتمده، أو اطلب تعديلاً، أو اترك القرار للمدير.
+
+يجب أن يبقى جهازك يعمل ولا ينام، وأن يبقى Cloudroom مفتوحاً، ما دام الفريق يعمل.
+
+**اعرف هذا قبل أن تبدأ:** المشروع الذي تبدؤه هنا يعمل وحده. ينفّذ وكلاؤه الأوامر ويغيّرون الملفات على جهازك دون أن يسألوك كل مرة، وتقول النافذة ذلك قبل أن تضغط «ابدأ». إن أردت أن تُسأل أولاً فغيّر **متى يسألك الفريق** في الإعدادات. أما المشاريع الموجودة عندك في Cloudroom من قبل فتبدأ بخيار **قبل كل عمل**.
+
+### الصفحة
+
+هناك صفحة واحدة هادئة. ترى فيها من الأعلى إلى الأسفل:
+
+- جملة واحدة تقول ما الذي ينتظرك وما الذي يجري، ومعها زر يوقف كل المشاريع أو يستأنفها.
+- **يحتاجك**: بطاقة لكل سؤال.
+- **مشاريعك**: ما يجري في كل منها. المشاريع المثبتة تبقى بالترتيب الذي تختاره.
+- **أُنجز مؤخراً**: أحدث النتائج، ومعها صورها إن وُجدت.
+- مربع كتابة في الأسفل تكتب فيه إلى مدير كل المشاريع. وفي صفحة المشروع يصل ما تكتبه إلى مدير ذلك المشروع.
+
+ولكل مشروع صفحته: ما يحتاجك، وما يعمل الآن، وما هو قيد المراجعة، وما يأتي بعده، والفريق، والنتائج، والهدف.
+
+زر البحث أو `Ctrl+K` (وعلى أجهزة Mac `Cmd+K`) يجد المشاريع والأعمال والنتائج والإعدادات بكلمات عادية.
+
+لديك 8 ثوانٍ لتتراجع عن إجابة أو اعتماد أو حذف عمل أو مشروع جديد. لا يصل شيء إلى الفريق قبل ذلك.
+
+### متى يسألك الفريق
+
+مع خيار **عند الضرورة فقط** يقرر الفريق كل ما عدا ذلك بنفسه ويخبرك. ويرجع إليك في خمسة أمور:
+
+- المال
+- النشر للناس
+- أجهزتك ومفاتيحك
+- القانون
+- الإطلاق النهائي
+
+وقبل أن يحدث أحد هذه الأمور فعلاً نطلب منك تأكيده مرة ثانية.
+
+وهناك أمران لا يصلان إليك. يوقّع الفريق التطبيقات بنفسه بالمفتاح الموجود على جهازك، ولا يسألك إلا إذا كان المفتاح مفقوداً أو يجب استبداله. ويقرر بنفسه أيضاً هل يجوز له استعمال صورة أو صوت أو نص أو خط. انظر [حدود يجب أن تعرفها](#حدود-يجب-أن-تعرفها).
+
+ويُعرض عليك أيضاً الاختيار بين تصاميم بالصور. إن لم تختر خلال ساعتين بدأ الفريق بالتصميم الذي يوصي به، وتستطيع تغييره بعد ذلك. ويمكنك إيقاف هذا الاختيار من **أرني التصاميم قبل بنائها**.
+
+لا يسألك الفريق مرتين عن الأمر نفسه. قبل أن يصل إليك سؤال، يقارنه الذكاء الاصطناعي بما قلته في هذا المشروع خلال آخر 7 أيام وبقواعدك الثابتة. فإن كنت قد حسمته وصلت إجابتك السابقة إلى المدير بدل السؤال. ولهذا حدود مقصودة: موافقتك على دفع مبلغ تسري على العمل الذي أُعطيت له فقط، والإطلاق النهائي نسألك عنه دائماً، وإن لم تكن المقارنة مؤكدة سألناك.
+
+في معظم البطاقات طرق أخرى للرد: أجّلها ساعتين أو إلى صباح الغد، أو أجب بكلماتك، أو اطلب أفضل 3 حلول، أو اضغط **لم أفهم السؤال** فيكتبه المدير بوضوح أكبر.
+
+وقد يقترح عليك المدير في المحادثة أمراً واحداً كبيراً. لا يبدأ شيء حتى تضغط **ابدأ التنفيذ**.
+
+أمامك ثلاثة خيارات، لكل المشاريع أو لمشروع واحد: **عند الضرورة فقط**، **وعند الأعمال الحساسة أيضاً**، **قبل كل عمل**.
+
+### الوضع الليلي
+
+اضغط **الليل**، واختر الساعة التي ينتهي فيها، ثم اضغط **ابدأ الليل**. يحفظ الفريق نسخة من كل مشروع أولاً، ثم يعمل حتى تلك الساعة. بعدها تعود إعداداتك كما كانت ويستمر العمل بها. تستطيع أن تختار المشاريع وأن تُبقي هاتفك صامتاً. والمشاريع التي تسألك عادة قبل كل عمل تستطيع أن تنضم لهذه الليلة وحدها.
+
+في الصباح تقودك بطاقة إلى التقرير: ما أُنجز في كل مشروع، وما تُرك جانباً، ونتيجة فحص أخير. وزر **ارجع إلى ما قبل الليل** يلغي ما حدث في الليل لمشروع. يعرض لك أولاً ما الذي سيزول، ويحتفظ بنسخة.
+
+أبقِ الجهاز موصولاً بالكهرباء ولا تدعه ينام. إن نام توقف العمل، ويذكر التقرير ذلك.
+
+### الإعدادات
+
+الإعدادات صفحة واحدة فيها أربعة أقسام. يُحفظ كل تغيير بمجرد الضغط، وتستطيع التراجع عنه.
+
+- **النماذج**: أي نموذج يعمل أولاً (**الأقوى أولاً** أو **المتوازن** أو **المجاني أولاً** أو **ترتيبي**)، وقائمة النماذج التي تسمح بها، ورصيد Cloudroom، والحصص والحسابات.
+- **الوكلاء والمشاريع**: متى يسألك الفريق، وهل تُعرض عليك التصاميم أولاً، وكم يستعمل الوكلاء من جهازك، وإعدادات كل مشروع.
+- **القدرات والخدمات**: ما يُسمح للفريق باستعماله، والخدمات المتصلة.
+- **التفضيلات والتنبيهات**: تنبيهات الهاتف، وتقرير الصباح، وساعات الهدوء، والأصوات، واللغة.
+
+وتحتها **متقدم**، وفيه ما تحتاجه نادراً، مثل نماذج لوكيل بعينه، وذوقك في التصاميم، واللوحة كصفحة ويب.
+
+ولكل مشروع إعداداته أيضاً: النماذج، والقواعد، والصور والملفات التي يهتدي بها الفريق، وحد يومي، وفحص دوري، ونقاط الأمان.
+
+### الخصوصية والأمان
+
+**ما الذي يُحفظ وأين**
+
+- تحفظ اللوحة بياناتها في قاعدة بيانات على جهازك داخل مجلد بيانات Cloudroom: `<dataDir>/plugins/command-center/data.db`. والصور والنسخ التي تصنعها بنفسها تبقى بجانبها خارج مجلدات مشاريعك.
+- لا ترسل الإضافة إحصاءات استعمال، ولا تستعمل خادماً خارجياً خاصاً بها.
+- لا تصبح اللوحة صفحة ويب إلا إذا نشرتها أنت. وتختار هل تكون خاصة أم مفتوحة لكل من لديه الرابط. تستهلك الاستضافة من رصيد Cloud Credits لديك.
+
+**ما الذي يصل إلى مزوّدي الذكاء الاصطناعي**
+
+- يقرأ الوكلاء هدفك ورسائلك والملفات التي يحتاجونها. يصل هذا النص إلى مزوّد النموذج الذي يعملون به، بحسابك أنت وبشروط ذلك المزوّد.
+- وتطرح اللوحة أسئلة قصيرة من عندها، مثلاً لمراجعة عمل أو تسمية الأعمال أو مقارنة سؤال بإجاباتك السابقة. تمر هذه الأسئلة عبر Cloudroom إلى Codex أو Claude Code أو Antigravity، بحسب ما تسمح به قائمتك وما هو متاح.
+- إن وضعت قائمة نماذج فلا يستعمل الفريق غير ما فيها. ولما ترفضه النماذج الأخرى تستطيع أن تختار نماذج منفصلة.
+
+**الأسرار**
+
+- تُخفي اللوحة كلمات المرور والمفاتيح والرموز التي تتعرف عليها قبل أن تحفظ النص أو تعرضه، ولا تعرض ملفات الأسرار المعروفة مثل `.env` أو ملفات المفاتيح ولا تنسخها. تعتمد في ذلك على أنماط، فقد يفوتها سر مكتوب بشكل غير مألوف. أما الوكلاء أنفسهم فيعملون في مجلد مشروعك ويستطيعون قراءة ما فيه. فأبقِ الأسرار خارجه ما استطعت.
+
+**نقاط الأمان**
+
+- يحفظ Command Center حالة المشروع قبل الخطوات الكبيرة، مثل البدء الأول، أو الليل، أو دخول عمل جديد إلى المشروع. وتستطيع أن تحفظ نقطة بنفسك وأن تسترجع نقطة من إعدادات المشروع.
+- في المشروع الذي يستعمل Git تُحفظ النقاط في مستودع المشروع نفسه خارج فروعك. وللمجلد الذي لا يستعمل Git تُحفظ نسخة خاصة في مجلد بيانات الإضافة.
+- مع Git يعمل كل وكيل عادة في نسخة خاصة به، ثم يُضاف العمل المقبول إلى المشروع.
+- لا تشمل نقطة الأمان ملفات الأسرار، ولا الملفات المقفلة، ولا الملفات التي تزيد على 100 MB، ولا ما يتجاوز 500 MB في المجموع. وهي لا تغنيك عن نسخة احتياطية من عندك.
+
+**جهازك**
+
+- على Windows تستطيع أن تحدد كم يستعمل كل الوكلاء معاً من المعالج والذاكرة. يبدأ الحد عند 50%، وتستطيع تغييره أو إلغاءه في «كم يستهلك فريقك من جهازك». ويشمل أيضاً محاكيات Android وخدمات البناء Gradle وKotlin التي تبقى تعمل وحدها، حتى إن شغّلتها أنت. إن بلغت الذاكرة الحد انتظر العمل الجديد واستمر العمل الجاري.
+- الحد اليومي للمشروع يوقف عمله لذلك اليوم عند بلوغه، أو يخبرك فقط، كما تختار. ولا حد إلى أن تضعه أنت.
+
+### المتطلبات
+
+- Cloudroom 221 أو أحدث (و Plugin SDK 0.6.65 أو أحدث).
+- مزوّد واحد على الأقل للذكاء الاصطناعي سجّلت الدخول إليه في Cloudroom.
+- برنامج Git، للنسخ المنفصلة لكل وكيل ولنقاط الأمان وللمشاريع من GitHub.
+- برنامج GitHub `gh` مع تسجيل الدخول، فقط لخيار **اختر من حسابك في GitHub**.
+
+### التثبيت والتحديث والإزالة من سطر الأوامر
+
+```sh
+room-cli plugin install https://github.com/walduae101/room-plugin-command-center --yes
+```
+
+لمتابعة إصدارات 1.x:
+
+```sh
+room-cli plugin install git:https://github.com/walduae101/room-plugin-command-center.git@semver:^1.0.0 --yes
+```
+
+للتحديث اضغط **تحديث الآن** حين تقول اللوحة **يتوفر تحديث**، أو نفّذ:
+
+```sh
+room-cli plugin update command-center
+```
+
+مع تطبيق سطح المكتب تبقى الموافقة على التثبيت أو التحديث لك داخل التطبيق.
+
+للإزالة:
+
+```sh
+room-cli plugin remove command-center
+```
+
+على Windows اجعل «كم يستهلك فريقك من جهازك» على **بلا حد** أولاً وانتظر دقيقة، وإلا بقي الحد على البرامج العاملة حتى تنتهي. وتحذف الإزالة أيضاً إعدادات الإضافة في Cloudroom. وتبقى مجلدات مشاريعك في مكانها. إن أردت الاحتفاظ بسجل اللوحة، أو بنقاط الأمان للمجلدات التي لا تستعمل Git، فانسخ `<dataDir>/plugins/command-center` أولاً.
+
+### حدود يجب أن تعرفها
+
+- يستعمل الوكلاء اشتراكاتك وحصصك ورصيدك أنت في خدمات الذكاء الاصطناعي. المشاريع الكبيرة والليالي تستهلك منها كثيراً. لا يُصرف رصيد Cloudroom على هذه الأعمال إلا إذا سمحت بذلك تحت **النماذج**.
+- وكلاء الذكاء الاصطناعي يخطئون. الفحوص والمراجعة التلقائية تكشف كثيراً من الأخطاء، لا كلها.
+- لا يسألك الفريق عن حقوق الصور والموسيقى والنصوص والخطوط والأسماء. يفترض أن مواد المشروع لك، ويدوّن مصدرها، ويستبدل ما يتبيّن أنه لغيرك. فتأكد من الحقوق بنفسك قبل أن تنشر.
+- حد المعالج والذاكرة يعمل على Windows فقط، وعلى أجهزة فيها حتى 64 معالجاً منطقياً.
+- لم تُجرَّب اللوحة على iPhone ولا في Safari.
+- المشروع الذي يزيد مجلده على 50,000 ملف لا تُحفظ له نقطة أمان. وفي المشروع الذي يستعمل Git تُحسب فقط الملفات الجديدة أو المتغيرة منذ آخر commit. يستمر العمل دون نقطة، ويظهر ذلك في صفحة المشروع.
+- هذه إضافة من المجتمع، ولم يراجعها Cloudroom.
+
+### للمطورين
+
+- أوامر البناء والاختبار: `npm install` ثم `npm run typecheck` و`npm test` و`npm run build`. والأمر `npm run dev` يعيد البناء والتحميل بعد كل تغيير.
+- لتثبيت نسختك أنت:
+
+  ```sh
+  room-cli plugin install path:/absolute/path/to/room-plugin-command-center --yes
+  ```
+
+- يسجّل `server.ts` الأدوات والاستدعاءات والأوامر، ومنطقها في `src/server`. وفي `app.tsx` إطار الواجهة، وصفحاتها وبطاقاتها في `src/app`. وفي `src/shared` ما يستعمله الطرفان، ومنه القواعد في `owner-gates.ts` التي تحدد ما تُسأل عنه.
+- تعطي الإضافة الوكلاء 33 أداة تبدأ أسماؤها بـ `hq_`. تتحقق كل أداة من دور الوكيل الذي يستدعيها ومن مشروعه.
+- أوامر `room-cli command-center` ومن يحق له كل أمر منها مذكورة في القسم الإنجليزي تحت [Commands](#commands)، وملاحظات الأمان تحت [Security notes](#security-notes).
+
+التغييرات في [CHANGELOG.md](CHANGELOG.md). للمشكلات والأسئلة: [GitHub issues](https://github.com/walduae101/room-plugin-command-center/issues).
+
+</div>
 
 ## License
 

@@ -38,11 +38,8 @@ import { redactSensitiveText } from "../src/server/redaction";
 import { dispatchTaskStep, handleThreadEvent } from "../src/server/orchestrator";
 import { runWatchdogSweep } from "../src/server/watchdog";
 import { requestAgentTakeoverHandoff } from "../src/server/takeover";
-import { LiveTakeoverTray } from "../src/app/LiveTakeoverTray";
-import { DeskMonitor } from "../src/app/DeskMonitor";
-import { ScorecardPanel } from "../src/app/ScorecardPanel";
-import { CapabilitiesHub } from "../src/app/CapabilitiesHub";
-import { DEFAULT_PHONE_PUSH_SETTINGS } from "../src/shared/model";
+import { DailyBudget } from "../src/app/DailyBudget";
+import { applySnapshot, resetUiStateForTest } from "../src/app/store";
 
 describe("Pre-Release Deep Sweep Hardening (v1.0.4)", () => {
   const tempDirs: string[] = [];
@@ -50,6 +47,7 @@ describe("Pre-Release Deep Sweep Hardening (v1.0.4)", () => {
   afterEach(() => {
     clearInteractionBridgeState();
     resetCapabilityCacheForTest();
+    resetUiStateForTest();
     while (tempDirs.length > 0) {
       fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
     }
@@ -169,7 +167,7 @@ describe("Pre-Release Deep Sweep Hardening (v1.0.4)", () => {
     await revealOrReleaseTaskBrowser(room, db, { taskId: task.id, tabId: "tab_1", releaseLease: true });
     expect(releaseControl).toHaveBeenCalledWith(expect.objectContaining({ leaseId: "lease_ctrl_99" }));
 
-    const cap = await captureTaskBrowserEvidence(room, db, { taskId: task.id, tabId: "tab_1" });
+    const cap = await captureTaskBrowserEvidence(room, db, { taskId: task.id });
     expect(cap.ok).toBe(true);
     expect(cap.filePath!.startsWith(path.resolve(repoDir))).toBe(false);
     expect(cap.filePath!.startsWith(path.resolve(resolveBrowserEvidenceRoot(db)))).toBe(true);
@@ -294,7 +292,7 @@ describe("Pre-Release Deep Sweep Hardening (v1.0.4)", () => {
     expect(ssrf.ok).toBe(false);
   });
 
-  it("P1 FinOps & UI: tracks UTC daily deltas without inflation, isolates project cost, renders LiveTakeoverTray & user_question options", async () => {
+  it("P1 FinOps & UI: tracks daily deltas without inflation, and tells beside the daily limit what this project used, not what all of them did", async () => {
     const db = makeDb();
     db.syncProjects([{ id: "proj_beta", name: "Beta" }]);
     db.updateProjectProfile({
@@ -302,8 +300,8 @@ describe("Pre-Release Deep Sweep Hardening (v1.0.4)", () => {
       budgetPolicy: { dailyTokenLimit: 100_000, softAlertPct: 80, hardPauseOnCap: false },
     });
 
-    const day1 = Date.UTC(2026, 11, 25, 12, 0, 0);
-    const day2 = Date.UTC(2026, 11, 26, 1, 0, 0);
+    const day1 = new Date(2026, 11, 25, 12).getTime();
+    const day2 = new Date(2026, 11, 26, 1).getTime();
     db.upsertThreadTokenUsage({
       projectId: "proj_atlas",
       threadId: "th_cost_a",
@@ -328,83 +326,19 @@ describe("Pre-Release Deep Sweep Hardening (v1.0.4)", () => {
 
     const atlasDay2 = db.getCostSummary("proj_atlas", day2);
     expect(atlasDay2.totalTokens).toBe(95_000);
-    expect(atlasDay2.todayTokens).toBe(5_000); // Delta only — no midnight UTC inflation!
+    expect(atlasDay2.todayTokens).toBe(5_000); // Delta only — no midnight inflation!
 
     const snap = db.getSnapshot();
-    snap.pendingInteractions = [
-      {
-        id: "int_q_1",
-        threadId: "th_gm_1",
-        taskId: null,
-        projectId: null,
-        taskTitle: null,
-        category: "user_question",
-        pluginId: null,
-        rendererId: null,
-        title: "اختر وضع التشغيل",
-        detail: "",
-        availableDecisions: [],
-        questions: [
-          {
-            id: "q1",
-            prompt: "أي بيئة تريد البدء بها؟",
-            allowFreeText: true,
-            multiSelect: false,
-            options: [
-              { id: "opt_local", label: "محلي (Local)" },
-              { id: "opt_staging", label: "تجريبي (Staging)" },
-            ],
-          },
-        ],
-        createdAt: Date.now(),
-        expiresAt: null,
-      },
-    ];
+    applySnapshot(snap);
 
-    const desk = renderSlot(
-      { component: DeskMonitor },
-      { snapshot: snap, selectedProject: null, locale: "ar", onInspectTask: () => undefined },
-      {
-        pluginId: "command-center",
-        rpc: {
-          getLiveDeskSnapshot: () => ({
-            activeSwarms: [],
-            providerHealth: [],
-            latestBrief: null,
-            lastWatchdogRunAt: null,
-          }),
-        },
-      },
-    );
-    expect(desk.container.textContent).toContain("اختر وضع التشغيل");
-    expect(desk.container.textContent).toContain("محلي (Local)");
-    expect(desk.container.textContent).toContain("تجريبي (Staging)");
-    desk.lifecycle.unmount();
-
-    const atlasScore = renderSlot(
-      { component: ScorecardPanel },
-      { snapshot: snap, selectedProject: snap.projects.find((p) => p.projectId === "proj_atlas")!, locale: "ar" },
-      { pluginId: "command-center" },
-    );
-    // Must show Atlas's own 95.0K total, NOT global 245.0K!
-    expect(atlasScore.container.textContent).toContain("95.0K");
-    expect(atlasScore.container.textContent).not.toContain("245.0K");
-    atlasScore.lifecycle.unmount();
-
-    // CapabilitiesHub saving "0" daily token limit sends null (unlimited), never 1000.
+    // "0" as the daily limit of a project sends null (unlimited), never 1000.
     const savedBudgets: unknown[] = [];
     const hub = renderSlot(
-      { component: CapabilitiesHub },
-      {
-        project: snap.projects.find((p) => p.projectId === "proj_atlas")!,
-        capabilities: null,
-        phonePushSettings: DEFAULT_PHONE_PUSH_SETTINGS,
-        locale: "ar",
-      },
+      { component: DailyBudget },
+      { project: snap.projects.find((p) => p.projectId === "proj_atlas")!, locale: "ar" },
       {
         pluginId: "command-center",
         rpc: {
-          getCapabilitiesAndPolicies: () => ({ capabilities: null, snapshot: snap }),
           updateProjectBudgetPolicy: (input: unknown) => {
             savedBudgets.push(input);
             return { snapshot: snap };
@@ -412,45 +346,15 @@ describe("Pre-Release Deep Sweep Hardening (v1.0.4)", () => {
         },
       },
     );
-    const numInput = hub.getByLabelText(/حد الرموز اليومي/) as HTMLInputElement;
+    // What Atlas uses itself, not what all projects do.
+    expect(hub.container.textContent).toContain("استهلك هذا المشروع اليوم 0، وفي يومه المعتاد 47.5 ألف.");
+    expect(hub.container.textContent).not.toContain("245");
+    const numInput = hub.getByRole("textbox", { name: /^أو رقم تكتبه/ });
     fireEvent.change(numInput, { target: { value: "0" } });
-    fireEvent.click(hub.getByRole("button", { name: "حفظ السياسة" }));
+    fireEvent.blur(numInput);
     await waitFor(() => expect(savedBudgets.length).toBe(1));
     expect((savedBudgets[0] as { budgetPolicy: { dailyTokenLimit: number | null } }).budgetPolicy.dailyTokenLimit).toBeNull();
     hub.lifecycle.unmount();
-
-    // LiveTakeoverTray hides 1-click Approve when commandTruncated is true.
-    const tray = renderSlot(
-      { component: LiveTakeoverTray },
-      {
-        pendingInteractions: [
-          {
-            id: "int_trunc",
-            threadId: "th_1",
-            taskId: null,
-            projectId: "proj_atlas",
-            taskTitle: "Build",
-            category: "provider_approval",
-            pluginId: null,
-            rendererId: null,
-            title: "Command approval",
-            detail: "echo hi ...[truncated]",
-            commandTruncated: true,
-            availableDecisions: ["allow_once", "deny"],
-            questions: [],
-            createdAt: Date.now(),
-            expiresAt: null,
-          },
-        ],
-        takeovers: [],
-        locale: "ar",
-        onInspectTask: () => undefined,
-      },
-      { pluginId: "command-center" },
-    );
-    expect(tray.container.textContent).toContain("تم اقتطاع الأمر");
-    expect(tray.queryByRole("button", { name: "سماح مرة واحدة" })).toBeNull();
-    tray.lifecycle.unmount();
 
     void discoverHostCapabilities;
   });

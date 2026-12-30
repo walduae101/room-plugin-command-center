@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { fireEvent, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import plugin from "../server";
 import { CommandCenterDb } from "../src/server/db";
@@ -22,6 +22,7 @@ import {
 import {
   enqueueTaskForMergeTrain,
   hydrateTaskEnvironmentFromThread,
+  processMergeQueueForProject,
 } from "../src/server/merge-train";
 import { kickAutoSwarmQueue } from "../src/server/orchestrator";
 import { captureLessonFromFailure } from "../src/server/project-playbook";
@@ -30,17 +31,20 @@ import {
   parseSafeVerifyCommand,
 } from "../src/server/verification-harness";
 import {
-  computeDagLayers,
   doOwnedPathsOverlap,
   emptyBoardSnapshot,
   formatWorkerInstructions,
   isTaskWaitingOnDependencies,
+  INSTRUCTIONS_LIMIT,
 } from "../src/shared/model";
-import { DeskMonitor } from "../src/app/DeskMonitor";
 import { ProjectMemoryPanel } from "../src/app/ProjectMemoryPanel";
-import { TaskDagView } from "../src/app/TaskDagView";
+import { applySnapshot } from "../src/app/store";
+import { UsageAndQuality } from "../src/app/UsageAndQuality";
 
-describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
+// Real `git` spawns: each costs 0.4-2s on a loaded Windows host, and these tests run dozens.
+const GIT_SUITE_TIMEOUT_MS = 120_000;
+
+describe("AI Agent Orchestration v2.0 (All 7 Pillars)", { timeout: GIT_SUITE_TIMEOUT_MS }, () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
@@ -51,23 +55,37 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
     }
   });
 
+  // Built once and copied: every `git` process costs a second or more on a busy machine.
+  let repoTemplate = "";
+  afterAll(() => {
+    if (repoTemplate) fs.rmSync(repoTemplate, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
   function makeTempGitRepo() {
+    if (!repoTemplate) {
+      repoTemplate = fs.mkdtempSync(path.join(os.tmpdir(), "cc-orch2-tpl-"));
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: repoTemplate, stdio: "pipe" });
+      git("init", "-q", "--template=", "-b", "main");
+      fs.appendFileSync(
+        path.join(repoTemplate, ".git", "config"),
+        "[user]\n\temail = test@example.com\n\tname = Tester\n[core]\n\tautocrlf = false\n",
+      );
+      fs.writeFileSync(path.join(repoTemplate, "app.txt"), "base line 1\nbase line 2\n", "utf8");
+      fs.writeFileSync(
+        path.join(repoTemplate, "package.json"),
+        JSON.stringify({
+          name: "atlas-app",
+          scripts: { typecheck: "tsc --noEmit", test: "vitest run" },
+          devDependencies: { vitest: "4.0.0" },
+        }),
+        "utf8",
+      );
+      git("add", ".");
+      git("commit", "-q", "-m", "init");
+    }
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-orch2-"));
     tempDirs.push(dir);
-    execFileSync("git", ["init", "-b", "main"], { cwd: dir });
-    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-    execFileSync("git", ["config", "user.name", "Tester"], { cwd: dir });
-    fs.writeFileSync(path.join(dir, "app.txt"), "base line 1\nbase line 2\n", "utf8");
-    fs.writeFileSync(
-      path.join(dir, "package.json"),
-      JSON.stringify({
-        name: "atlas-app",
-        scripts: { typecheck: "tsc --noEmit", test: "vitest run" },
-      }),
-      "utf8",
-    );
-    execFileSync("git", ["add", "."], { cwd: dir });
-    execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+    fs.cpSync(repoTemplate, dir, { recursive: true });
     return dir;
   }
 
@@ -110,10 +128,6 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
 
     const allTasks = db.getSnapshot().tasks;
     expect(isTaskWaitingOnDependencies(t2, allTasks)).toBe(true);
-    const dag = computeDagLayers(allTasks);
-    expect(dag.layers.length).toBe(2);
-    expect(dag.criticalPathIds.has(t1.id)).toBe(true);
-    expect(dag.criticalPathIds.has(t2.id)).toBe(true);
 
     const spawnedTitles: string[] = [];
     const room = {
@@ -160,6 +174,9 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
     execFileSync("git", ["add", "clean.txt"], { cwd: repoDir });
     execFileSync("git", ["commit", "-m", "feat: clean file"], { cwd: repoDir });
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+    const worktree = `${repoDir}-wt`;
+    tempDirs.push(worktree);
+    execFileSync("git", ["worktree", "add", "-q", worktree, "feat/clean"], { cwd: repoDir });
 
     const taskClean = db.createTask({ projectId: "proj_atlas", title: "Clean feature" });
     db.updateTask(taskClean.id, { stage: "done", activeThreadId: "thr_clean" }, "owner");
@@ -179,11 +196,15 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
         },
         environments: {
           commit: vi.fn(async () => ({ ok: true })),
+          status: vi.fn(async () => ({
+            outcome: "available",
+            workspace: { workingTree: { files: [], hasUncommittedChanges: false, state: "clean" } },
+          })),
           delete: vi.fn(async () => ({ ok: true })),
           get: vi.fn(async ({ environmentId }: { environmentId: string }) => ({
             id: environmentId,
             branchName: environmentId === "env_clean" ? "feat/clean" : "feat/conflict",
-            path: repoDir,
+            path: environmentId === "env_clean" ? worktree : null,
           })),
         },
       },
@@ -192,11 +213,16 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
     const hydrated = await hydrateTaskEnvironmentFromThread(room as never, db, taskClean.id, "thr_clean");
     expect(hydrated).toEqual({ environmentId: "env_clean", branchName: "feat/clean" });
 
-    const mergedItem = await enqueueTaskForMergeTrain(room as never, db, taskClean.id);
+    // The train runs in the background; asking for it joins the run that is going.
+    const cleanItem = await enqueueTaskForMergeTrain(room as never, db, taskClean.id);
+    expect(cleanItem?.status).toBe("queued");
+    await processMergeQueueForProject(room as never, db, "proj_atlas");
+    const mergedItem = db.getMergeItem(cleanItem!.id);
     expect(mergedItem?.status).toBe("merged");
     expect(mergedItem?.checkpointSha).toBeTruthy();
     expect(fs.existsSync(path.join(repoDir, "clean.txt"))).toBe(true);
-    expect(room.sdk.environments.delete).toHaveBeenCalledWith({ environmentId: "env_clean" });
+    // Its folder stays for a day; the clean-up puts it away together with its chats.
+    expect(room.sdk.environments.delete).not.toHaveBeenCalled();
 
     // Conflicting branch -> aborted safely & Conflict Resolver dispatched
     execFileSync("git", ["checkout", "-b", "feat/conflict"], { cwd: repoDir });
@@ -214,7 +240,9 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
       { stage: "done", environmentId: "env_conflict", branchName: "feat/conflict" },
       "owner",
     );
-    const conflictItem = await enqueueTaskForMergeTrain(room as never, db, taskConflict.id);
+    const queuedConflict = await enqueueTaskForMergeTrain(room as never, db, taskConflict.id);
+    await processMergeQueueForProject(room as never, db, "proj_atlas");
+    const conflictItem = db.getMergeItem(queuedConflict!.id);
     expect(conflictItem?.status).toBe("resolving_conflict");
     expect(conflictItem?.conflictFiles).toContain("app.txt");
     expect(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8")).toContain("main change");
@@ -234,7 +262,8 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
       sourcePath: repoDir,
       verifyCommands: ["npm run typecheck && echo pwned"],
     });
-    const task = db.createTask({ projectId: "proj_atlas", title: "Broken check task" });
+    const created = db.createTask({ projectId: "proj_atlas", title: "Broken check task" });
+    const task = db.updateTask(created.id, { environmentId: "env_broken_check" }, "owner");
     db.addEvidence({ taskId: task.id, kind: "report", summary: "Claims tests pass" });
 
     const aiComplete = vi.fn(async () => ({ verdict: "pass", confidence: 99, summary: "ok", gaps: [] }));
@@ -242,7 +271,10 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
       log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       realtime: { publish: vi.fn() },
       experimental_aiServices: { complete: aiComplete },
-      sdk: { threads: { events: { list: vi.fn(async () => []) } } },
+      sdk: {
+        threads: { events: { list: vi.fn(async () => []) } },
+        environments: { get: vi.fn(async () => ({ path: repoDir })) },
+      },
     };
 
     const verdict = await evaluateTaskWithCritic(room as never, db, task);
@@ -347,10 +379,10 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
     expect(workerInst).toContain("Project Playbook:");
     expect(workerInst).toContain("ensureColumn");
     expect(workerInst).toContain("Prior handoff (Plan)");
-    expect(workerInst.length).toBeLessThanOrEqual(3500);
+    expect(workerInst.length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
   });
 
-  it("Pillar 7: promotes reasoning & routes around soft-throttled providers, and renders TaskDagView, Playbook, and Scorecard", async () => {
+  it("Pillar 7: promotes reasoning & routes around soft-throttled providers, and shows what the team learned and how often its work was right at once", async () => {
     const db = makeDb();
     db.upsertSeat({
       id: "seat_builder",
@@ -393,26 +425,6 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
     });
     expect(promotedTwice.candidates[0]?.reasoningLevel).toBe("xhigh");
 
-    const t1 = db.createTask({ projectId: "proj_atlas", title: "Step 1 Base" });
-    const t2 = db.createTask({ projectId: "proj_atlas", title: "Step 2 Build", dependsOn: [t1.id] });
-    const snap = db.getSnapshot();
-
-    const dagView = renderSlot(
-      { component: TaskDagView },
-      {
-        tasks: snap.tasks,
-        projectId: "proj_atlas",
-        locale: "ar",
-        onInspectTask: vi.fn(),
-      },
-      { pluginId: "command-center" },
-    );
-    expect(dagView.container.textContent).toContain("مخطط الاعتماديات (DAG)");
-    expect(dagView.container.textContent).toContain("الموجة 1");
-    expect(dagView.container.textContent).toContain("الموجة 2");
-    expect(dagView.container.textContent).toContain("بانتظار اعتمادية");
-    dagView.lifecycle.unmount();
-
     const deletedLessonIds: string[] = [];
     const lesson = {
       id: "lsn_1",
@@ -439,43 +451,34 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
         },
       },
     );
-    expect(memView.container.textContent).toContain("دليل الدروس المستفادة");
+    expect(memView.container.textContent).not.toContain("Missing null check");
+    fireEvent.click(memView.getByRole("button", { name: /^دروس الفريق ?درس واحد$/ }));
     expect(memView.container.textContent).toContain("Missing null check");
-    fireEvent.click(memView.getByRole("button", { name: "حذف" }));
+    fireEvent.click(memView.getByRole("button", { name: "احذفه: Missing null check" }));
     await waitFor(() => expect(deletedLessonIds).toEqual(["lsn_1"]));
     memView.lifecycle.unmount();
 
-    const deskSnap = emptyBoardSnapshot();
-    deskSnap.projects = snap.projects;
-    deskSnap.tasks = [t1, t2];
-    deskSnap.orchestrationScorecard = {
-      totalTasks: 2,
-      doneTasks: 1,
-      firstPassRatePct: 100,
-      deterministicPassRatePct: 95,
-      waitingDepsCount: 1,
-      worktreeCoveragePct: 100,
-      activeMerges: 1,
-      mergedCount: 3,
-      conflictCount: 0,
-      doomLoopsCaught: 2,
-      contextCompactions: 1,
-      lessonsLearnedCount: 4,
-      modelStats: [{ modelKey: "prov_b/model-alt", total: 5, passed: 5, revised: 0, failed: 0 }],
-    };
-    const deskView = renderSlot(
-      { component: DeskMonitor },
-      {
-        snapshot: deskSnap,
-        selectedProject: null,
-        locale: "ar",
-        onInspectTask: vi.fn(),
+    applySnapshot({
+      ...db.getSnapshot(),
+      orchestrationScorecard: {
+        totalTasks: 2,
+        doneTasks: 1,
+        firstPassRatePct: 100,
+        deterministicPassRatePct: 95,
+        waitingDepsCount: 1,
+        worktreeCoveragePct: 100,
+        activeMerges: 1,
+        mergedCount: 3,
+        conflictCount: 0,
+        doomLoopsCaught: 2,
+        contextCompactions: 1,
+        lessonsLearnedCount: 4,
+        modelStats: [{ modelKey: "prov_b/model-alt", total: 5, passed: 5, revised: 0, failed: 0 }],
       },
-      { pluginId: "command-center" },
-    );
-    expect(deskView.container.textContent).toContain("بطاقة أداء التنسيق");
-    expect(deskView.container.textContent).toContain("100%");
-    deskView.lifecycle.unmount();
+    });
+    const usage = renderSlot({ component: UsageAndQuality }, { locale: "ar" }, { pluginId: "command-center", rpc: {} });
+    expect(usage.container.textContent).toContain("نجح من أول محاولة: 100% من الأعمال. 3 أعمال أُضيفت إلى المشاريع. أوقفنا مرتين وكيلاً كان يكرر نفسه.");
+    usage.lifecycle.unmount();
   });
 
   it("live wiring: injects Playbook lessons in agents.configure, hydrates worktree & fires loop guard via SDK experimental_thread.events, and enforces message.dispatch pause hook", async () => {
@@ -496,23 +499,19 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
       disposeFn: null,
     };
 
-    const eventsListMock = vi.fn(async () => [
-      {
-        seq: 1,
-        type: "item/completed",
-        data: { item: { type: "commandExecution", command: "npm test", exitCode: 1 } },
+    // Rows as the host stores them; the first look at a thread asks for the newest ones first.
+    const failure = (seq: number) => ({
+      id: `evt_${seq}`,
+      seq,
+      createdAt: Date.now(),
+      threadId: "thread_w1",
+      type: "item/completed",
+      scope: { kind: "turn", turnId: "turn_1" },
+      data: {
+        item: { id: `cmd_${seq}`, type: "commandExecution", command: "npm test", exitCode: 1, status: "failed" },
       },
-      {
-        seq: 2,
-        type: "item/completed",
-        data: { item: { type: "commandExecution", command: "npm test", exitCode: 1 } },
-      },
-      {
-        seq: 3,
-        type: "item/completed",
-        data: { item: { type: "commandExecution", command: "npm test", exitCode: 1 } },
-      },
-    ]);
+    });
+    const eventsListMock = vi.fn(async () => [failure(3), failure(2), failure(1)]);
     const sendMock = vi.fn(async () => ({ ok: true }));
     const stopMock = vi.fn(async () => ({ ok: true, cancelledRetries: 0 }));
 
@@ -633,7 +632,7 @@ describe("AI Agent Orchestration v2.0 (All 7 Pillars)", () => {
         expect(eventsListMock).toHaveBeenCalledWith(
           expect.objectContaining({
             threadId: "thread_w1",
-            order: "asc",
+            order: "desc",
             limit: "50",
             types: ["item/completed"],
           }),

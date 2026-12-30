@@ -1,20 +1,18 @@
 // @vitest-environment jsdom
 import Database from "better-sqlite3";
-import { fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makePluginAgentConfigurationContext,
   makeThreadResponse,
 } from "@cloudroom-dev/plugin-sdk/testing";
-import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import plugin from "../server";
 import { CommandCenterDb } from "../src/server/db";
 import {
   buildNumberedAgentTabs,
-  emptyBoardSnapshot,
   resolveSeatRoleKey,
 } from "../src/shared/ui-model";
+import { INSTRUCTIONS_LIMIT } from "../src/shared/model";
 import {
   MAX_PEER_MSG_HOP_DEPTH,
   PEER_MSG_LIMIT_PER_WINDOW,
@@ -31,10 +29,6 @@ import {
   SEAT_AGENT_TOOL_NAMES,
   WORKER_TOOL_NAMES,
 } from "../src/server/orchestrator";
-import { AgentChatTabs, TeamChatterStrip } from "../src/app/AgentChatTabs";
-import { ReviewDrawer } from "../src/app/ReviewDrawer";
-import { GmChatFixedTab } from "../app";
-import { applySnapshot, setActiveChatSeatId, setSelectedProjectId } from "../src/app/store";
 
 function createMockRoom() {
   const sent: Array<Record<string, unknown>> = [];
@@ -47,8 +41,8 @@ function createMockRoom() {
     sdk: {
       projects: {
         list: vi.fn(async () => [
-          { id: "proj_a", name: "Majalis", kind: "standard" },
-          { id: "proj_b", name: "Siraj", kind: "standard" },
+          { id: "proj_a", name: "Meridian", kind: "standard" },
+          { id: "proj_b", name: "Sable", kind: "standard" },
         ]),
       },
       threads: {
@@ -102,7 +96,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
   it("numbers duplicate roles with Western digits, maps bespoke role keys, and keeps status real-data-only", () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_a", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_a", name: "Meridian", kind: "standard" }]);
     const b2 = db.hireProjectAgent({
       projectId: "proj_a",
       name: "Builder",
@@ -151,12 +145,36 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
     sqlite.close();
   });
 
+  it("counts every Reviewer as a Reviewer, so a security expert is still hired", async () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_a", name: "Meridian", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_a", autonomyMode: "full_autonomous", status: "active" });
+    const seat = (fields: { name: string; role: string; specialty: string }) =>
+      resolveSeatRoleKey({ id: "seat_x", isGm: false, ...fields });
+
+    expect(resolveSeatRoleKey(db.getSeat("seat_reviewer")!)).toBe("reviewer");
+    expect(
+      seat({ name: "مراجع كود 2", role: "Code & Quality Reviewer", specialty: "Parallel Code & Quality Reviewer lane #2" }),
+    ).toBe("reviewer");
+    expect(seat({ name: "Dana", role: "Code Reviewer", specialty: "Security boundaries and regressions" })).toBe("reviewer");
+    expect(seat({ name: "مطوّر 3", role: "Implementation Engineer 3", specialty: "Flutter client and its tests" })).toBe("builder");
+    expect(seat({ name: "باحث 2", role: "Discovery & Specs", specialty: "Parallel lane #2" })).toBe("researcher");
+    expect(seat({ name: "Sam", role: "Engineer", specialty: "Android builds" })).toBe("mobile");
+
+    db.createTask({ projectId: "proj_a", title: "Audit auth isolation between accounts" });
+    await ensureTeamStaffingForProject(createMockRoom().room, db, "proj_a");
+    const hired = db.getSnapshot().seats.filter((s) => s.scope === "project");
+    expect(hired.map((s) => resolveSeatRoleKey(s))).toEqual(["security"]);
+    sqlite.close();
+  });
+
   it("raises maxConcurrentSwarms cap to 8 (Decision 1. ج) and handles agent_messages cascade delete/merge", () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
     db.syncProjects([
-      { id: "proj_a", name: "Majalis", kind: "standard" },
-      { id: "proj_b", name: "Siraj", kind: "standard" },
+      { id: "proj_a", name: "Meridian", kind: "standard" },
+      { id: "proj_b", name: "Sable", kind: "standard" },
     ]);
     const updated = db.updateProjectProfile({
       projectId: "proj_a",
@@ -188,13 +206,13 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
     db.syncProjects([
-      { id: "proj_a", name: "Majalis", kind: "standard" },
-      { id: "proj_b", name: "Siraj", kind: "standard" },
+      { id: "proj_a", name: "Meridian", kind: "standard" },
+      { id: "proj_b", name: "Sable", kind: "standard" },
     ]);
     db.updateProjectProfile({ projectId: "proj_a", autonomyMode: "full_autonomous", status: "active" });
     const projOnlySeat = db.hireProjectAgent({
       projectId: "proj_b",
-      name: "Siraj Specialist",
+      name: "Sable Specialist",
       role: "Security Auditor",
       hireReason: "Isolation test",
       hiredBy: "executive_gm",
@@ -270,7 +288,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
   it("auto-staffs missing specialists & numbered roles, awakens GM + seats, and avoids overlapping ownedPaths", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_a", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_a", name: "Meridian", kind: "standard" }]);
     db.updateProjectProfile({
       projectId: "proj_a",
       autonomyMode: "full_autonomous",
@@ -289,6 +307,16 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
     db.updateTask(t4.id, { ownedPaths: ["src/api/d.ts"] }, "owner");
     const tUi = db.createTask({ projectId: "proj_a", title: "Fix RTL UI/UX layout", useSwarm: false });
     const tMob = db.createTask({ projectId: "proj_a", title: "Package Android APK", useSwarm: false });
+
+    const quiet = db.createTask({ projectId: "proj_a", title: "Release on two phones", useSwarm: false });
+    db.setTaskStartWait(quiet.id, {
+      code: "held", ar: "حتى يرفع المالك التعليق", en: "until the owner says so", taskIds: [], retryAt: Date.now() + 86_400_000, asked: true,
+    });
+
+    const parked = db.createTask({ projectId: "proj_a", title: "Keep a deleted path deleted", useSwarm: false });
+    db.updateTask(parked.id, { stage: "blocked", blockedKind: "gm_dependency_hold", blockedReason: "بانتظار قرار مخوّل يحدد نطاق الاستئناف" }, "owner");
+    const asked = db.askDecision({ projectId: "proj_a", taskId: quiet.id, prompt: "Shall the phones wait?", choices: ["Yes", "No"] });
+    db.answerDecision(asked.id, "Yes, no reminder");
 
     const { room, sent } = createMockRoom();
     const staffing = await ensureTeamStaffingForProject(room, db, "proj_a");
@@ -312,19 +340,77 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
     expect(alive.awakenedSeatIds.length).toBeGreaterThanOrEqual(1);
     expect(alive.kickedTaskIds.length).toBeGreaterThanOrEqual(1);
     expect(db.getProject("proj_a")?.gmThreadId).toBeTruthy();
-    expect(sent.some((m) => JSON.stringify(m).includes("[AUTONOMOUS TEAM SUPERVISION & REVISION]"))).toBe(true);
+    const supervision = sent.map((m) => JSON.stringify(m)).find((m) => m.includes("[AUTONOMOUS TEAM SUPERVISION & REVISION]"));
+    expect(supervision).toBeTruthy();
+    // A manager wakes an agent for a reason: every message opens a whole session.
+    expect(supervision).toContain("A seat without a task may rest.");
+    expect(supervision).not.toMatch(/productively occupied/);
+    expect(supervision).toContain("NOBODY ASKED THE OWNER: 2 task(s)");
+    expect(supervision).toContain(`- ${parked.id} Keep a deleted path deleted`);
+    expect(supervision).toContain(`- ${quiet.id} Release on two phones`);
+    // His earlier answer stands there with its id: a manager once searched the whole project for it.
+    expect(supervision).toContain(`- ${asked.id} for ${quiet.id}: Shall the phones wait? -> Yes, no reminder`);
+    sqlite.close();
+  });
+
+  it("a project whose every task waits for the owner's word wakes its manager until he is asked", async () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_a", name: "Games", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_a", autonomyMode: "full_autonomous", status: "active" });
+    const phones = db.createTask({ projectId: "proj_a", title: "Release on two phones", useSwarm: false });
+    const rest = (questionId?: string) => {
+      const wait = {
+        code: "held" as const, ar: "حتى يرفع المالك التعليق", en: "until the owner says so", taskIds: [],
+        retryAt: questionId ? null : Date.now() + 86_400_000, asked: true, ...(questionId ? { questionId } : {}),
+      };
+      db.updateTaskStartState(phones.id, { retry: wait });
+      db.setTaskStartWait(phones.id, wait);
+    };
+    rest();
+    const { room, sent } = createMockRoom();
+    const woken = await keepTeamActiveAndCollaborating(room, db, "proj_a");
+    expect(woken).toMatchObject({ gmWoken: true, hiredSeatIds: [], awakenedSeatIds: [], kickedTaskIds: [] });
+    expect(JSON.stringify(sent)).toContain("NOBODY ASKED THE OWNER: 1 task(s)");
+
+    // Once he is asked, the project may rest: no more messages.
+    rest(db.askDecision({ projectId: "proj_a", taskId: null, prompt: "Shall the phones go on?", choices: ["Yes", "No"] }).id);
+    clearTeamOrchestratorState();
+    expect(await keepTeamActiveAndCollaborating(room, db, "proj_a")).toMatchObject({ gmWoken: false });
+    sqlite.close();
+  });
+
+  it("wakes a manager less and less often while nothing changes, and at once in the normal rhythm when something does", async () => {
+    clearTeamOrchestratorState();
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_q", name: "Quiet", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_q", autonomyMode: "full_autonomous", status: "active" });
+    const { room } = createMockRoom();
+    const task = db.createTask({ projectId: "proj_q", title: "Long build", useSwarm: false });
+    db.updateTask(task.id, { stage: "doing", activeThreadId: "thr_long_build" }, "owner");
+    const start = Date.now();
+    const wokenAt = async (minute: number) =>
+      (await keepTeamActiveAndCollaborating(room, db, "proj_q", { now: start + minute * 60_000 })).gmWoken;
+
+    expect(await wokenAt(0)).toBe(true);
+    const woken: number[] = [];
+    for (let minute = 5; minute <= 150; minute += 5) if (await wokenAt(minute)) woken.push(minute);
+    expect(woken).toEqual([20, 60, 140]);
+
+    db.createTask({ projectId: "proj_q", title: "New order of the owner", useSwarm: false, ownerKind: "human" });
+    expect(await wokenAt(151)).toBe(true);
     sqlite.close();
   });
 
   it("registers all 4 collaboration tools cleanly with exact role counts and strict security isolation", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "command-center" });
     await plugin(bb);
-    await harness.behavior.callRpc("syncCloudroomProjects", null);
 
-    expect(GM_TOOL_NAMES.length).toBe(23);
-    expect(PROJECT_GM_TOOL_NAMES.length).toBe(17);
+    expect(GM_TOOL_NAMES.length).toBe(25);
+    expect(PROJECT_GM_TOOL_NAMES.length).toBe(23);
     expect(SEAT_AGENT_TOOL_NAMES.length).toBe(10);
-    expect(WORKER_TOOL_NAMES.length).toBe(8);
+    expect(WORKER_TOOL_NAMES.length).toBe(9);
 
     const seatCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({
@@ -332,7 +418,7 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
       }),
     );
     expect(seatCfg.tools.map((t) => t.name).sort()).toEqual([...SEAT_AGENT_TOOL_NAMES].sort());
-    expect((seatCfg.instructions ?? "").length).toBeLessThanOrEqual(3500);
+    expect((seatCfg.instructions ?? "").length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
 
     const workerCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({
@@ -340,135 +426,13 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
       }),
     );
     expect(workerCfg.tools.map((t) => t.name).sort()).toEqual([...WORKER_TOOL_NAMES].sort());
-    expect((workerCfg.instructions ?? "").length).toBeLessThanOrEqual(3500);
+    expect((workerCfg.instructions ?? "").length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
 
     const gmCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({ pluginMetadata: { boardRole: "gm" } }),
     );
-    expect((gmCfg.instructions ?? "").length).toBeLessThanOrEqual(3500);
+    expect((gmCfg.instructions ?? "").length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
 
     await harness.lifecycle.dispose();
-  });
-
-  it("renders creative AgentChatTabs with zero <select> dropdowns, distinguished GM tabs, numbered roles, and auto-start on click", async () => {
-    const sqlite = new Database(":memory:");
-    const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_a", name: "Majalis", kind: "standard" }]);
-    db.hireProjectAgent({
-      projectId: "proj_a",
-      name: "Builder",
-      role: "Implementation Engineer",
-      hireReason: "Second builder",
-      hiredBy: "executive_gm",
-      allowMultipleOfRole: true,
-    });
-    db.addAgentMessage({
-      projectId: "proj_a",
-      fromSeatId: "seat_builder",
-      fromName: "Builder 1",
-      toSeatId: "seat_qa",
-      kind: "direct",
-      body: "Ready for QA pass",
-    });
-    const snap = db.getSnapshot();
-    const project = snap.projects[0]!;
-
-    // 1. Standalone AgentChatTabs + TeamChatterStrip
-    const onSelect = vi.fn();
-    renderSlot(
-      {
-        component: () => (
-          <>
-            <AgentChatTabs
-              seats={snap.seats}
-              tasks={snap.tasks}
-              seatThreads={snap.seatThreads ?? []}
-              agentMessages={snap.agentMessages ?? []}
-              project={project}
-              activeValue="executive"
-              locale="ar"
-              onSelect={onSelect}
-            />
-            <TeamChatterStrip
-              messages={snap.agentMessages ?? []}
-              projectName={project.name}
-              locale="ar"
-            />
-          </>
-        ),
-      },
-      {},
-      { rpc: { call: vi.fn() } },
-    );
-    expect(document.querySelectorAll("select").length).toBe(0);
-    expect(document.querySelector('[role="tablist"]')).not.toBeNull();
-    const tabs = document.querySelectorAll('[role="tab"]');
-    expect(tabs.length).toBeGreaterThanOrEqual(7);
-    expect(document.body.textContent).toContain("GM التنفيذي");
-    expect(document.body.textContent).toContain("GM — Majalis");
-    expect(document.body.textContent).toContain("Builder 1");
-    expect(document.body.textContent).toContain("Builder 2");
-    expect(document.body.textContent).toContain("#1");
-    expect(document.body.textContent).toContain("#2");
-    expect(document.body.textContent).toContain("Ready for QA pass");
-    expect(document.querySelectorAll("button button").length).toBe(0);
-
-    // 2. GmChatFixedTab uses tabs (zero <select>) and auto-starts seat thread on click
-    const ensureSeatMock = vi.fn(() => ({
-      threadId: "thr_auto_seat",
-      created: true,
-      snapshot: snap,
-    }));
-    const rpcMocks = {
-      getBoardSnapshot: () => ({ snapshot: snap }),
-      ensureAgentSeatThread: ensureSeatMock,
-    };
-    applySnapshot({ ...emptyBoardSnapshot(), ...snap });
-    setSelectedProjectId("proj_a");
-    setActiveChatSeatId(null);
-    document.body.innerHTML = "";
-
-    renderSlot(
-      { component: GmChatFixedTab },
-      {},
-      { rpc: rpcMocks },
-    );
-    expect(document.querySelectorAll("select").length).toBe(0);
-    const builder2Tab = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) =>
-      b.textContent?.includes("Builder 2"),
-    );
-    expect(builder2Tab).toBeTruthy();
-    fireEvent.click(builder2Tab!);
-    await waitFor(() => {
-      expect(ensureSeatMock).toHaveBeenCalledWith(
-        expect.objectContaining({ forceRecreate: false }),
-      );
-    });
-
-    // 3. ReviewDrawer empty-task seat chat uses AgentChatTabs (zero <select>)
-    document.body.innerHTML = "";
-    renderSlot(
-      {
-        component: () => (
-          <ReviewDrawer
-            task={null}
-            project={project}
-            seat={snap.seats.find((s) => s.id === "seat_builder") ?? null}
-            seats={snap.seats}
-            seatThreads={snap.seatThreads ?? []}
-            selectedProjectId="proj_a"
-            subtasks={[]}
-            evidence={[]}
-            pipeline={null}
-            locale="ar"
-          />
-        ),
-      },
-      {},
-      { rpc: rpcMocks },
-    );
-    expect(document.querySelectorAll("select").length).toBe(0);
-    expect(document.querySelector('[role="tablist"]')).not.toBeNull();
-    sqlite.close();
   });
 });

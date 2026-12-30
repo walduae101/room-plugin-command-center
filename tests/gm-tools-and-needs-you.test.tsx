@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { fireEvent } from "@testing-library/react";
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
@@ -17,10 +18,8 @@ import {
   sweepTimedOutEscalations,
   triggerResearchForEscalation,
 } from "../src/server/escalations";
-import { emptyBoardSnapshot, humanizeTechnicalText } from "../src/shared/ui-model";
-import { DeskMonitor } from "../src/app/DeskMonitor";
-import { NeedsYouCard } from "../src/app/NeedsYouCard";
-import { ReviewDrawer } from "../src/app/ReviewDrawer";
+import { humanizeTechnicalText } from "../src/shared/ui-model";
+import { TaskDetails } from "../src/app/TaskSheet";
 
 function makeMockRoom(opts?: {
   threads?: Record<string, { id: string; status?: string; archivedAt?: number | null; deletedAt?: number | null; output?: string }>;
@@ -69,14 +68,13 @@ function makeMockRoom(opts?: {
   return { room: room as never, spawned, archived, store };
 }
 
-describe("GM tool-manifest auto-rotation, stuck research recovery & NeedsYouCard UX", () => {
+describe("GM tool-manifest auto-rotation, stuck research recovery & the details of a task", () => {
   it("rotates stale idle Executive GM thread with handoff and archives old thread, while deferring busy threads", async () => {
     const db = new CommandCenterDb(new Database(":memory:"));
-    db.setExpectedGmToolsFingerprint(GM_TOOLS_FINGERPRINT);
     db.syncProjects([{ id: "proj_atlas", name: "Atlas" }]);
     db.setGmThreadId("thr_legacy_gm");
     // No fingerprint saved -> stale!
-    expect(db.getSnapshot().gmToolsUpgradePending).toBe(true);
+    expect(db.getGmThreadToolsFingerprint()).toBeNull();
 
     // Case 1: busy thread must NOT be interrupted mid-turn
     const busy = makeMockRoom({
@@ -96,7 +94,6 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & NeedsYouCard
     expect(rotatedIds).toEqual(["thr_new_1"]);
     expect(db.getGmThreadId()).toBe("thr_new_1");
     expect(db.getGmThreadToolsFingerprint()).toBe(GM_TOOLS_FINGERPRINT);
-    expect(db.getSnapshot().gmToolsUpgradePending).toBe(false);
     expect(busy.archived).toEqual(["thr_legacy_gm"]);
     expect(String(busy.spawned[0]?.prompt ?? "")).toContain("Working on review...");
     expect((busy.spawned[0]?.pluginMetadata as { toolsFingerprint?: string })?.toolsFingerprint).toBe(
@@ -150,7 +147,7 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & NeedsYouCard
     expect(updated.researchStatus).toBe("ready");
     expect(updated.researchSolutions.length).toBe(3);
 
-    // L2 timeout localization
+    // L2 timeout localization, after the Executive GM has used up his attempts
     const task2 = db.createTask({ projectId: "proj_atlas", title: "Stuck L2", ownerKind: "agent" });
     const esc2 = db.createEscalation({
       projectId: "proj_atlas",
@@ -159,10 +156,16 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & NeedsYouCard
       obstacleSummary: "Needs GM check",
       choices: [],
     });
+    db.updateEscalation(esc2.id, { l2Attempts: 2 });
     await sweepTimedOutEscalations(room, db, esc2.levelEnteredAt + 10 * 60 * 1000);
+    // What is not the owner's to decide never reaches him because time ran out, unless he asked for everything.
+    expect(db.getEscalation(esc2.id)!.level).toBe("executive_gm");
+    db.updateProjectProfile({ projectId: "proj_atlas", capabilityPolicy: { neverEscalateCodeBugsToHuman: false } });
+    db.updateEscalation(esc2.id, { l2Attempts: 2 });
+    await sweepTimedOutEscalations(room, db, db.getEscalation(esc2.id)!.levelEnteredAt + 20 * 60 * 1000);
     const l3 = db.getEscalation(esc2.id)!;
     expect(l3.level).toBe("human");
-    expect(l3.whyHumanNeeded).toContain("تعذّر على المدير التنفيذي");
+    expect(l3.whyHumanNeeded).toBe("لم يستطع الفريق حل هذا وحده.");
     expect(l3.whyHumanNeeded).not.toContain("Executive GM did not resolve");
   });
 
@@ -176,69 +179,8 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & NeedsYouCard
     expect(cleaned.plain).not.toContain("17:12Z");
     expect(cleaned.plain).not.toContain(".md.}.");
     expect(cleaned.plain).not.toContain("manifest/REPORT");
-    expect(cleaned.plain).toContain("تعذّر على المدير التنفيذي حسم النقطة تلقائياً خلال 6 دقيقة");
-  });
-
-  it("NeedsYouCard shows live progress + skeletons without a disabled research button while researching", () => {
-    const baseEsc = {
-      id: "esc_ui_1",
-      projectId: "proj_atlas",
-      taskId: "task_ui_1",
-      workerThreadId: null,
-      level: "human" as const,
-      obstacleSummary: "Need deployment choice",
-      rawDetails: "",
-      attempts: [],
-      l1Attempts: 1,
-      l2Attempts: 1,
-      plainSummary: "Need deployment choice",
-      whyHumanNeeded: "Executive GM did not resolve within 6m.",
-      recommendedAction: "Option A",
-      choices: ["Option A", "Option B"],
-      researchStatus: "researching" as const,
-      researchThreadId: "thr_res_1",
-      researchSolutions: [],
-      resolutionSummary: "",
-      resolvedBy: "none" as const,
-      levelEnteredAt: Date.now(),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-
-    // 1. Researching: clear loading banner + 3 skeletons, NO disabled "لا أملك خبرة" button!
-    const researchingView = renderSlot(
-      { component: NeedsYouCard },
-      { escalation: baseEsc, taskTitle: "Task Alpha", projectName: "Atlas", locale: "ar" },
-      { pluginId: "command-center" },
-    );
-    expect(researchingView.container.textContent).toContain(
-      "جاري تحليل المشكلة وتجهيز أفضل 3 حلول لك...",
-    );
-    expect(researchingView.container.querySelectorAll(".cc-solution-skeleton").length).toBe(3);
-    expect(
-      researchingView.queryByRole("button", { name: /لا أملك خبرة/ }),
-    ).toBeNull();
-    expect(researchingView.container.textContent).toContain(
-      "أو اختر إجراءً سريعاً الآن دون انتظار البحث:",
-    );
-    researchingView.lifecycle.unmount();
-
-    // 2. Idle: enabled clickable research help button
-    const idleView = renderSlot(
-      { component: NeedsYouCard },
-      {
-        escalation: { ...baseEsc, researchStatus: "idle" as const },
-        taskTitle: "Task Alpha",
-        projectName: "Atlas",
-        locale: "ar",
-      },
-      { pluginId: "command-center" },
-    );
-    const researchBtn = idleView.getByRole("button", {
-      name: "لا أملك خبرة — ابحث واقترح أفضل 3 حلول",
-    }) as HTMLButtonElement;
-    expect(researchBtn.disabled).toBe(false);
-    idleView.lifecycle.unmount();
+    expect(cleaned.plain).toContain("لم يستطع المدير حسم هذا وحده، فصار القرار لك");
+    expect(cleaned.plain).not.toContain("Executive GM");
   });
 
   it("auto-recovers stuck researching escalation via 90s in-process timer and cancels when options arrive", async () => {
@@ -287,304 +229,112 @@ describe("GM tool-manifest auto-rotation, stuck research recovery & NeedsYouCard
     }
   });
 
-  it("NeedsYouCard shows honest dynamic trail (no fake Project GM) and resource-ready button", () => {
-    const esc = {
-      id: "esc_honest_1",
-      projectId: "proj_atlas",
-      taskId: "task_honest_1",
-      workerThreadId: null,
-      level: "human" as const,
-      obstacleSummary: "Device not connected",
-      rawDetails: "",
-      attempts: [
-        { level: "executive_gm" as const, summary: "Escalated directly from review", action: "escalated_to_human", createdAt: Date.now() },
+  it("the details of a task show committed files under the changed files and say in plain words when there are none", async () => {
+    const db = new CommandCenterDb(new Database(":memory:"));
+    db.syncProjects([{ id: "proj_atlas", name: "Atlas", kind: "standard" }]);
+    const task = db.createTask({ projectId: "proj_atlas", title: "Add tabs to the map" });
+    const file = { additions: 2, deletions: 0, changeKind: "added", patch: null, truncated: false };
+    let answer: unknown = {
+      outcome: "available",
+      environmentId: "env_1",
+      files: [
+        { ...file, path: "src/tabs.ts" },
+        { ...file, path: "logo.png" },
       ],
-      l1Attempts: 0,
-      l2Attempts: 1,
-      plainSummary: "Connect test device",
-      whyHumanNeeded: "Physical check needed",
-      recommendedAction: "Connect",
-      choices: ["Connect"],
-      researchStatus: "idle" as const,
-      researchThreadId: null,
-      researchSolutions: [],
-      resolutionSummary: "",
-      resolvedBy: "none" as const,
-      levelEnteredAt: Date.now(),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
+      message: null,
     };
-    const view = renderSlot(
-      { component: NeedsYouCard },
-      { escalation: esc, taskTitle: "Check mobile build", projectName: "Atlas", locale: "ar" },
-      { pluginId: "command-center" },
-    );
-    const trail = view.container.querySelector(".cc-trail-strip")?.textContent ?? "";
-    expect(trail).toContain("المراجعة");
-    expect(trail).toContain("Executive GM");
-    expect(trail).toContain("أنت");
-    expect(trail).not.toContain("Project GM");
-    expect(view.getByRole("button", { name: "تم التوفير — أعد التحقق الآن" })).toBeTruthy();
+    const readFiles: string[] = [];
+    const getTaskDiffFile = (input: unknown) => {
+      const { path } = input as { path: string };
+      readFiles.push(path);
+      const patch = path === "src/tabs.ts" ? "@@ -0,0 +1,2 @@\n+first tab\n+second tab\n" : null;
+      return { patch, truncated: false, error: null };
+    };
+    const open = (locale: "ar" | "en") => {
+      const view = renderSlot(
+        { component: TaskDetails },
+        { task, seat: null, subtasks: [], evidence: [], pipeline: null, locale },
+        {
+          pluginId: "command-center",
+          rpc: { getTaskEvidenceDetails: () => ({ evidence: [] }), getTaskDiffFiles: () => answer, getTaskDiffFile },
+        },
+      );
+      fireEvent.click(view.getByRole("button", { name: locale === "ar" ? "التفاصيل التقنية" : "Technical details" }));
+      fireEvent.click(view.getByRole("button", { name: locale === "ar" ? "الملفات التي تغيّرت" : "Changed files" }));
+      return view;
+    };
+
+    const view = open("en");
+    // The first file is opened by itself.
+    expect(await view.findByText(/first tab/)).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: /logo\.png/ }));
+    expect(await view.findByText(/cannot be shown as text/)).toBeTruthy();
+    expect(readFiles).toEqual(["src/tabs.ts", "logo.png"]);
     view.lifecycle.unmount();
+
+    for (const [outcome, en, ar] of [
+      ["available", "This work has not changed any files.", "لم يغيّر هذا العمل أي ملف."],
+      ["error", /could not be read right now/, /تعذّرت قراءة التغييرات الآن/],
+    ] as const) {
+      answer = { outcome, environmentId: "env_1", files: [], message: "git failed: exit 128" };
+      for (const [locale, text] of [
+        ["en", en],
+        ["ar", ar],
+      ] as const) {
+        const empty = open(locale);
+        expect(await empty.findByText(text)).toBeTruthy();
+        expect(empty.queryByText(/exit 128/)).toBeNull();
+        empty.lifecycle.unmount();
+      }
+    }
   });
 
-  it("DeskMonitor separates gm_dependency_hold from real blocked counts without double-counting escalated tasks, and labels filter chips", () => {
-    const snap = emptyBoardSnapshot(Date.now());
-    snap.locale = "ar";
-    snap.projects = [
-      {
-        projectId: "proj_atlas",
-        name: "Atlas",
-        kind: "standard",
-        gitRemoteUrl: null,
-        sourcePath: null,
-        ultimateGoal: "Ship Atlas",
-        status: "active",
-        defaultPipelineTemplateId: "pipe_standard",
-        autoAdvancePipeline: true,
-        gmMode: "auto",
-        gmProviderId: null,
-        gmModel: null,
-        gmReasoningLevel: null,
-        gmPermissionMode: null,
-        gmThreadId: "thr_gm_atlas",
-        autopilotEnabled: true,
-        useSwarmByDefault: true,
-        designAutopilot: true,
-        hasDesignReference: true,
-        intakeStatus: "running",
-        autonomyMode: "full_autonomous",
-        autoApproveMaxRisk: "medium",
-        maxConcurrentSwarms: 2,
-        maxAutoRevisions: 2,
-        pausedByOwner: false,
-        autoPublishSiteOnMilestone: false,
-        projectGmOpsThreadId: null,
-        autoResearchBeforeHuman: true,
-        hidden: false,
-        updatedAt: Date.now(),
-      },
-      {
-        projectId: "proj_nova",
-        name: "Nova",
-        kind: "standard",
-        gitRemoteUrl: null,
-        sourcePath: null,
-        ultimateGoal: "Ship Nova",
-        status: "active",
-        defaultPipelineTemplateId: "pipe_standard",
-        autoAdvancePipeline: true,
-        gmMode: "auto",
-        gmProviderId: null,
-        gmModel: null,
-        gmReasoningLevel: null,
-        gmPermissionMode: null,
-        gmThreadId: null,
-        autopilotEnabled: true,
-        useSwarmByDefault: true,
-        designAutopilot: true,
-        hasDesignReference: true,
-        intakeStatus: "running",
-        autonomyMode: "full_autonomous",
-        autoApproveMaxRisk: "medium",
-        maxConcurrentSwarms: 2,
-        maxAutoRevisions: 2,
-        pausedByOwner: false,
-        autoPublishSiteOnMilestone: false,
-        projectGmOpsThreadId: null,
-        autoResearchBeforeHuman: true,
-        hidden: false,
-        updatedAt: Date.now(),
-      },
-    ];
-    snap.tasks = [
-      {
-        id: "t_esc",
-        projectId: "proj_atlas",
-        milestoneId: null,
-        title: "Physical check",
-        targetOutcome: "",
-        description: "",
-        assignedSeatId: "seat_qa",
-        ownerKind: "agent",
-        stage: "blocked",
-        priority: 1,
-        progressPct: 50,
-        pipelineTemplateId: "pipe_standard",
-        currentStepIndex: 0,
-        activeThreadId: null,
-        environmentId: null,
-        branchName: null,
-        threadVisibility: "hidden",
-        useSwarm: true,
-        swarmMaxAgents: 2,
-        riskLevel: "high",
-        approvalSource: "none",
-        reviewLane: "owner",
-        approvedBySeatId: null,
-        approvalAuditNote: "",
-        reviewLaneEnteredAt: null,
-        autoRevisionCount: 0,
-        criticVerdict: "escalate_owner",
-        criticSummary: "",
-        lastHeartbeatAt: null,
-        lastError: null,
-        blockedKind: "none",
-        blockedReason: "",
-        humanOnlyReason: null,
-        humanOnlyJustification: "",
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-      {
-        id: "t_hold",
-        projectId: "proj_atlas",
-        milestoneId: null,
-        title: "Waiting dep",
-        targetOutcome: "",
-        description: "",
-        assignedSeatId: "seat_builder",
-        ownerKind: "agent",
-        stage: "blocked",
-        priority: 2,
-        progressPct: 20,
-        pipelineTemplateId: "pipe_standard",
-        currentStepIndex: 0,
-        activeThreadId: null,
-        environmentId: null,
-        branchName: null,
-        threadVisibility: "hidden",
-        useSwarm: true,
-        swarmMaxAgents: 2,
-        riskLevel: "low",
-        approvalSource: "none",
-        reviewLane: "owner",
-        approvedBySeatId: null,
-        approvalAuditNote: "",
-        reviewLaneEnteredAt: null,
-        autoRevisionCount: 0,
-        criticVerdict: "none",
-        criticSummary: "",
-        lastHeartbeatAt: null,
-        lastError: null,
-        blockedKind: "gm_dependency_hold",
-        blockedReason: "Waiting on prerequisite",
-        humanOnlyReason: null,
-        humanOnlyJustification: "",
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-      {
-        id: "t_gmrev",
-        projectId: "proj_nova",
-        milestoneId: null,
-        title: "GM review item",
-        targetOutcome: "",
-        description: "",
-        assignedSeatId: "seat_reviewer",
-        ownerKind: "agent",
-        stage: "review",
-        priority: 1,
-        progressPct: 90,
-        pipelineTemplateId: "pipe_standard",
-        currentStepIndex: 0,
-        activeThreadId: null,
-        environmentId: null,
-        branchName: null,
-        threadVisibility: "hidden",
-        useSwarm: true,
-        swarmMaxAgents: 2,
-        riskLevel: "medium",
-        approvalSource: "none",
-        reviewLane: "executive_review",
-        approvedBySeatId: null,
-        approvalAuditNote: "",
-        reviewLaneEnteredAt: Date.now(),
-        autoRevisionCount: 0,
-        criticVerdict: "revise",
-        criticSummary: "",
-        lastHeartbeatAt: null,
-        lastError: null,
-        blockedKind: "none",
-        blockedReason: "",
-        humanOnlyReason: null,
-        humanOnlyJustification: "",
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-    ];
-    snap.escalations = [
-      {
-        id: "esc_t1",
-        projectId: "proj_atlas",
-        taskId: "t_esc",
-        workerThreadId: null,
-        level: "human",
-        obstacleSummary: "Need device",
-        rawDetails: "",
-        attempts: [],
-        l1Attempts: 0,
-        l2Attempts: 1,
-        plainSummary: "Need device",
-        whyHumanNeeded: "Physical check",
-        recommendedAction: "Connect",
-        choices: ["Connect"],
-        researchStatus: "idle",
-        researchThreadId: null,
-        researchSolutions: [],
-        resolutionSummary: "",
-        resolvedBy: "none",
-        levelEnteredAt: Date.now(),
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-    ];
-
-    const onFilterProject = vi.fn();
-    const view = renderSlot(
-      { component: DeskMonitor },
-      { snapshot: snap, selectedProject: null, locale: "ar", onInspectTask: vi.fn(), onOpenProjectGm: vi.fn(), onFilterProject },
-      { pluginId: "command-center" },
-    );
-    const pulse = view.container.querySelector(".cc-pulse-strip")?.textContent ?? "";
-    expect(pulse).toContain("بانتظارك: 1");
-    expect(pulse).toContain("مؤجّل (GM): 1");
-    expect(pulse).toContain("متوقف: 0");
-    expect(pulse).toContain("مراجعة GM: 1");
-    const filterBar = view.container.querySelector(".cc-proj-filter-bar")?.textContent ?? "";
-    expect(filterBar).toContain("الكل (2 مشاريع)");
-    expect(filterBar).toContain("1 بانتظارك");
-    expect(filterBar).toContain("1 مراجعة GM");
-    view.getByRole("button", { name: /Atlas.*بانتظارك/ }).click();
-    expect(onFilterProject).toHaveBeenCalledWith("proj_atlas");
-    view.getByRole("button", { name: /الكل \(2 مشاريع\)/ }).click();
-    expect(onFilterProject).toHaveBeenCalledWith(null);
-    expect(view.container.querySelector("[data-project-group='proj_atlas']")?.textContent).toContain("مؤجّل GM: 1");
-    expect(view.container.querySelector("[data-project-group='proj_atlas']")?.textContent).toContain("محادثة GM");
-    view.lifecycle.unmount();
-  });
-
-  it("ReviewDrawer offers persistent agent seat chat even when task is null", () => {
-    const snap = emptyBoardSnapshot(Date.now());
-    const builder = snap.seats.find((s) => s.id === "seat_builder")!;
-    const view = renderSlot(
-      { component: ReviewDrawer },
-      {
-        task: null,
-        seat: builder,
-        seats: snap.seats,
-        seatThreads: [],
-        selectedProjectId: "proj_atlas",
-        subtasks: [],
-        evidence: [],
-        pipeline: null,
-        locale: "ar",
-      },
-      { pluginId: "command-center" },
-    );
-    expect(view.getByRole("tablist")).toBeTruthy();
-    expect(view.container.querySelectorAll("select").length).toBe(0);
-    expect(view.getAllByRole("button", { name: /بدء محادثة Builder/ }).length).toBeGreaterThanOrEqual(1);
-    view.lifecycle.unmount();
+  it("the details of a task say in the owner's language what the project's checks found", () => {
+    const db = new CommandCenterDb(new Database(":memory:"));
+    db.syncProjects([{ id: "proj_atlas", name: "Atlas", kind: "standard" }]);
+    const { id } = db.createTask({ projectId: "proj_atlas", title: "Add tabs to the map" });
+    const check = (exitCode: number | null) => ({
+      command: "npm test",
+      exitCode,
+      durationMs: 1,
+      source: "harness" as const,
+      outputTail: "raw output",
+    });
+    for (const [verifyCommands, commands, harnessPassed, en, ar] of [
+      [[], [], null, "This project has no automatic checks.", "لا توجد فحوص تلقائية لهذا المشروع."],
+      [["npm test"], [], null, "The project's checks have not run on this work yet.", "لم تُشغَّل فحوص المشروع على هذا العمل بعد."],
+      [["npm test"], [check(0)], true, "All checks of the project passed: 1.", "نجحت كل فحوص المشروع: 1."],
+      [["npm test"], [check(1)], false, "This check did not pass: npm test", "لم ينجح هذا الفحص: npm test"],
+      [["npm test"], [check(null)], null, /could not finish, so it has no result yet: npm test/, /لم يكتمل هذا الفحص/],
+    ] as const) {
+      const project = db.updateProjectProfile({ projectId: "proj_atlas", verifyCommands: [...verifyCommands] });
+      const task = db.updateTask(
+        id,
+        {
+          lastExecutionReceipt: {
+            capturedAt: 1,
+            commands: [...commands],
+            changedFiles: [],
+            harnessPassed,
+            harnessSummary: "raw summary",
+          },
+        },
+        "owner",
+      );
+      for (const [locale, text] of [
+        ["en", en],
+        ["ar", ar],
+      ] as const) {
+        const view = renderSlot(
+          { component: TaskDetails },
+          { task, project, seat: null, subtasks: [], evidence: [], pipeline: null, locale },
+          { pluginId: "command-center", rpc: { getTaskEvidenceDetails: () => ({ evidence: [] }) } },
+        );
+        fireEvent.click(view.getByRole("button", { name: locale === "ar" ? "التفاصيل التقنية" : "Technical details" }));
+        expect(view.getByText(text)).toBeTruthy();
+        expect(view.queryByText(/raw/)).toBeNull();
+        view.lifecycle.unmount();
+      }
+    }
   });
 });

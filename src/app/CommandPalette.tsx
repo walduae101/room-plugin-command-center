@@ -1,375 +1,310 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  computeProjectProgress,
-  detectFirstWordDir,
-  type BoardLocale,
-  type BoardSnapshot,
-  type ProjectProfile,
-} from "../shared/ui-model";
+import { useId, useState } from "react";
+import { ownerQueue } from "../shared/owner-queue";
+import { resolveTextDir, typedTextDir, startedProjects, taskName, type BoardLocale, type BoardSnapshot, type ProjectProfile } from "../shared/ui-model";
 import { ModalPortal } from "./ModalPortal";
+import { nameOf } from "./OwnerCards";
+import { restsForHim, workState } from "./project-work";
+import { fitOf, searchable, searchWords, type Searchable } from "./search-words";
+import { PROJECT_WORDS, SETTINGS_PLACES, type SettingsPlace } from "./settings-places";
+import { plainGoal } from "./what-changed";
+import { arabic } from "../shared/arabic";
 
-export type CommandPaletteItem = {
-  id: string;
-  group: "actions" | "projects" | "pending" | "tasks";
-  title: string;
-  subtitle?: string;
-  badge?: string;
-  keywords: string;
-  onSelect: () => void;
-};
-
-type CommandPaletteProps = {
+type SearchProps = {
   open: boolean;
+  /** What he has already typed in the search of the page. */
+  startWith?: string;
+  /** Whether somebody works in this chat right now. */
+  isAtWork: (threadId: string | null | undefined) => boolean;
   onClose: () => void;
   snapshot: BoardSnapshot;
   visibleProjects: readonly ProjectProfile[];
   locale: BoardLocale;
-  onSelectProject: (projectId: string | null, tab?: "focus" | "plan") => void;
-  onOpenExecutiveGm: () => void;
-  onOpenProjectGm: (projectId: string) => void;
-  onOpenSettings: () => void;
+  onShowCard: (key: string) => void;
+  onOpenProject: (projectId: string) => void;
+  onOpenProjectSettings: (projectId: string) => void;
+  /** Opens the window that asks before it deletes a project, and offers to hide it instead. */
+  onDeleteProject: (project: ProjectProfile) => void;
+  onOpenTask: (taskId: string) => void;
+  onOpenAllProjects: () => void;
+  onOpenResults: () => void;
+  /** Null for the manager of all projects. */
+  onOpenChat: (projectId: string | null) => void;
+  onOpenSettings: (place?: SettingsPlace) => void;
+  onOpenNight: () => void;
+  /** Leads to the question before this project stops, or all of them for null. Where the work rests, it leads to «استئناف». */
+  onStop: (projectId: string | null) => void;
+  onNewProject: () => void;
   onOpenGithubImport: () => void;
   onToggleLocale: () => void;
-  onRefresh: () => void;
-  onRunPreflight: () => void;
 };
 
-/**
- * Global Mission Control Command Palette (`Ctrl+K` / `Cmd+K`).
- * Zero-zod, Portal-mounted, keyboard-navigable, auto first-word RTL/LTR input.
- */
-export function CommandPalette({
-  open,
-  onClose,
-  snapshot,
-  visibleProjects,
-  locale,
-  onSelectProject,
-  onOpenExecutiveGm,
-  onOpenProjectGm,
-  onOpenSettings,
-  onOpenGithubImport,
-  onToggleLocale,
-  onRefresh,
-  onRunPreflight,
-}: CommandPaletteProps) {
+const GROUPS = {
+  waiting: { ar: arabic`ينتظرك`, en: "Needs you" },
+  projects: { ar: arabic`المشاريع`, en: "Projects" },
+  // Before the work: there are few of these, and his word stands in many tasks.
+  more: { ar: arabic`أشياء تفعلها`, en: "Things you can do" },
+  work: { ar: arabic`الأعمال والنتائج`, en: "Work and results" },
+} as const;
+
+type Entry = Searchable & {
+  id: string;
+  group: keyof typeof GROUPS;
+  title: string;
+  /** The project it belongs to, or what it is. */
+  note?: string;
+  state?: string;
+  /** Without a word of his this one stays away. */
+  onlyFound?: boolean;
+  run: () => void;
+};
+
+const STOP_WORDS = arabic`stop pause halt resume continue work agents أوقف وقف إيقاف توقف توقيف استأنف استئناف كمل أكمل واصل شغل عمل وكلاء`;
+
+/** No more rows of one group than he reads. */
+const MOST = 12;
+
+function entries(p: SearchProps): Entry[] {
+  const { snapshot, visibleProjects, locale } = p;
   const ar = locale === "ar";
-  const [query, setQuery] = useState("");
+  const queue = ownerQueue(snapshot);
+  const { waiting } = queue;
+  const rests = restsForHim(snapshot, queue);
+  /** Found under what waits for him. */
+  const told = new Set(waiting.flatMap((item) => item.taskId ?? []));
+  const projects = new Map(snapshot.projects.filter((project) => !project.hidden).map((project) => [project.projectId, project]));
+  const tasks = new Map(snapshot.tasks.map((task) => [task.id, task]));
+  const all: Entry[] = [];
+
+  for (const item of waiting) {
+    const title = nameOf(item, snapshot, ar);
+    const project = projects.get(item.projectId ?? "")?.name ?? "";
+    const task = tasks.get(item.taskId ?? "");
+    all.push({
+      id: item.key,
+      group: "waiting",
+      title,
+      note: project,
+      ...searchable(`${title} ${task ? `${taskName(task)} ${task.title}` : ""} ${item.kind === "escalation" ? item.esc.plainSummary : ""}`, project),
+      run: () => p.onShowCard(item.key),
+    });
+  }
+
+  for (const project of visibleProjects) {
+    all.push({
+      id: project.projectId,
+      group: "projects",
+      title: project.name,
+      note: plainGoal(project.ultimateGoal, ar),
+      ...searchable(project.ultimateGoal, project.name),
+      run: () => p.onOpenProject(project.projectId),
+    });
+  }
+
+  const work = snapshot.tasks
+    .filter((task) => !told.has(task.id) && projects.has(task.projectId))
+    .sort((a, b) => Number(a.stage === "done") - Number(b.stage === "done") || (b.finishedAt ?? b.updatedAt) - (a.finishedAt ?? a.updatedAt));
+  for (const task of work) {
+    const project = projects.get(task.projectId)!;
+    all.push({
+      id: task.id,
+      group: "work",
+      title: taskName(task),
+      note: project.name,
+      state: workState(task, snapshot, project, rests, ar, p.isAtWork(project.gmThreadId)).text,
+      onlyFound: true,
+      ...searchable(`${taskName(task)} ${task.title} ${task.targetOutcome}`, project.name),
+      run: () => p.onOpenTask(task.id),
+    });
+  }
+
+  const can = (id: string, title: string, words: string, run: () => void, extra: Partial<Entry> = {}) =>
+    all.push({ id, group: "more", title, ...searchable(`${title} ${words}`), run, ...extra });
+  can("night", ar ? arabic`الليل` : "Night", arabic`night overnight sleep morning start end work ليل ليلة نوم صباح ابدأ أنه شغل يشتغل يعمل`, p.onOpenNight);
+  can("new", ar ? arabic`مشروع جديد` : "New project", arabic`new project add idea start مشروع جديد إضافة فكرة ابدأ أنشئ`, p.onNewProject);
+  can("projects", ar ? arabic`كل المشاريع` : "All projects", arabic`all projects hidden كل المشاريع المخفية`, p.onOpenAllProjects);
+  if (snapshot.tasks.some((task) => task.stage === "done" && projects.has(task.projectId))) {
+    can("results", ar ? arabic`كل النتائج` : "All results", arabic`result finished done completed نتيجة منجز أنجز أنجزتم انتهى اكتمل`, p.onOpenResults, { onlyFound: true });
+  }
+  const started = startedProjects(visibleProjects, [...snapshot.tasks, ...waiting, ...queue.later]);
+  if (started.length > 0) {
+    can("stop", ar ? arabic`أوقف كل المشاريع أو استأنفها` : "Stop or resume all projects", arabic`${STOP_WORDS} everything all كل شيء`, () => p.onStop(null), { onlyFound: true });
+  }
+  can("chat", ar ? arabic`تحدّث مع المدير التنفيذي` : "Talk to the Executive GM", arabic`chat talk manager محادثة كلام مدير اسأل`, () => p.onOpenChat(null));
+  can("github", ar ? arabic`اختر من حسابك في GitHub` : "Choose from your GitHub account", arabic`github import repo استيراد مستودع`, p.onOpenGithubImport, { onlyFound: true });
+  can("settings", ar ? arabic`كل الإعدادات` : "All settings", arabic`الإعدادات خيارات ضبط settings options preferences`, () => p.onOpenSettings());
+  for (const { id, ar: name, en, words } of SETTINGS_PLACES) {
+    can(`settings ${id}`, ar ? name : en, `${words} ${name} ${en}`, () => p.onOpenSettings(id), { note: ar ? arabic`الإعدادات` : "Settings", onlyFound: true });
+  }
+  can("language", ar ? "English" : arabic`العربية`, arabic`language لغة إنجليزي عربي english arabic`, p.onToggleLocale, { note: ar ? arabic`لغة الصفحة` : "Language of this page" });
+  for (const project of visibleProjects) {
+    const { projectId, name } = project;
+    const chat = ar ? arabic`تحدّث مع مدير ${name}` : `Talk to the manager of ${name}`;
+    const settings = ar ? arabic`إعدادات ${name}` : `Settings of ${name}`;
+    can(`chat ${projectId}`, chat, "", () => p.onOpenChat(projectId), {
+      ...searchable(arabic`chat talk manager محادثة كلام مدير اسأل`, name),
+      onlyFound: true,
+    });
+    can(`settings ${projectId}`, settings, "", () => p.onOpenProjectSettings(projectId), {
+      ...searchable(arabic`settings checks rules models إعدادات فحص قواعد نماذج أسئلة ${PROJECT_WORDS}`, name),
+      onlyFound: true,
+    });
+    if (started.includes(project) && project.status !== "completed") {
+      can(`stop ${projectId}`, ar ? arabic`أوقف ${name} أو استأنفه` : `Stop or resume ${name}`, "", () => p.onStop(projectId), {
+        ...searchable(STOP_WORDS, name),
+        onlyFound: true,
+      });
+    }
+    can(`delete ${projectId}`, ar ? arabic`احذف ${name} أو أخفه` : `Delete or hide ${name}`, "", () => p.onDeleteProject(project), {
+      ...searchable(arabic`delete remove erase hide project حذف احذف امسح مسح إزالة أزل إخفاء أخف اخفي مشروع`, name),
+      onlyFound: true,
+    });
+  }
+  return all;
+}
+
+type Rated = { entry: Entry; /** So many of his words fit. */ hits: number; /** How well they fit together. */ fit: number };
+const byFit = (a: Rated, b: Rated) => b.hits - a.hits || b.fit - a.fit;
+/** Whether he wrote the name of something he can do: «النتائج» for «كل النتائج». In a long question it is one word of many. */
+const isCalled = ({ entry }: Rated, words: readonly string[]) =>
+  entry.group === "more" && searchWords(entry.title).every((word) => word === arabic`كل` || word === "all" || words.includes(word));
+
+/**
+ * What fits the most of his words comes first, with its group. A word that fits nothing hides nothing, and a piece of
+ * work that has all of his words does not hide what he can do. Among equals comes first what he can do under the
+ * name that he wrote; the others stay in the order that they have without words.
+ */
+function search(p: SearchProps, query: string): Entry[] {
+  const words = searchWords(query);
+  const rated = entries(p).map((entry): Rated => {
+    const fits = words.map((word) => fitOf(entry, word)).filter((fit) => fit > 0);
+    return { entry, hits: fits.length, fit: fits.reduce((sum, fit) => sum + fit, 0) };
+  });
+  const most = (some: Rated[]) => Math.max(1, ...some.map(({ hits }) => hits));
+  const best = most(rated);
+  const groups = (Object.keys(GROUPS) as (keyof typeof GROUPS)[]).flatMap((group) => {
+    const own = rated.filter(({ entry }) => entry.group === group);
+    const enough = group === "more" ? most(own) : best;
+    const found = own.filter(({ entry, hits }) => (words.length === 0 ? !entry.onlyFound : hits === enough)).sort(byFit);
+    return found.length > 0 ? [found.slice(0, MOST)] : [];
+  });
+  return groups.sort(([a], [b]) => byFit(a!, b!) || Number(isCalled(b!, words)) - Number(isCalled(a!, words))).flatMap((own) => own.map(({ entry }) => entry));
+}
+
+/** One field that finds everything: what waits for him, projects, work, results and settings. */
+export function CommandPalette(props: SearchProps) {
+  return (
+    <ModalPortal open={props.open} onClose={props.onClose}>
+      <SearchWindow {...props} />
+    </ModalPortal>
+  );
+}
+
+/**
+ * Lives as long as the search is open. The list is made when it opens and at every change of the
+ * search text, and stays as it is in between: news on the board must not put another entry under Enter.
+ */
+function SearchWindow(props: SearchProps) {
+  const { startWith = "", onClose, locale } = props;
+  const ar = locale === "ar";
+  const id = useId();
+  const [query, setQuery] = useState(startWith);
+  const [found, setFound] = useState(() => search(props, startWith));
   const [activeIdx, setActiveIdx] = useState(0);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const optionId = (idx: number) => `${id}option-${idx}`;
 
-  useEffect(() => {
-    if (!open) {
-      setQuery("");
-      setActiveIdx(0);
-      return;
-    }
-    const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
-    return () => window.clearTimeout(timer);
-  }, [open]);
-
-  const allItems = useMemo<CommandPaletteItem[]>(() => {
-    const items: CommandPaletteItem[] = [
-      {
-        id: "act_exec_gm",
-        group: "actions",
-        title: ar ? "فتح غرفة Executive GM الذهبية" : "Open Golden Executive GM",
-        subtitle: ar ? "رؤية المحفظة الكاملة والمتابعات الحية" : "Full portfolio overview & live follow-ups",
-        badge: "GM",
-        keywords: "gm executive boss golden مدير تنفيذي",
-        onSelect: () => {
-          onClose();
-          onOpenExecutiveGm();
-        },
-      },
-      {
-        id: "act_all_projects",
-        group: "actions",
-        title: ar ? "عرض جميع المشاريع" : "View all projects",
-        subtitle: `${visibleProjects.length}`,
-        keywords: "all projects portfolio مشاريع الكل",
-        onSelect: () => {
-          onClose();
-          onSelectProject(null, "focus");
-        },
-      },
-      {
-        id: "act_preflight",
-        group: "actions",
-        title: ar ? "فحص ما قبل الإقلاع (Pre-Flight Doctor)" : "Run Pre-Flight Flight Check",
-        subtitle: ar ? "المزوّدون، Git، تعارضات ownedPaths، الكاش" : "Providers, Git, ownedPaths conflicts, cache",
-        badge: "Doctor",
-        keywords: "preflight doctor health heal فحص صحة",
-        onSelect: () => {
-          onClose();
-          onRunPreflight();
-        },
-      },
-      {
-        id: "act_settings",
-        group: "actions",
-        title: ar ? "فتح الإعدادات" : "Open Settings Studio",
-        keywords: "settings config models capabilities إعدادات نماذج",
-        onSelect: () => {
-          onClose();
-          onOpenSettings();
-        },
-      },
-      {
-        id: "act_github",
-        group: "actions",
-        title: ar ? "استيراد مستودع من GitHub" : "Import GitHub Repository",
-        keywords: "github import repo clone استيراد مستودع",
-        onSelect: () => {
-          onClose();
-          onOpenGithubImport();
-        },
-      },
-      {
-        id: "act_lang",
-        group: "actions",
-        title: ar ? "التبديل إلى English (LTR)" : "Switch to العربية (RTL)",
-        keywords: "language arabic english rtl ltr لغة عربي إنجليزي",
-        onSelect: () => {
-          onClose();
-          onToggleLocale();
-        },
-      },
-      {
-        id: "act_refresh",
-        group: "actions",
-        title: ar ? "تحديث اللوحة الآن" : "Refresh Board Now",
-        keywords: "refresh sync reload تحديث مزامنة",
-        onSelect: () => {
-          onClose();
-          onRefresh();
-        },
-      },
-    ];
-
-    for (const p of visibleProjects) {
-      const prog = computeProjectProgress(p.projectId, snapshot.tasks, snapshot.subtasks);
-      items.push({
-        id: `proj_${p.projectId}`,
-        group: "projects",
-        title: p.name,
-        subtitle: p.ultimateGoal?.trim()
-          ? p.ultimateGoal.trim().slice(0, 72)
-          : ar
-            ? "بلا هدف محدد بعد"
-            : "No goal set yet",
-        badge: `${prog.verifiedPct}%`,
-        keywords: `${p.name} ${p.projectId} ${p.ultimateGoal ?? ""}`,
-        onSelect: () => {
-          onClose();
-          onSelectProject(p.projectId, "plan");
-        },
-      });
-      items.push({
-        id: `proj_gm_${p.projectId}`,
-        group: "projects",
-        title: ar ? `محادثة GM — ${p.name}` : `GM Chat — ${p.name}`,
-        subtitle: ar ? "فتح محادثة مدير المشروع" : "Open project GM thread",
-        badge: "GM",
-        keywords: `gm chat ${p.name} محادثة مدير`,
-        onSelect: () => {
-          onClose();
-          onOpenProjectGm(p.projectId);
-        },
-      });
-    }
-
-    for (const d of snapshot.decisions.filter((x) => x.status === "open").slice(0, 10)) {
-      items.push({
-        id: `dec_${d.id}`,
-        group: "pending",
-        title: d.prompt,
-        subtitle: ar ? "قرار بانتظارك" : "Open decision",
-        badge: ar ? "قرار" : "Decision",
-        keywords: d.prompt,
-        onSelect: () => {
-          onClose();
-          onSelectProject(d.projectId, "focus");
-        },
-      });
-    }
-
-    for (const e of snapshot.escalations.filter((x) => x.level === "human").slice(0, 10)) {
-      items.push({
-        id: `esc_${e.id}`,
-        group: "pending",
-        title: e.plainSummary || e.obstacleSummary,
-        subtitle: ar ? "تصعيد يحتاج قرارك" : "Escalation needing owner",
-        badge: "L3",
-        keywords: `${e.plainSummary} ${e.obstacleSummary}`,
-        onSelect: () => {
-          onClose();
-          onSelectProject(e.projectId, "focus");
-        },
-      });
-    }
-
-    const activeTasks = snapshot.tasks
-      .filter((t) => t.stage === "doing" || t.stage === "review" || t.stage === "blocked")
-      .slice(0, 24);
-    for (const t of activeTasks) {
-      items.push({
-        id: `task_${t.id}`,
-        group: "tasks",
-        title: t.title,
-        subtitle: snapshot.projects.find((p) => p.projectId === t.projectId)?.name ?? "",
-        badge: t.stage,
-        keywords: `${t.title} ${t.stage}`,
-        onSelect: () => {
-          onClose();
-          onSelectProject(t.projectId, "plan");
-        },
-      });
-    }
-
-    return items;
-  }, [
-    ar,
-    snapshot.decisions,
-    snapshot.escalations,
-    snapshot.projects,
-    snapshot.subtasks,
-    snapshot.tasks,
-    visibleProjects,
-    onClose,
-    onOpenExecutiveGm,
-    onOpenGithubImport,
-    onOpenProjectGm,
-    onOpenSettings,
-    onRefresh,
-    onRunPreflight,
-    onSelectProject,
-    onToggleLocale,
-  ]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return allItems.slice(0, 16);
-    const terms = q.split(/\s+/).filter(Boolean);
-    return allItems
-      .filter((item) => {
-        const hay = `${item.title} ${item.subtitle ?? ""} ${item.keywords}`.toLowerCase();
-        return terms.every((t) => hay.includes(t));
-      })
-      .slice(0, 20);
-  }, [allItems, query]);
-
-  useEffect(() => {
-    setActiveIdx(0);
-  }, [query]);
+  const choose = (entry: Entry) => {
+    onClose();
+    entry.run();
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "ArrowDown") {
+    if (e.nativeEvent.isComposing || found.length === 0) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      if (filtered.length > 0) setActiveIdx((i) => (i + 1) % filtered.length);
-    } else if (e.key === "ArrowUp") {
+      const next = (activeIdx + (e.key === "ArrowDown" ? 1 : -1) + found.length) % found.length;
+      setActiveIdx(next);
+      document.getElementById(optionId(next))?.scrollIntoView?.({ block: "nearest" });
+    } else if (e.key === "Enter") {
       e.preventDefault();
-      if (filtered.length > 0) setActiveIdx((i) => (i - 1 + filtered.length) % filtered.length);
-    } else if (e.key === "Enter" && filtered[activeIdx]) {
-      e.preventDefault();
-      filtered[activeIdx]!.onSelect();
+      choose(found[activeIdx]!);
     }
   };
 
-  const groupLabel = (g: CommandPaletteItem["group"]) => {
-    if (g === "actions") return ar ? "إجراءات سريعة" : "Quick Actions";
-    if (g === "projects") return ar ? "المشاريع" : "Projects";
-    if (g === "pending") return ar ? "بانتظارك" : "Needs You";
-    return ar ? "المهام النشطة" : "Active Tasks";
-  };
-
+  const name = ar ? arabic`بحث سريع` : "Quick search";
   return (
-    <ModalPortal open={open} onClose={onClose}>
-      <div
-        className="cc-modal-backdrop cc-palette-backdrop"
-        onClick={onClose}
-      >
-        <div
-          className="cc-modal-dialog cc-palette-dialog"
-          role="dialog"
-          aria-modal="true"
-          aria-label={ar ? "لوحة الأوامر السريعة" : "Command Palette"}
-          dir={ar ? "rtl" : "ltr"}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="cc-palette-input-row">
-            <input
-              ref={inputRef}
-              type="search"
-              className="cc-palette-input"
-              dir={detectFirstWordDir(query, ar ? "rtl" : "ltr")}
-              placeholder={
-                ar
-                  ? "ابحث عن مشروع أو مهمة أو إجراء... (Ctrl+K)"
-                  : "Jump to a project, task, or command... (Ctrl+K)"
-              }
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={handleKeyDown}
-            />
-            <button
-              type="button"
-              className="cc-btn cc-btn-sm"
-              onClick={onClose}
-            >
-              Esc
-            </button>
-          </div>
-
-          <div className="cc-palette-list" role="listbox">
-            {filtered.length === 0 ? (
-              <p className="cc-palette-empty">
-                {ar ? "لا توجد نتائج مطابقة." : "No matching commands or items."}
-              </p>
-            ) : (
-              filtered.map((item, idx) => {
-                const showGroup = idx === 0 || filtered[idx - 1]!.group !== item.group;
-                const active = idx === activeIdx;
-                return (
-                  <div key={item.id}>
-                    {showGroup ? (
-                      <div className="cc-palette-group-label">{groupLabel(item.group)}</div>
-                    ) : null}
+    <div className="cc-modal-backdrop" dir={ar ? "rtl" : "ltr"}>
+      <div className="cc-sheet" role="dialog" aria-modal="true" aria-labelledby={`${id}name`}>
+        <div className="cc-sheet-head">
+          <h2 id={`${id}name`}>{name}</h2>
+          <button type="button" className="cc-round-btn" onClick={onClose} aria-label={ar ? arabic`إغلاق` : "Close"}>
+            <span aria-hidden="true">×</span>
+          </button>
+        </div>
+        <input
+          data-cc-autofocus=""
+          type="search"
+          className="cc-field"
+          role="combobox"
+          aria-label={ar ? arabic`ابحث في كل شيء` : "Search everything"}
+          aria-autocomplete="list"
+          aria-expanded={found.length > 0}
+          aria-controls={`${id}list`}
+          aria-activedescendant={found.length > 0 ? optionId(activeIdx) : undefined}
+          autoComplete="off"
+          dir={typedTextDir(query, locale)}
+          placeholder={ar ? arabic`ابحث عن أي شيء` : "Find anything"}
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setFound(search(props, e.target.value));
+            setActiveIdx(0);
+          }}
+          onKeyDown={handleKeyDown}
+        />
+        <div className="cc-sheet-rows">
+          <div role="listbox" id={`${id}list`} aria-label={name} className="cc-found">
+            {[...new Set(found.map((entry) => entry.group))].map((group) => (
+              <div key={group} role="group" aria-label={GROUPS[group][locale]}>
+                <div className="cc-list-heading" aria-hidden="true">
+                  {GROUPS[group][locale]}
+                </div>
+                {found.map((entry, idx) =>
+                  entry.group !== group ? null : (
                     <button
+                      key={entry.id}
                       type="button"
                       role="option"
-                      aria-selected={active}
-                      className={`cc-palette-item${active ? " cc-palette-item-active" : ""}`}
-                      onMouseEnter={() => setActiveIdx(idx)}
-                      onClick={item.onSelect}
+                      id={optionId(idx)}
+                      // The arrow keys choose while the search field keeps the focus, so Tab does not
+                      // have to walk through the whole list.
+                      tabIndex={-1}
+                      aria-selected={idx === activeIdx}
+                      className="cc-found-row"
+                      // Not "enter": the list also scrolls below a mouse that nobody moves.
+                      onMouseMove={() => setActiveIdx(idx)}
+                      onClick={() => choose(entry)}
                     >
-                      <div className="cc-palette-item-text">
-                        <span className="cc-palette-item-title" dir={detectFirstWordDir(item.title, ar ? "rtl" : "ltr")}>
-                          {item.title}
+                      <span className="cc-found-title" dir={resolveTextDir(entry.title, locale)}>
+                        {entry.title}
+                      </span>
+                      {entry.note || entry.state ? (
+                        <span className="cc-result-meta">
+                          {entry.note ? <bdi className="cc-found-note">{entry.note}</bdi> : null}
+                          {entry.state ? <span>{entry.state}</span> : null}
                         </span>
-                        {item.subtitle ? (
-                          <span className="cc-palette-item-sub" dir="auto">
-                            {item.subtitle}
-                          </span>
-                        ) : null}
-                      </div>
-                      {item.badge ? (
-                        <span className="cc-meta-chip cc-ltr-num">{item.badge}</span>
                       ) : null}
                     </button>
-                  </div>
-                );
-              })
-            )}
+                  ),
+                )}
+              </div>
+            ))}
           </div>
-
-          <div className="cc-palette-footer" aria-hidden="true">
-            <span>{ar ? "↑↓ للتنقل" : "↑↓ navigate"}</span>
-            <span>{ar ? "↵ للفتح" : "↵ open"}</span>
-            <span>{ar ? "Esc للإغلاق" : "Esc close"}</span>
-          </div>
+          {/* Always there: a screen reader tells only what changes in it. */}
+          <p className="cc-owner-card-note" role="status">
+            {found.length > 0 ? null : ar ? arabic`لا شيء بهذا الاسم. جرّب كلمة أخرى.` : "Nothing found. Try another word."}
+          </p>
         </div>
       </div>
-    </ModalPortal>
+    </div>
   );
 }

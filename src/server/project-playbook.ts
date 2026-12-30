@@ -18,8 +18,8 @@ export function captureLessonFromFailure(
     pinned?: boolean;
   },
 ): ProjectLesson | null {
-  const anti = redactSensitiveText(input.antiPattern).replace(/\s+/g, " ").trim().slice(0, 220);
-  const fix = redactSensitiveText(input.fixPattern).replace(/\s+/g, " ").trim().slice(0, 220);
+  const anti = redactSensitiveText(input.antiPattern).replace(/\s+/g, " ").trim().slice(0, 320);
+  const fix = redactSensitiveText(input.fixPattern).replace(/\s+/g, " ").trim().slice(0, 320);
   if (!anti || !fix) return null;
   try {
     return db.recordProjectLesson({

@@ -2,7 +2,6 @@
  * Shared project identity helpers matching `bb-homepage` exactly:
  * - Deterministic monogram letter (skips generic prefixes like `bb`, `plugin`, `the`, `my`)
  * - Deterministic FNV-1a palette index (0..7)
- * - 8 matching accent hex colors for borders, tinted headers, and filter chips
  *
  * Intentionally free of `zod` and Node-only imports so it stays browser-safe.
  */
@@ -10,18 +9,6 @@
 export const MONOGRAM_COLOR_COUNT = 8;
 
 const GENERIC_WORDS = new Set(["bb", "plugin", "the", "my"]);
-
-/** Matches `bb-homepage/src/project-monogram.css` order (emerald, teal, sky, indigo, violet, pink, amber, red). */
-export const PROJECT_ACCENT_HEX: readonly string[] = [
-  "#10b981",
-  "#14b8a6",
-  "#0ea5e9",
-  "#6366f1",
-  "#8b5cf6",
-  "#ec4899",
-  "#f59e0b",
-  "#ef4444",
-] as const;
 
 function words(name: string): string[] {
   const base = name.trim().replace(/^@[^/]+\//u, "").split("/").at(-1) ?? "";
@@ -50,10 +37,6 @@ export function projectMonogramColor(name: string): number {
     hash = Math.imul(hash, 0x01000193);
   }
   return (hash >>> 0) % MONOGRAM_COLOR_COUNT;
-}
-
-export function projectAccentHex(name: string): string {
-  return PROJECT_ACCENT_HEX[projectMonogramColor(name)] ?? PROJECT_ACCENT_HEX[0]!;
 }
 
 export function buildProjectIconUrl(projectId: string): string {

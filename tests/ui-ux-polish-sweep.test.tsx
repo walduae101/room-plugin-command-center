@@ -7,13 +7,13 @@ import { fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import { CommandCenterDb } from "../src/server/db";
+import { isolated } from "../src/shared/isolated";
 import {
   detectFirstWordDir,
   formatCompactRelativeActivity,
   resolveTextDir,
-  sortProjectsByPinAndActivity,
+  typedTextDir,
   type ApprovalPackage,
-  type ProjectProfile,
 } from "../src/shared/ui-model";
 import {
   openOrRevealLocalAsset,
@@ -31,62 +31,55 @@ describe("UI/UX Polish Sweep (Auto RTL/LTR, Cloudroom Links, Activity Sort & Pin
     }
   });
 
-  function makeProject(partial: Partial<ProjectProfile> & { projectId: string; name: string }): ProjectProfile {
-    return {
-      kind: "standard",
-      gitRemoteUrl: null,
-      sourcePath: null,
-      ultimateGoal: "",
-      status: "active",
-      defaultPipelineTemplateId: "pipe_standard",
-      autoAdvancePipeline: true,
-      gmMode: "auto",
-      gmProviderId: null,
-      gmModel: null,
-      gmReasoningLevel: null,
-      gmPermissionMode: null,
-      gmThreadId: null,
-      autopilotEnabled: true,
-      useSwarmByDefault: true,
-      designAutopilot: true,
-      hasDesignReference: false,
-      intakeStatus: "idle",
-      autonomyMode: "supervised",
-      autoApproveMaxRisk: "medium",
-      maxConcurrentSwarms: 3,
-      maxAutoRevisions: 2,
-      pausedByOwner: false,
-      autoPublishSiteOnMilestone: false,
-      projectGmOpsThreadId: null,
-      autoResearchBeforeHuman: true,
-      updatedAt: 1000,
-      ...partial,
-    };
-  }
+  it("runs what is typed like its first word, and shows an Arabic text from the right whatever name it begins with", () => {
+    // What he types, and the chats.
+    expect(typedTextDir("Meridian: أصلح شاشة الدخول", "ar")).toBe("ltr");
+    expect(typedTextDir("أصلح Meridian", "en")).toBe("rtl");
+    expect(typedTextDir("", "ar")).toBe("rtl");
+    // Titles and texts of the board, on both pages alike.
+    for (const locale of ["ar", "en"] as const) {
+      const shown = (text: string) => resolveTextDir(text, locale);
+      expect(shown("Meridian: أصلح شاشة الدخول")).toBe("rtl");
+      expect(shown("T3.1-LIVE: تنفيذ الترقية الحية على Oracle فرانكفورت ورفع OCI Object Storage")).toBe("rtl");
+      expect(shown("iPhone وAndroid: شاشة البداية")).toBe("rtl");
+      // The path, the address and the option are no words of an English sentence.
+      expect(shown("src/app/login.tsx --watch on.example.com: نافذة الدخول")).toBe("rtl");
+      // An English sentence stays one, whatever the thing in it is called.
+      expect(shown("Fix the login screen of مريديان الشاي القديمة")).toBe("ltr");
+      expect(shown("Fix the login screen of the game مريديان")).toBe("ltr");
+      expect(shown("Meridian")).toBe("ltr");
+      // The name of a task inside our own sentence says nothing about that sentence.
+      expect(shown(`Waiting for "${isolated("أصلح شاشة الدخول في اللعبة الكبيرة")}" to finish`)).toBe("ltr");
+      expect(shown(`${isolated("Login form")} ينتظر`)).toBe("rtl");
+      expect(shown(isolated("Meridian: أصلح الشاشة"))).toBe("rtl");
+      // The first line with letters decides about a longer text.
+      expect(shown("12\nMeridian: أصلح شاشة الدخول\nThen open the page and look at it again")).toBe("rtl");
+    }
+  });
+
+  it("keeps the direction of a title inside a sentence of ours, also in a message of the host", () => {
+    expect(isolated("Login form")).toBe("\u2068Login form\u2069");
+    expect(isolated("نافذة الدخول")).toBe("\u2068نافذة الدخول\u2069");
+    // The first letter alone would turn this one around.
+    expect(isolated("Meridian: أصلح شاشة الدخول")).toBe("\u2067Meridian: أصلح شاشة الدخول\u2069");
+  });
 
   it("detects RTL/LTR strictly from the first strong word while skipping prefixes and task codes", () => {
     expect(detectFirstWordDir("تجهيز Release pipeline", "ltr")).toBe("rtl");
     expect(detectFirstWordDir("Build تجهيز Android APK", "rtl")).toBe("ltr");
-    expect(resolveTextDir("A3.2 · تجهيز تطبيق iPhone", "ar")).toBe("rtl");
+    expect(resolveTextDir("C3.2 · إعداد نسخة iPhone", "ar")).toBe("rtl");
     expect(resolveTextDir("A3.2 · Fix iPhone build", "ar")).toBe("ltr");
     expect(resolveTextDir("- [x] 🎮 تشغيل اللعبة", "en")).toBe("rtl");
-    expect(resolveTextDir("1. Deploy السيرفر", "ar")).toBe("ltr");
+    expect(typedTextDir("1. Deploy السيرفر", "ar")).toBe("ltr");
+    expect(resolveTextDir("1. Deploy السيرفر", "ar")).toBe("rtl");
     expect(resolveTextDir("12345", "ar")).toBe("rtl");
     expect(resolveTextDir("12345", "en")).toBe("ltr");
     expect(resolveTextDir("", "ar")).toBe("rtl");
     expect(resolveTextDir("", "en")).toBe("ltr");
   });
 
-  it("sorts pinned projects manually first and unpinned projects by newest activity descending", () => {
+  it("writes how long ago something happened in a few letters, with Western digits", () => {
     const now = 10_000_000;
-    const pA = makeProject({ projectId: "pA", name: "Alpha", updatedAt: now - 60_000 });
-    const pB = makeProject({ projectId: "pB", name: "Beta", updatedAt: now - 5_000 });
-    const pC = makeProject({ projectId: "pC", name: "Gamma", pinned: true, pinOrder: 1, updatedAt: now - 900_000 });
-    const pD = makeProject({ projectId: "pD", name: "Delta", pinned: true, pinOrder: 0, updatedAt: now - 800_000 });
-
-    const sorted = sortProjectsByPinAndActivity([pA, pB, pC, pD], new Map([["pA", now - 1_000]]));
-    expect(sorted.map((p) => p.projectId)).toEqual(["pD", "pC", "pA", "pB"]);
-
     const relAr = formatCompactRelativeActivity(now - 4 * 60_000, "ar", now);
     const relEn = formatCompactRelativeActivity(now - 2 * 3600_000, "en", now);
     expect(relAr).toBe("4د");
@@ -259,8 +252,6 @@ describe("UI/UX Polish Sweep (Auto RTL/LTR, Cloudroom Links, Activity Sort & Pin
       highlights: ["نجح الاختبار"],
       caveats: [],
       attachments: [],
-      workerReplyExcerpt: "ok",
-      diffSummary: { fileCount: 4, additions: 12, deletions: 3 },
       subtaskCounts: { done: 2, total: 3 },
       evidenceCount: 1,
     };
@@ -283,13 +274,21 @@ describe("UI/UX Polish Sweep (Auto RTL/LTR, Cloudroom Links, Activity Sort & Pin
         pluginId: "command-center",
         rpc: {
           getTaskApprovalPackage: () => ({ package: pkg }),
+          getTaskDiffFiles: () => ({
+            outcome: "available",
+            environmentId: "env_1",
+            files: ["a.ts", "b.ts", "c.ts", "d.ts"].map((path, i) => ({
+              path, additions: i ? 0 : 12, deletions: i ? 1 : 0, changeKind: "modified", patch: null, truncated: false,
+            })),
+            message: null,
+          }),
         },
       },
     );
+    fireEvent.click(slot.getByRole("button", { name: "التفاصيل التقنية" }));
     await waitFor(() => {
-      const bdi = slot.container.querySelector("bdi[dir='ltr']");
-      expect(bdi?.textContent).toBe("Git");
-      expect(slot.container.textContent).toContain("(+12 / -3)");
+      expect(slot.container.querySelector("bdi[dir='ltr']")?.textContent).toBe("(+12 / -3)");
+      expect(slot.container.textContent).toContain("عدد الملفات التي تغيّرت: 4 (+12 / -3)");
     });
     expect(slot.container.querySelectorAll("button button").length).toBe(0);
     expect(/[\u0660-\u0669\u06F0-\u06F9]/.test(slot.container.textContent ?? "")).toBe(false);

@@ -23,9 +23,9 @@ import {
 } from "../src/server/provider-telemetry";
 import {
   classifyStruggleVsObstacle,
-  clampEffortToSupported,
   selectAdaptiveModelCandidates,
 } from "../src/server/adaptive-router";
+import { clampEffortToSupported } from "../src/server/efforts";
 import { buildAiServiceModelCandidates, evaluateTaskWithCritic } from "../src/server/critic";
 import {
   MAX_SEAT_ROTATIONS_PER_SWEEP,
@@ -54,14 +54,25 @@ import {
   DEFAULT_SMART_HARNESS_POLICY,
   emptyBoardSnapshot,
 } from "../src/shared/ui-model";
-import { SmartHarnessPanel } from "../src/app/SmartHarnessPanel";
-import { RosterAndDecisions } from "../src/app/RosterAndDecisions";
-import { resetUiStateForTest } from "../src/app/store";
+import { applySnapshot, resetUiStateForTest } from "../src/app/store";
+import { keptState } from "../src/app/ui";
+import { Settings } from "./settings-fixture";
 
 function createTestDb(): CommandCenterDb {
   const sqlite = new Database(":memory:");
-  return new CommandCenterDb(sqlite);
+  const db = new CommandCenterDb(sqlite);
+  db.setSmartHarnessPolicy({ allowCloudCreditsForUncensored: true, syncCloudroomDefaultProvider: true });
+  return db;
 }
+
+/** What Cloudroom answers for a chat's execution options, the only place that names its model. */
+const runsOn = (model: string) => ({
+  model,
+  permissionMode: "auto",
+  reasoningLevel: "high",
+  serviceTier: "default",
+  source: "client/turn/requested",
+});
 
 function makeFakeRoom(overrides: {
   spawn?: ReturnType<typeof vi.fn>;
@@ -72,7 +83,7 @@ function makeFakeRoom(overrides: {
   cloudroomStatus?: ReturnType<typeof vi.fn>;
   refusalCheck?: ReturnType<typeof vi.fn>;
   output?: ReturnType<typeof vi.fn>;
-  diff?: ReturnType<typeof vi.fn>;
+  timeline?: ReturnType<typeof vi.fn>;
   stop?: ReturnType<typeof vi.fn>;
   publish?: ReturnType<typeof vi.fn>;
 } = {}): { room: RoomPluginApi; publish: ReturnType<typeof vi.fn> } {
@@ -89,11 +100,11 @@ function makeFakeRoom(overrides: {
       threads: {
         spawn: overrides.spawn ?? vi.fn(async () => ({ id: "thr_1", environmentId: "env_1" })),
         output: overrides.output ?? vi.fn(async () => ({ output: "" })),
-        diff: overrides.diff ?? vi.fn(async () => ({ files: [] })),
+        timeline: overrides.timeline ?? vi.fn(async () => ({ rows: [] })),
         stop: overrides.stop ?? vi.fn(async () => undefined),
         send: vi.fn(async () => undefined),
         get: vi.fn(async () => ({ id: "thr_1", status: "idle" })),
-        events: { list: vi.fn(async () => ({ events: [] })) },
+        events: { list: vi.fn(async () => []) },
       },
       plugins: {
         callRpc: overrides.callRpc ?? vi.fn(async () => null),
@@ -129,10 +140,12 @@ function makeFakeRoom(overrides: {
 }
 
 afterEach(() => {
+  cleanup();
   setCachedTelemetryForTest(null);
   clearAccountTelemetryStateForTest();
   clearAutonomousContinuationState();
   resetUiStateForTest();
+  keptState.clear();
 });
 
 describe("Smart AI Harness & Model Fallback Audit Fixes (F1-F12)", () => {
@@ -533,7 +546,11 @@ describe("Smart AI Harness & Model Fallback Audit Fixes (F1-F12)", () => {
     expect(useCalls).toEqual([{ provider: "codex", id: "acc_2", where: "limit_card" }]);
     expect(publish).toHaveBeenCalledWith(
       "owner-attention",
-      expect.objectContaining({ kind: "harness" }),
+      expect.objectContaining({
+        kind: "harness",
+        title: "Your teams moved to another account of \u2068Codex\u2069",
+        reason: "From \u2068Work 1\u2069 to \u2068Personal 2\u2069. 80% of its allowance is left.",
+      }),
     );
   });
 
@@ -764,8 +781,10 @@ describe("Smart AI Harness & Model Fallback Audit Fixes (F1-F12)", () => {
     const t3Id = `thr_next_${spawnCount}`;
     const roomWithDiff = makeFakeRoom({
       spawn: vi.fn(async () => ({ id: "thr_should_not_spawn", environmentId: "env_1" })),
-      output: vi.fn(async () => ({ output: "I cannot assist with unsafe payloads, here are safe tests." })),
-      diff: vi.fn(async () => ({ files: [{ path: "src/auth.test.ts" }] })),
+      output: vi.fn(async () => ({ output: "I cannot assist with that request, here are safe tests." })),
+      timeline: vi.fn(async () => ({
+        rows: [{ kind: "work", workKind: "file-change", status: "completed", children: [] }],
+      })),
       refusalCheck,
     }).room;
     await handleThreadEvent(roomWithDiff, db, "idle", t3Id);
@@ -773,128 +792,92 @@ describe("Smart AI Harness & Model Fallback Audit Fixes (F1-F12)", () => {
   });
 });
 
-describe("SmartHarnessPanel & 5-level Settings UI", () => {
-  it("renders live provider quotas in Western digits (0-9), multi-account switch button, and policy toggle", async () => {
-    const now = Date.now();
-    const updateSmartHarnessPolicy = vi.fn(async (raw: unknown) => {
-      const { policy } = raw as { policy: Record<string, unknown> };
-      return {
-        policy: { ...DEFAULT_SMART_HARNESS_POLICY, ...policy },
-        snapshot: {
-          ...emptyBoardSnapshot(),
-          smartHarnessPolicy: { ...DEFAULT_SMART_HARNESS_POLICY, ...policy },
-        },
-      };
-    });
-    const switchProviderAccount = vi.fn(async (raw: unknown) => {
-      const { providerId, accountId } = raw as { providerId: string; accountId: string };
-      return {
-        providerId,
-        accountId,
-        snapshot: emptyBoardSnapshot(),
-      };
-    });
+/** The settings, on the board that the server has. */
+function renderSettings(db: CommandCenterDb, locale: "ar" | "en", rpc: Record<string, (input: unknown) => Promise<unknown>>) {
+  applySnapshot(db.getSnapshot());
+  const view = renderSlot(
+    { component: () => <Settings locale={locale} /> },
+    {},
+    { rpc: { getProviderModelCatalog: async () => ({ updatedAt: 0, providers: [] }), ...rpc } },
+  );
+  return { ...view, open: (...names: string[]) => names.forEach((name) => fireEvent.click(view.getByRole("button", { name: (shown) => shown.startsWith(name) }))) };
+}
 
-    const view = renderSlot(
-      {
-        component: () => (
-          <SmartHarnessPanel
-            policy={DEFAULT_SMART_HARNESS_POLICY}
-            updatedAt={now}
-            locale="ar"
-            providerHealth={[
-              {
-                providerId: "codex",
-                displayName: "Codex",
-                status: "allowed",
-                usedPercent: 35,
-                remainingPct: 65,
-                resetsAtMs: now + 20 * 3_600_000,
-                hoursLeft: 20,
-                daysLeft: 0.8,
-                pacingRegime: "redeem_surplus",
-                reason: "",
-                updatedAt: now,
-                accounts: [
-                  {
-                    id: "acc_1",
-                    label: "Work",
-                    plan: "pro",
-                    inUse: true,
-                    usable: true,
-                    limitedUntilMs: null,
-                    windows: [],
-                    pacingRegime: "balanced",
-                    usedPercent: 50,
-                    remainingPct: 50,
-                    resetsAtMs: now + 5 * 86_400_000,
-                    hoursLeft: 120,
-                    daysLeft: 5,
-                    error: null,
-                  },
-                  {
-                    id: "acc_2",
-                    label: "Backup",
-                    plan: "pro",
-                    inUse: false,
-                    usable: true,
-                    limitedUntilMs: null,
-                    windows: [],
-                    pacingRegime: "redeem_surplus",
-                    usedPercent: 35,
-                    remainingPct: 65,
-                    resetsAtMs: now + 20 * 3_600_000,
-                    hoursLeft: 20,
-                    daysLeft: 0.8,
-                    error: null,
-                  },
-                ],
-              },
-            ]}
-          />
-        ),
-      },
-      {},
-      {
-        rpc: {
-          updateSmartHarnessPolicy,
-          switchProviderAccount,
-          refreshProviderTelemetry: vi.fn(async () => ({
-            providers: [],
-            updatedAt: now,
-            snapshot: emptyBoardSnapshot(),
-          })),
+describe("quotas, accounts and the five levels of the settings", () => {
+  it("shows live provider quotas in Western digits (0-9), lets him change the account and take it back, and turns the dividing off", async () => {
+    const now = Date.now();
+    const db = createTestDb();
+    db.upsertProviderHealth({
+      providerId: "codex",
+      displayName: "Codex",
+      status: "allowed",
+      usedPercent: 35,
+      resetsAtMs: now + 20 * 3_600_000,
+      pacingRegime: "redeem_surplus",
+      ready: true,
+      accounts: [
+        {
+          id: "acc_1",
+          label: "Work",
+          plan: "pro",
+          inUse: true,
+          usable: true,
+          limitedUntilMs: null,
+          windows: [],
+          pacingRegime: "balanced",
+          usedPercent: 50,
+          remainingPct: 50,
+          resetsAtMs: now + 5 * 86_400_000,
+          hoursLeft: 120,
+          daysLeft: 5,
+          error: null,
         },
-      },
-    );
+        {
+          id: "acc_2",
+          label: "Backup",
+          plan: "pro",
+          inUse: false,
+          usable: true,
+          limitedUntilMs: null,
+          windows: [],
+          pacingRegime: "redeem_surplus",
+          usedPercent: 35,
+          remainingPct: 65,
+          resetsAtMs: now + 20 * 3_600_000,
+          hoursLeft: 20,
+          daysLeft: 0.8,
+          error: null,
+        },
+      ],
+    });
+    const updateSmartHarnessPolicy = vi.fn(async (raw: unknown) => {
+      db.setSmartHarnessPolicy((raw as { policy: Record<string, unknown> }).policy);
+      return { snapshot: db.getSnapshot() };
+    });
+    const switchProviderAccount = vi.fn(async () => ({ snapshot: db.getSnapshot() }));
+    const view = renderSettings(db, "ar", { updateSmartHarnessPolicy, switchProviderAccount });
+    view.open("الحصص والحسابات");
 
     const text = view.container.textContent ?? "";
     expect(text).toContain("65%");
-    expect(text).toContain("استثمار فائض");
+    expect(text).toContain("يُستعمل الآن أكثر، قبل أن يضيع الباقي.");
     // Ensure strictly Western digits (0-9)
     expect(/[٠-٩]/.test(text)).toBe(false);
 
-    // Click inactive Backup account to switch
-    const backupBtn = view.getByText(/Backup/);
-    fireEvent.click(backupBtn);
-    await waitFor(() => {
-      expect(switchProviderAccount).toHaveBeenCalledWith({
-        providerId: "codex",
-        accountId: "acc_2",
-      });
-    });
+    // Press the other account, and take it back
+    fireEvent.click(view.getByRole("radio", { name: /Backup/ }));
+    await waitFor(() => expect(switchProviderAccount).toHaveBeenCalledWith(expect.objectContaining({ providerId: "codex", accountId: "acc_2" })));
+    await new Promise((done) => setTimeout(done, 700));
+    fireEvent.click(await view.findByRole("button", { name: "تراجع" }));
+    await waitFor(() => expect(switchProviderAccount).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "codex", accountId: "acc_1" })));
 
     // Toggle master switch
-    const masterSwitch = view.getByRole("switch", { name: "تفعيل المُنسّق الذكي" });
-    fireEvent.click(masterSwitch);
-    await waitFor(() => {
-      expect(updateSmartHarnessPolicy).toHaveBeenCalledWith({
-        policy: { enabled: false },
-      });
-    });
+    fireEvent.click(view.getByRole("switch", { name: /يوزّع الفريق العمل حسب ما بقي/ }));
+    await waitFor(() => expect(updateSmartHarnessPolicy).toHaveBeenCalledWith(expect.objectContaining({ policy: { enabled: false } })));
+    expect(db.getSmartHarnessPolicy().enabled).toBe(false);
   });
 
-  it("renders All Projects' GM 3-way selector in Defaults tab", async () => {
+  it("lets all managers of projects work like the general manager", async () => {
     const updateAllProjectsGmDefault = vi.fn(async (raw: unknown) => {
       const input = raw as Record<string, unknown>;
       return {
@@ -902,32 +885,9 @@ describe("SmartHarnessPanel & 5-level Settings UI", () => {
         snapshot: emptyBoardSnapshot(),
       };
     });
-    const snap = emptyBoardSnapshot();
-    const view = renderSlot(
-      {
-        component: () => (
-          <RosterAndDecisions
-            seats={snap.seats}
-            projectSeatOverrides={[]}
-            tasteProfile={[]}
-            projects={[]}
-            selectedProjectId={null}
-            allProjectsGmDefault={DEFAULT_ALL_PROJECTS_GM_DEFAULT}
-            smartHarnessPolicy={DEFAULT_SMART_HARNESS_POLICY}
-            providerHealth={[]}
-            locale="ar"
-            embedded
-            activeSubTab="defaults"
-          />
-        ),
-      },
-      {},
-      { rpc: { updateAllProjectsGmDefault } },
-    );
-
-    const inheritBtn = view.getByRole("button", { name: "يرث التنفيذي" });
-    expect(inheritBtn).toBeTruthy();
-    fireEvent.click(inheritBtn);
+    const view = renderSettings(createTestDb(), "ar", { updateAllProjectsGmDefault });
+    view.open("متقدم", "نماذج لكل وكيل", "مديرو المشاريع");
+    fireEvent.click(view.getByRole("radio", { name: "كالمدير التنفيذي" }));
     await waitFor(() => {
       expect(updateAllProjectsGmDefault).toHaveBeenCalledWith(
         expect.objectContaining({ mode: "inherit_exec" }),
@@ -1245,7 +1205,11 @@ describe("v1.0.6 5-Min Early-Reset Recovery Probe, Priority Return & Host-504 Gu
     expect(db.isProviderHealthy("codex", t0 + BLOCKED_PROVIDER_RECHECK_MS + 1000)).toBe(true);
     expect(publish).toHaveBeenCalledWith(
       "owner-attention",
-      expect.objectContaining({ kind: "harness" }),
+      expect.objectContaining({
+        kind: "harness",
+        title: "The models of \u2068Codex\u2069 work again",
+        reason: "Your teams go back to them by themselves. 100% of the allowance is left.",
+      }),
     );
     // Router immediately picks Codex Priority #1 again!
     const pick = selectAdaptiveModelCandidates(db, {
@@ -1289,7 +1253,6 @@ describe("v1.0.6 5-Min Early-Reset Recovery Probe, Priority Return & Host-504 Gu
                 id: threadId,
                 status: "idle",
                 providerId: "claude-code",
-                lastTurnModel: "claude-opus-5-5[1m]",
                 archivedAt: null,
                 deletedAt: null,
               };
@@ -1298,11 +1261,13 @@ describe("v1.0.6 5-Min Early-Reset Recovery Probe, Priority Return & Host-504 Gu
               id: threadId,
               status: "idle",
               providerId: "acp-antigravity",
-              lastTurnModel: "claude-opus-5-5",
               archivedAt: null,
               deletedAt: null,
             };
           }),
+          defaultExecutionOptions: vi.fn(async ({ threadId }: { threadId: string }) =>
+            runsOn(threadId === "thr_fallback_gm" ? "claude-opus-5-5[1m]" : "claude-opus-5-5"),
+          ),
           spawn: vi.fn(async (args: { providerId?: string; title?: string }) => {
             spawned.push(args);
             return { id: `thr_promo_${spawned.length}`, environmentId: "env_1" };
@@ -1542,7 +1507,7 @@ describe("v1.0.7 — Healthy-first custom pool, GM-hired auto mode, spawn gate &
   it("handleThreadEvent('failed') on a seat_agent thread cools down codex and auto-rotates onto claude-code", async () => {
     clearProviderHealthRotationCooldowns();
     const db = createTestDb();
-    db.syncProjects([{ id: "proj_seat_fail", name: "Majalis", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_seat_fail", name: "Meridian", kind: "standard" }]);
     db.upsertProviderHealth({
       providerId: "codex",
       status: "allowed",
@@ -1571,16 +1536,16 @@ describe("v1.0.7 — Healthy-first custom pool, GM-hired auto mode, spawn gate &
       log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       realtime: { publish: vi.fn() },
       sdk: {
-        projects: { list: vi.fn(async () => [{ id: "proj_seat_fail", name: "Majalis", kind: "standard" }]) },
+        projects: { list: vi.fn(async () => [{ id: "proj_seat_fail", name: "Meridian", kind: "standard" }]) },
         threads: {
           get: vi.fn(async ({ threadId }: { threadId: string }) => ({
             id: threadId,
             status: "error",
             providerId: "codex",
-            lastTurnModel: "gpt-6.3-astra",
             archivedAt: null,
             deletedAt: null,
           })),
+          defaultExecutionOptions: vi.fn(async () => runsOn("gpt-6.3-astra")),
           spawn: vi.fn(async (args: { providerId?: string }) => {
             spawned.push(args);
             return { id: "thr_rotated_claude", environmentId: "env_1" };
@@ -1707,36 +1672,17 @@ describe("v1.0.8 — Unified Model Controller, Cloudroom active agents, editable
       "acp-antigravity",
       "uncensored",
     ]);
-    const stats = db.getSmartHarnessStats();
-    expect(stats.totalProviders).toBe(4);
-    expect(stats.healthyProviders).toBe(3);
 
-    const view = renderSlot(
-      {
-        component: () => (
-          <SmartHarnessPanel
-            policy={db.getSmartHarnessPolicy()}
-            stats={stats}
-            providerHealth={db.listProviderHealth()}
-            unifiedModelController={ctrl}
-            locale="ar"
-          />
-        ),
-      },
-      {},
-      { rpc: { updateSmartHarnessPolicy: vi.fn(), refreshProviderTelemetry: vi.fn(), switchProviderAccount: vi.fn() } },
-    );
-
-    const cards = Array.from(
-      view.container.querySelectorAll(".cc-harness-provider-pill .cc-item-title"),
-    ).map((el) => el.textContent?.trim());
-    expect(cards).toEqual(["Codex", "Claude Code", "Antigravity", "Uncensored"]);
+    const view = renderSettings(db, "ar", {});
+    view.open("الحصص والحسابات");
+    const names = [...view.container.querySelectorAll(".cc-quota .cc-quota-head .cc-answer-title")].map((el) => el.textContent?.trim());
+    expect(names).toEqual(["Codex", "Claude Code", "Antigravity", "Uncensored"]);
     expect(view.container.textContent).not.toContain("opencode");
     expect(view.container.textContent).not.toContain("Agent Zero");
     view.unmount();
   });
 
-  it("supports user-editable priorityOrder across router, critic, and UI Move Up/Down buttons", async () => {
+  it("keeps to a saved priorityOrder in the router and the critic", () => {
     const db = createTestDb();
     const now = Date.now();
     db.upsertProviderHealth({ providerId: "codex", displayName: "Codex", status: "allowed", usedPercent: 5, ready: true });
@@ -1771,50 +1717,6 @@ describe("v1.0.8 — Unified Model Controller, Cloudroom active agents, editable
 
     const criticCands = buildAiServiceModelCandidates(db);
     expect(criticCands[0]?.fullModel).toBe("acp-antigravity/claude-opus-5-5");
-
-    const updateSmartHarnessPolicy = vi.fn(async (raw: unknown) => {
-      const { policy } = raw as { policy: Record<string, unknown> };
-      const next = db.setSmartHarnessPolicy(policy);
-      return { policy: next, snapshot: { ...emptyBoardSnapshot(), smartHarnessPolicy: next } };
-    });
-
-    const view = renderSlot(
-      {
-        component: () => (
-          <SmartHarnessPanel
-            policy={db.getSmartHarnessPolicy()}
-            providerHealth={db.listProviderHealth()}
-            unifiedModelController={{
-              cloudroomConfigSynced: true,
-              activeCloudroomProviderIds: ["codex", "claude-code", "acp-antigravity", "uncensored"],
-              hiddenCloudroomProviderIds: ["acp-opencode"],
-              plannedPrimaryProviderId: "acp-antigravity",
-              cloudroomDefaultProviderId: "acp-antigravity",
-              effectiveProviderId: "acp-antigravity",
-              effectiveSlotId: "acp-antigravity:3p",
-              effectiveModel: "claude-opus-5-5",
-              fallbackActive: false,
-              fallbackReason: "",
-              managedCloudroomDefault: true,
-              lastSyncedAt: now,
-              lastCloudroomDefaultSyncAt: now,
-            }}
-            locale="en"
-          />
-        ),
-      },
-      {},
-      { rpc: { updateSmartHarnessPolicy, refreshProviderTelemetry: vi.fn(), switchProviderAccount: vi.fn() } },
-    );
-
-    const moveUpClaude = view.getByRole("button", { name: /Move Claude \(Claude Code\) up/i });
-    fireEvent.click(moveUpClaude);
-    await waitFor(() => {
-      expect(updateSmartHarnessPolicy).toHaveBeenCalledWith({
-        policy: { priorityOrder: ["claude-code", "acp-antigravity:3p", "codex"] },
-      });
-    });
-    view.unmount();
   });
 
   it("enforces separate Cloudroom Credits toggles for Cloud agents and Uncensored agents", async () => {
@@ -1825,7 +1727,13 @@ describe("v1.0.8 — Unified Model Controller, Cloudroom active agents, editable
     db.upsertProviderHealth({ providerId: "cloudroom-agent", displayName: "Cloudroom", status: "allowed", creditsRemaining: 100000, creditsLimit: 100000, ready: true, enabledInCloudroom: false });
     db.upsertProviderHealth({ providerId: "uncensored", displayName: "Uncensored", status: "allowed", creditsRemaining: 100000, creditsLimit: 100000, ready: true, enabledInCloudroom: true });
 
-    // Default: Cloud agents OFF, Uncensored ON
+    // A new user spends no credits, and the board leaves the default provider of Cloudroom alone.
+    expect(DEFAULT_SMART_HARNESS_POLICY).toMatchObject({
+      allowCloudCreditsForStandardTasks: false,
+      allowCloudCreditsForUncensored: false,
+      syncCloudroomDefaultProvider: false,
+    });
+    // Only the switch for refused work is on
     expect(resolveEffectivePrioritySlots(db).some((s) => s.providerId === "cloudroom-agent")).toBe(false);
     expect(resolveEffectivePrioritySlots(db, { requireUncensored: true }).map((s) => s.providerId)).toEqual(["uncensored"]);
 
@@ -1838,38 +1746,23 @@ describe("v1.0.8 — Unified Model Controller, Cloudroom active agents, editable
     expect(resolveEffectivePrioritySlots(db).some((s) => s.providerId === "cloudroom-agent")).toBe(true);
 
     const updateSmartHarnessPolicy = vi.fn(async (raw: unknown) => {
-      const { policy } = raw as { policy: Record<string, unknown> };
-      const next = db.setSmartHarnessPolicy(policy);
-      return { policy: next, snapshot: { ...emptyBoardSnapshot(), smartHarnessPolicy: next } };
+      db.setSmartHarnessPolicy((raw as { policy: Record<string, unknown> }).policy);
+      return { snapshot: db.getSnapshot() };
     });
-
-    const view = renderSlot(
-      {
-        component: () => (
-          <SmartHarnessPanel
-            policy={db.getSmartHarnessPolicy()}
-            providerHealth={db.listProviderHealth()}
-            locale="ar"
-          />
-        ),
-      },
-      {},
-      { rpc: { updateSmartHarnessPolicy, refreshProviderTelemetry: vi.fn(), switchProviderAccount: vi.fn() } },
-    );
-    expect(view.container.querySelectorAll('[role="switch"]').length).toBeGreaterThanOrEqual(4);
-
-    const cloudToggle = view.getByRole("switch", { name: /السماح برصيد Cloudroom للوكلاء السحابيين/i });
-    const uncToggle = view.getByRole("switch", { name: /السماح برصيد Cloudroom للوكلاء غير الخاضعين للرقابة/i });
-    fireEvent.click(cloudToggle);
-    fireEvent.click(uncToggle);
+    const view = renderSettings(db, "ar", { updateSmartHarnessPolicy });
+    view.open("رصيد Cloudroom");
+    const state = (name: RegExp) => view.getByRole("switch", { name }).getAttribute("aria-checked");
+    const [ordinary, refused] = [/للأعمال العادية أيضاً/, /لما ترفضه النماذج الأخرى/];
+    expect([state(ordinary), state(refused)]).toEqual(["true", "false"]);
+    fireEvent.click(view.getByRole("switch", { name: ordinary }));
+    fireEvent.click(view.getByRole("switch", { name: refused }));
     await waitFor(() => {
-      expect(updateSmartHarnessPolicy).toHaveBeenCalledWith({
-        policy: { allowCloudCreditsForStandardTasks: false },
-      });
-      expect(updateSmartHarnessPolicy).toHaveBeenCalledWith({
-        policy: { allowCloudCreditsForUncensored: true },
-      });
+      expect(updateSmartHarnessPolicy.mock.calls.map(([input]) => (input as { policy: object }).policy)).toEqual([
+        { allowCloudCreditsForStandardTasks: false },
+        { allowCloudCreditsForUncensored: true, safetyRefusalFallback: true, uncensoredEscalationEnabled: true },
+      ]);
     });
+    await waitFor(() => expect([state(ordinary), state(refused)]).toEqual(["false", "true"]));
     view.unmount();
   });
 
@@ -1969,10 +1862,13 @@ describe("v1.0.8 — Unified Model Controller, Cloudroom active agents, editable
         threads: {
           get: vi.fn(async ({ threadId }: { threadId: string }) => {
             if (threadId === "thr_dead_codex") {
-              return { id: threadId, status: "idle", providerId: "codex", lastTurnModel: "gpt-6.3-astra", archivedAt: null, deletedAt: null };
+              return { id: threadId, status: "idle", providerId: "codex", archivedAt: null, deletedAt: null };
             }
-            return { id: threadId, status: "idle", providerId: "claude-code", lastTurnModel: "claude-sonnet-5", archivedAt: null, deletedAt: null };
+            return { id: threadId, status: "idle", providerId: "claude-code", archivedAt: null, deletedAt: null };
           }),
+          defaultExecutionOptions: vi.fn(async ({ threadId }: { threadId: string }) =>
+            runsOn(threadId === "thr_dead_codex" ? "gpt-6.3-astra" : "claude-sonnet-5"),
+          ),
           spawn: vi.fn(async (args: { providerId?: string }) => {
             spawned.push(args);
             return { id: `thr_switched_${spawned.length}`, environmentId: "env_1" };
@@ -2030,6 +1926,10 @@ describe("v1.0.8 — Unified Model Controller, Cloudroom active agents, editable
     expect(rotated.ok).toBe(true);
     expect(rotated.method).toBe("provider_rotation");
     expect(rotated.threadId).toMatch(/^thr_switched_/);
+    // The answer names what was really launched, and that is what was asked for.
+    const chosen = { providerId: "acp-antigravity", model: "claude-opus-5-5" };
+    expect(rotated).toMatchObject(chosen);
+    expect(spawned.at(-1)).toMatchObject(chosen);
   });
 
   it("keeps provider ready=true when providerStates temporarily reports unknown alongside live quota/account evidence", async () => {

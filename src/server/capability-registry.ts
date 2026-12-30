@@ -10,6 +10,11 @@ import type {
   McpCatalogEntry,
   McpConnectorSummary,
 } from "../shared/ui-model";
+import { capabilityInventorySchema, formatSafetyRule } from "../shared/model";
+import { webAddress } from "../shared/web-address";
+import { OWN_COMPUTER_RULE_SHORT, TEST_DEVICE_RULE_SHORT } from "../shared/owner-gates";
+import { fitToSchema } from "./fit-to-schema";
+import { redactSensitiveText } from "./redaction";
 
 const CACHE_TTL_MS = 60_000;
 const KNOWN_CLI_PLUGINS = new Set([
@@ -49,80 +54,16 @@ export function getCachedCapabilities(projectId?: string | null): CapabilityInve
 
 const SAFE_MCP_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
-function isPrivateOrReservedIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a >= 224) return true;
-  return false;
-}
-
-function isBlockedMcpHost(rawHost: string): boolean {
-  const stripped = rawHost.toLowerCase().replace(/^\[|\]$/g, "").trim();
-  if (!stripped) return true;
-  if (
-    stripped === "localhost" ||
-    stripped === "metadata.google.internal" ||
-    stripped === "metadata.goog" ||
-    stripped.endsWith(".internal") ||
-    stripped.endsWith(".local") ||
-    stripped.endsWith(".localhost")
-  ) {
-    return true;
-  }
-  // Block integer, hex, or octal IPv4 obfuscations (e.g. 0xA9FEA9FE, 2852039166).
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(stripped)) return true;
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(stripped)) {
-    return isPrivateOrReservedIpv4(stripped);
-  }
-  // Block private, loopback, link-local, and IPv4-mapped IPv6 addresses.
-  if (stripped.includes(":")) {
-    if (
-      stripped === "::1" ||
-      stripped === "::" ||
-      stripped.startsWith("fc") ||
-      stripped.startsWith("fd") ||
-      stripped.startsWith("fe8") ||
-      stripped.startsWith("fe9") ||
-      stripped.startsWith("fea") ||
-      stripped.startsWith("feb") ||
-      stripped.startsWith("::ffff:") ||
-      stripped.startsWith("0:0:0:0:0:ffff:")
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function isSafeMcpCustomUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    if (parsed.username || parsed.password) return false;
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    if (parsed.protocol === "https:") {
-      return !isBlockedMcpHost(host);
-    }
-    if (parsed.protocol === "http:" && (host === "localhost" || host === "127.0.0.1")) {
-      const port = parsed.port ? Number.parseInt(parsed.port, 10) : 80;
-      return port >= 1024 && port <= 65535;
-    }
-    return false;
-  } catch {
-    return false;
-  }
+  return webAddress(raw, { thisComputer: true }) !== null;
 }
 
 function sanitizeAuthUrl(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
     const parsed = new URL(raw.trim());
-    return parsed.protocol === "https:" ? parsed.toString().slice(0, 1200) : null;
+    // A part of an address leads nowhere.
+    return parsed.protocol === "https:" && parsed.href.length <= 1200 ? parsed.href : null;
   } catch {
     return null;
   }
@@ -165,8 +106,8 @@ function normalizeConnector(raw: unknown): McpConnectorSummary | null {
       typeof obj.toolCount === "number" && Number.isFinite(obj.toolCount)
         ? Math.max(0, Math.round(obj.toolCount))
         : 0,
-    url: typeof obj.url === "string" ? obj.url.slice(0, 600) : null,
-    lastError: typeof obj.lastError === "string" ? obj.lastError.slice(0, 320) : null,
+    url: typeof obj.url === "string" ? redactSensitiveText(obj.url).slice(0, 600) : null,
+    lastError: typeof obj.lastError === "string" ? redactSensitiveText(obj.lastError).slice(0, 320) : null,
   };
 }
 
@@ -376,7 +317,7 @@ export async function discoverHostCapabilities(
     }
   }
 
-  const inventory: CapabilityInventory = {
+  const inventory = fitToSchema<CapabilityInventory>(capabilityInventorySchema, {
     hostId,
     hostName,
     platform,
@@ -386,87 +327,107 @@ export async function discoverHostCapabilities(
     browserGeneration,
     browserHarnessInstalled: detectBrowserHarnessInstalled(),
     computerUseRunning,
-    computerUseActiveThreadIds: computerUseActiveThreadIds.slice(0, 60).map((id) => id.slice(0, 200)),
-    connectors: connectors.slice(0, 60),
-    connectorCatalog: connectorCatalog.slice(0, 60),
+    computerUseActiveThreadIds,
+    connectors,
+    connectorCatalog,
     availablePluginClis,
     skillCount,
     keySkills,
     localModels,
     refreshedAt: now,
-  };
+  });
 
   cachedByProject.set(cacheKey, { inventory, atMs: now });
   return inventory;
 }
 
+/** How each role hands a login, payment or 2FA wall to the owner, with a tool that role has. */
+function safetyHelp(role: "agent" | "gm", allowTakeover: boolean): string {
+  if (role === "gm") return "hand it to the owner with hq_ask_owner_decision";
+  return allowTakeover
+    ? "ask for a live takeover: hq_worker_request_help with takeoverKind"
+    : "ask for help with hq_worker_request_help (live takeover is off here: send no takeoverKind)";
+}
+
 /**
- * Formats a compact, policy-scoped Execution Ladder digest safe for injection into
- * agent system instructions and step prompts.
+ * The safety rule, then a compact ladder of the tools that were really found on this machine and
+ * that the project's policy allows. `maxChars` only ever shortens the tools.
  */
 export function formatCapabilitiesForPrompt(
   inventory: CapabilityInventory | null | undefined,
   policy: ExecutionCapabilityPolicy | null | undefined,
   maxChars = 520,
+  role: "agent" | "gm" = "agent",
+  withoutComputer = false,
 ): string {
-  const lines: string[] = [];
-  const allowBrowser = policy?.allowBrowserAutomation !== false;
-  const allowMcp = policy?.allowMcpConnectors !== false;
-  const allowCu = policy?.allowComputerUse !== false;
-  const allowTerm = policy?.allowPersistentTerminals !== false;
-  const allowCli = policy?.allowExternalPluginsCli !== false;
   const allowTakeover = policy?.allowLiveTakeover !== false;
+  const mcp =
+    policy?.allowMcpConnectors !== false
+      ? (inventory?.connectors ?? []).filter((c) => c.status === "connected")
+      : [];
+  const terminals = policy?.allowPersistentTerminals !== false;
+  const browsers =
+    policy?.allowBrowserAutomation !== false
+      ? [
+          inventory?.browserHarnessInstalled ? "browser-harness" : "",
+          inventory?.browserWindowAvailable ? "room-cli browser" : "",
+        ].filter(Boolean)
+      : [];
+  const gui = policy?.allowComputerUse !== false && inventory?.computerUseRunning === true;
+  const clis =
+    policy?.allowExternalPluginsCli !== false
+      ? ["forage", "github", "secrets", "sites", "storage"].filter((x) =>
+          inventory?.availablePluginClis.includes(x),
+        )
+      : [];
 
-  const connectedMcp = (inventory?.connectors ?? []).filter(
-    (c) => c.status === "connected",
-  );
-  const ladder: string[] = ["1)Code/CLI"];
-  if (allowMcp) {
-    ladder.push(
-      connectedMcp.length > 0
-        ? `2)MCP(${connectedMcp.map((c) => `${c.name}:${c.toolCount}`).join(",")})`
-        : "2)MCP(room-cli connectors)",
-    );
-  }
-  if (allowTerm) ladder.push("3)PTY(room-cli terminal)");
-  if (allowBrowser) {
-    const bBits = [
-      inventory?.browserHarnessInstalled ? "browser-harness" : "",
-      inventory?.browserWindowAvailable ? "room-cli browser" : "",
-    ].filter(Boolean);
-    ladder.push(`4)Browser(${bBits.join("+") || "browser-harness"})`);
-  }
-  if (allowCu && (inventory?.computerUseRunning ?? true)) {
-    ladder.push("5)GUI(room-cli computer-use)");
-  }
-  if (allowCli) {
-    const clis = inventory?.availablePluginClis ?? [];
-    const pick = ["forage", "github", "secrets", "sites", "storage"].filter(
-      (x) => clis.length === 0 || clis.includes(x),
-    );
-    if (pick.length > 0) ladder.push(`6)CLIs(${pick.join(",")})`);
-  }
-  if (allowTakeover) {
-    ladder.push("7)LiveTakeover(hq_worker_request_help+takeoverKind)");
-  }
+  const ladder = [
+    "1)Code/CLI",
+    mcp.length > 0 ? `2)MCP(${mcp.map((c) => `${c.name}:${c.toolCount}`).join(",")})` : "",
+    terminals ? "3)PTY(room-cli terminal)" : "",
+    browsers.length > 0 ? `4)Browser(${browsers.join("+")})` : "",
+    gui ? "5)GUI(room-cli computer-use)" : "",
+    clis.length > 0 ? `6)CLIs(${clis.join(",")})` : "",
+    role === "agent" && allowTakeover ? "7)LiveTakeover" : "",
+  ].filter(Boolean);
+  const tools = [
+    `Tools Ladder: ${ladder.join(" -> ")}.`,
+    mcp.length > 0 ? "MCP: `room-cli connectors search|describe|call <name> <tool>`." : "",
+    terminals ? "Servers: use `room-cli terminal create/wait` (never block on dev server)." : "",
+    gui && !withoutComputer ? "GUI: `room-cli computer-use call run_steps ... --purpose \"...\"` (background first)." : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
-  lines.push(`Tools Ladder: ${ladder.join(" -> ")}.`);
-  if (allowMcp && connectedMcp.length > 0) {
-    lines.push("MCP: `room-cli connectors search|describe|call <name> <tool>`.");
-  }
-  if (allowTerm) {
-    lines.push("Servers: use `room-cli terminal create/wait` (never block on dev server).");
-  }
-  if (allowCu && (inventory?.computerUseRunning ?? true)) {
-    lines.push("GUI: `room-cli computer-use call run_steps ... --purpose \"...\"` (background first).");
-  }
-  if (allowTakeover) {
-    lines.push("Walls (login/2FA/CAPTCHA/UAC/payment/secrets): NEVER bypass; call hq_worker_request_help with takeoverKind.");
-  }
-
-  const out = lines.join(" ");
-  return out.length > maxChars ? `${out.slice(0, maxChars - 3)}...` : out;
+  const switchedOff = [
+    policy?.allowBrowserAutomation === false ? "browser control" : "",
+    policy?.allowMcpConnectors === false ? "MCP connectors" : "",
+    policy?.allowComputerUse === false ? "computer use" : "",
+    policy?.allowPersistentTerminals === false ? "background terminals" : "",
+    policy?.allowExternalPluginsCli === false ? "commands of other plugins" : "",
+    allowTakeover ? "" : "live takeover",
+  ].filter(Boolean);
+  const standing = gui && withoutComputer ? `${TEST_DEVICE_RULE_SHORT} ${OWN_COMPUTER_RULE_SHORT}` : TEST_DEVICE_RULE_SHORT;
+  const rule = [
+    `${formatSafetyRule(safetyHelp(role, allowTakeover))} ${standing}`,
+    switchedOff.length > 0
+      ? `Not allowed in this project (the owner switched it off): ${switchedOff.join(", ")}. Never use it, not even in another way.`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  // The lines about devices come on top: they must not push the tools out.
+  const room = maxChars - (rule.length - standing.length) - 1;
+  if (room < 40) return rule;
+  return `${rule} ${tools.length > room ? `${tools.slice(0, room - 3)}...` : tools}`;
 }
+
+/** What Cloudroom answers about its services. Its contract leaves that open. */
+type ConnectorAnswer = {
+  connectors?: Array<{ name?: string; status?: string; authKind?: string }>;
+  connector?: { status?: string; authKind?: string };
+  authorizeUrl?: unknown;
+};
 
 /**
  * Adds and (when OAuth/pending) initiates sign-in for an official catalog or custom MCP connector.
@@ -506,27 +467,21 @@ export async function connectCatalogOrCustomMcp(
   }
 
   try {
-    const addRes = (await room.sdk.cloudroom.connectors({
-      action: "add",
-      name,
-      ...(customUrl ? { url: customUrl } : {}),
-    })) as Record<string, unknown> | null;
-    const status = typeof addRes?.status === "string" ? addRes.status : "";
-    const addAuth = sanitizeAuthUrl(addRes?.authUrl);
-    if (addAuth) authUrl = addAuth;
-    if (status !== "connected" && addRes?.authKind !== "none") {
+    const { connectors: known } = (await room.sdk.cloudroom.connectors({ action: "list" })) as ConnectorAnswer;
+    let connector = customUrl ? undefined : known?.find((other) => other.name === name);
+    if (!connector) {
+      const added = await room.sdk.cloudroom.connectors({ action: "add", name, ...(customUrl ? { url: customUrl } : {}) });
+      connector = (added as ConnectorAnswer).connector;
+    }
+    if (connector?.status !== "connected" && connector?.authKind !== "none") {
       try {
-        const connRes = (await room.sdk.cloudroom.connectors({
-          action: "connect",
-          name,
-        })) as Record<string, unknown> | null;
-        const connAuth = sanitizeAuthUrl(connRes?.authUrl) ?? sanitizeAuthUrl(connRes?.url);
-        if (connAuth) authUrl = connAuth;
+        const started = (await room.sdk.cloudroom.connectors({ action: "startOAuth", name })) as ConnectorAnswer;
+        authUrl = sanitizeAuthUrl(started.authorizeUrl);
         message = authUrl
           ? "OAuth sign-in started. Complete sign-in in your browser."
           : `Connector ${name} added.`;
       } catch (err) {
-        message = `Connector added; sign-in required: ${String(err).slice(0, 160)}`;
+        message = `Connector added; sign-in required: ${redactSensitiveText(String(err)).slice(0, 160)}`;
       }
     } else {
       message = `Connector ${name} connected.`;
@@ -538,7 +493,7 @@ export async function connectCatalogOrCustomMcp(
     return {
       ok: false,
       authUrl: null,
-      message: String(err).slice(0, 240),
+      message: redactSensitiveText(String(err)).slice(0, 240),
       inventory,
     };
   }

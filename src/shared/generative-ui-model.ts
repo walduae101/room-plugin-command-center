@@ -6,8 +6,12 @@
  * - Zero raw HTML/JS from untrusted agent output.
  * - Zero secret/password/API-key inputs inside structured_form (converted to secure_handoff_action).
  * - Critical Approve/Reject/Apply/Undo actions stay in Trusted Chrome outside block payloads.
- * - Strictly Western digits (0-9) and safe http(s) / local preview references only.
+ * - Strictly Western digits (0-9). Links and outside pictures only lead to public https addresses.
  */
+
+import type { OwnerAnswerIntent } from "./owner-answer-intent";
+import { webAddress } from "./web-address";
+import { arabic } from "./arabic";
 
 export const INTERACTION_ARCHETYPES = [
   "design_visual",
@@ -79,7 +83,6 @@ export type ChecklistGateBlock = {
     id: string;
     label: string;
     detail?: string;
-    checkedByDefault?: boolean;
     required?: boolean;
   }>;
 };
@@ -164,7 +167,44 @@ export type QuickReplyChipsBlock = {
     label: string;
     value: string;
     tone?: "primary" | "neutral";
+    intent?: OwnerAnswerIntent;
   }>;
+};
+
+/** The quick replies of a card whose layout brings none of its own. */
+export const STANDARD_QUICK_REPLIES: Record<"ar" | "en", QuickReplyChipsBlock["chips"]> = {
+  ar: [
+    {
+      id: "defer_rest",
+      label: arabic`أكملوا من دون هذا`,
+      value: arabic`أجّل هذه الخطوة مؤقتاً وتابع جميع المهام المستقلة الأخرى دون توقف.`,
+      tone: "neutral",
+      intent: "hold",
+    },
+    {
+      id: "ready_recheck",
+      label: arabic`صار جاهزاً، أكملوا الآن`,
+      value: arabic`تم توفير المطلوب — أعد التحقق الآن وحدّث الحالة.`,
+      tone: "neutral",
+      intent: "recheck",
+    },
+  ],
+  en: [
+    {
+      id: "defer_rest",
+      label: "Go on without this",
+      value: "Defer this step temporarily and continue all remaining independent tasks.",
+      tone: "neutral",
+      intent: "hold",
+    },
+    {
+      id: "ready_recheck",
+      label: "It is ready, go on now",
+      value: "Required resource is ready — re-verify now and update status.",
+      tone: "neutral",
+      intent: "recheck",
+    },
+  ],
 };
 
 export type InteractionUiBlock =
@@ -184,7 +224,8 @@ export type InteractionUiBlock =
 export type InteractionUiSpec = {
   version: 1;
   archetype: InteractionArchetype;
-  generatedBy: "deterministic" | "ai_enriched" | "agent_supplied";
+  /** `board_report`: facts the server collected for this question, which no screen can work out again. */
+  generatedBy: "deterministic" | "ai_enriched" | "agent_supplied" | "board_report";
   headline?: string;
   blocks: InteractionUiBlock[];
   generatedAt: number;
@@ -199,31 +240,102 @@ export type InteractionResponsePayload = {
   customNote?: string;
 };
 
-export type SmartHarnessStats = {
-  conserveDowngrades: number;
-  redeemUpgrades: number;
-  accountRotations: number;
-  uncensoredFallbacks: number;
-  estimatedTokensSaved: number;
-  activeAccountSwitches24h: number;
-  healthyProviders: number;
-  totalProviders: number;
-};
-
 export const SECRET_FIELD_PATTERN =
   /\b(password|passwd|passcode|pin|api[_-]?key|secret|private[_-]?key|access[_-]?token|auth[_-]?token|otp|2fa|cvv|cvc|credit[_-]?card|card[_-]?number|ssn|signing[_-]?key|keystore|bearer)\b|كلمة\s*(?:المرور|السر)|مفتاح\s*(?:api|سري|توقيع|خاص)|رمز\s*(?:التحقق|المرور|السري|otp)|بطاقة\s*(?:ائتمان|بنكية)/i;
 
-const HARDWARE_RELEASE_RE =
-  /\b(mac|xcode|ios|iphone|ipad|android\s*tv|physical\s+device|pixel|app\s*store|google\s*play|play\s*console|testflight|store\s+submission|release\s+build)\b|ماك|جهاز\s*mac|هاتف\s*(?:فعلي|حقيقي)|أجهزة\s*فعلية|متجر\s*(?:جوجل|آبل|تطبيقات)|رفع\s*للمتجر|نشر\s*(?:إنتاجي|حي|عام)/i;
+const raw = String.raw;
 
-const SECURE_HANDOFF_RE =
-  /\b(2fa|otp|captcha|recaptcha|turnstile|login|sign[- ]?in|oauth|credential|api[- ]?key|secret|token|billing|payment|invoice|credit\s*card|subscription|paid\s+plan|ssh\s*key|signing\s*key|keystore)\b|تسجيل\s*دخول|مصادقة|رمز\s*(?:تحقق|التحقق)|كابتشا|كلمة\s*المرور|دفع|فوترة|اشتراك|بطاقة|مفتاح\s*(?:api|توقيع|سري)/i;
+/**
+ * Whole words only. `\b` does not know Arabic letters, so the usual prefixes and endings are
+ * spelled out here: «بالتصميم» is «تصميم», but «خطوة» is not «خط» and «إشعارات» is not «شعار».
+ */
+function words(english: string, arabic: string): string {
+  const prefix = raw`(?:^|[^\p{L}\p{N}])[وف]?(?:لل|[بكل]?(?:ال)?)`;
+  const ending = raw`(?:ات|ا|ه|ها|هم|نا|ك|ي|ية)?(?![\p{L}\p{N}])`;
+  return raw`(?:\b(?:${english})\b|${prefix}(?:${arabic})${ending})`;
+}
 
-const PARAM_TUNING_RE =
-  /\b(budget|concurrency|parallel|timeout|threshold|rollout|percent|percentage|limit|cap|retry|replicas|workers|latency|token\s*limit)\b|ميزانية|توازي|نسبة|حد\s*(?:أقصى|أدنى|يومي)|مهلة|تكرار|إطلاق\s*تدريجي|عتبة/i;
+const VISUAL_DESIGN_RE = new RegExp(
+  words(
+    raw`designs?|themes?|palettes?|colou?rs?|layouts?|mock-?ups?|screenshots?|wireframes?|typography|fonts?|icons?|logos?|ui|ux|visuals?`,
+    raw`تصميم|تصاميم|لون|ألوان|شعار|أيقون(?:ة|ات)|مظهر|واجه(?:ة|ات)(?!\s+برمج)|تخطيط\s+(?:ال)?(?:صفحة|شاشة|واجهة)|(?:نوع|حجم|شكل)\s+(?:ال)?خط(?:وط)?`,
+  ),
+  "iu",
+);
 
-const VISUAL_DESIGN_RE =
-  /\b(design|theme|palette|color|layout|mockup|screenshot|wireframe|typography|icon|logo|ui|ux|visual)\b|تصميم|ألوان|لون|تخطيط|شاشة|واجهة|شعار|أيقونة|خط|مظهر/i;
+/** A device or a store step that no agent can do itself. */
+const NEEDS_DEVICE_RE = new RegExp(
+  words(
+    raw`(?:physical|real)\s+(?:devices?|phones?|hardware)|testflight|play\s*console|store\s+submission|code[- ]?signing`,
+    raw`(?:جهاز|أجهزة|هاتف|هواتف)\p{L}*(?:\s+[a-z][a-z0-9 ]{0,30})?\s+(?:ال)?(?:فعلي|حقيقي)ة?|جهاز\s*mac|رفع\s+(?:إلى\s+ال|لل)متجر`,
+  ),
+  "iu",
+);
+
+/** Products and stores a card may name for many reasons. */
+const DEVICE_OR_STORE_NAME_RE = new RegExp(
+  words(
+    raw`mac|xcode|ios|iphone|ipad|android\s*tv|pixel|app\s*store|google\s*play|release\s+build`,
+    raw`ماك|متجر\s+(?:جوجل|آبل|(?:ال)?تطبيقات)|نشر\s+(?:إنتاجي|حي|عام)`,
+  ),
+  "iu",
+);
+
+const CREDENTIAL = words(
+  raw`2fa|otp|(?:re)?captcha|turnstile|(?:verification|security|one[- ]time|login|sign[- ]in)\s+codes?|pass(?:word|code|phrase)s?|credentials?|(?:api|ssh|private|secret|signing|licen[cs]e)[- ]?keys?|keystore|(?:api|access|auth)[- ]tokens?|paid\s+plans?`,
+  raw`كابتشا|رمز\s+(?:ال)?(?:تحقق|مرور|سري|دخول)|كلم(?:ة|ات)\s+(?:ال)?(?:مرور|سر)|(?:مفتاح|مفاتيح)\s+(?:ال)?(?:api|ssh|سري|توقيع|خاص|ترخيص)|اشتراك\p{L}*\s+مدفوع`,
+);
+const SIGN_IN_OR_PAYMENT = words(
+  raw`log[- ]?in|sign[- ]?in|payments?|invoices?|bills?|subscriptions?|credit\s*cards?`,
+  raw`تسجيل\s+(?:ال)?دخول|مصادقة|دفع|دفعة|فاتورة|فواتير|اشتراك|بطاقة\s+(?:ال)?(?:ائتمان|ائتمانية|بنكية|دفع)`,
+);
+const DO_IT = words(
+  raw`enter|paste|provide|supply|solve|pay|renew|complete|re-?authenticate|waiting\s+for|blocked\s+by`,
+  raw`أدخل|ادخل|إدخال|ألصق|وفر|توفير|ادفع|سدد|سداد|جدد|تجديد|أكمل|إكمال|إتمام|حل|مطلوب|مطلوبة|يلزم|تلزم|بانتظار|ينقص|انتهت\s+صلاحية`,
+);
+const NEEDS_IT = words(raw`needs?|requires?|missing`, raw`نحتاج|يحتاج|تحتاج|يتطلب|تتطلب`);
+const IS_MISSING = words(
+  raw`required|needed|missing|expired|declined|overdue|rejected|blocks`,
+  raw`مطلوب|مطلوبة|ناقص|ناقصة|مفقود|مفقودة|منتهي|منتهية|مرفوض|مرفوضة|انتهى|انتهت`,
+);
+const SAME_SENTENCE = raw`[^.!?؟\n]{0,40}?`;
+/** The card asks for a code, a sign-in or a payment. Naming the billing page is not a request. */
+const SECURE_REQUEST_RE = new RegExp(
+  [
+    `(?:${DO_IT}|${NEEDS_IT})${SAME_SENTENCE}${CREDENTIAL}`,
+    `${DO_IT}${SAME_SENTENCE}${SIGN_IN_OR_PAYMENT}`,
+    `(?:${CREDENTIAL}|${SIGN_IN_OR_PAYMENT})${SAME_SENTENCE}${IS_MISSING}`,
+    raw`(?:^|[.!:\n]\s*|\b(?:please|must|you)\s+)(?:sign|log)\s*in\b`,
+    raw`(?:^|[^\p{L}\p{N}])[وف]?سجل\s+(?:ال)?دخول`,
+  ].join("|"),
+  "iu",
+);
+const ASKS_THE_OWNER_RE = /\b(?:can|could|would|will)\s+you\b|\bplease\b|يمكنك|تستطيع|بإمكانك|فضلك/iu;
+/** "You need not send the password", up to the end of its clause: it says what nobody asks for. */
+const NOT_NEEDED_RE = new RegExp(
+  words(
+    raw`(?:not|never|no|don['’]?t|doesn['’]?t|won['’]?t)\s+(?:\p{L}+\s+){0,2}?(?:need(?:s|ed)?|requires?|required|asks?)|needn['’]?t`,
+    raw`(?:لا|لن|لم)\s+(?:نحتاج|يحتاج|تحتاج|يتطلب|تتطلب|نطلب|يطلب|تطلب|يلزم|تلزم|حاجة|داعي)`,
+  ) + raw`[^.!?؟\n،,;؛:]*`,
+  "giu",
+);
+
+function asksForSecretOrPayment(text: string): boolean {
+  // A question is answered on the card itself, unless it asks the owner to do the step.
+  const statements = text
+    .replace(/[^.!?؟\n]+[?؟]?|[?؟]/g, (s) => (/[?؟]$/.test(s) && !ASKS_THE_OWNER_RE.test(s) ? "\n" : s))
+    .replace(NOT_NEEDED_RE, "\n");
+  return SECURE_REQUEST_RE.test(statements);
+}
+
+const PARAM_TUNING_RE = new RegExp(
+  words(
+    raw`budgets?|concurrency|parallelism|thresholds?|rollouts?|replicas`,
+    raw`ميزاني(?:ة|ات)|عتبة|إطلاق\s+(?:ال)?تدريجي|حد\s+(?:ال)?(?:أقصى|أدنى|يومي)`,
+  ),
+  "iu",
+);
+const ROLLOUT_RE = /\brollouts?\b|تدريجي/iu;
 
 const CODE_REVIEW_RE =
   /\b(diff|patch|commit|pr|pull\s*request|review|merge|typecheck|lint|unit\s*test|refactor|code)\b|مراجعة\s*(?:كود|فنية)|دمج|تعديل\s+كود|فحص|اختبار/i;
@@ -237,46 +349,65 @@ export function classifyInteractionArchetype(input: {
   hasCodeSnippet?: boolean;
   isReview?: boolean;
 }): InteractionArchetype {
-  const combined = `${input.title}\n${input.summary}\n${input.category ?? ""}`;
-  if (input.hasVisuals || input.category === "design" || VISUAL_DESIGN_RE.test(combined)) {
-    return "design_visual";
-  }
-  if (HARDWARE_RELEASE_RE.test(combined)) {
-    return "hardware_release";
-  }
-  if (SECURE_HANDOFF_RE.test(combined)) {
-    return "secure_handoff";
-  }
-  if (input.isReview || input.hasCodeSnippet) {
-    return "code_review";
-  }
-  if (PARAM_TUNING_RE.test(combined)) {
-    return "parameter_tuning";
-  }
-  if (CODE_REVIEW_RE.test(combined)) {
-    return "code_review";
-  }
+  // Vowel signs are optional in Arabic text and would hide a word from the patterns.
+  const text = `${input.title}\n${input.summary}\n${input.category ?? ""}`
+    .normalize("NFC")
+    .replace(/\p{M}+/gu, "");
+  if (input.hasVisuals || input.category === "design") return "design_visual";
+  if (asksForSecretOrPayment(text)) return "secure_handoff";
+  if (NEEDS_DEVICE_RE.test(text)) return "hardware_release";
+  if (VISUAL_DESIGN_RE.test(text)) return "design_visual";
+  // On a card with choices the choices are the layout, whatever else its text mentions.
+  if (!input.hasOptions && DEVICE_OR_STORE_NAME_RE.test(text)) return "hardware_release";
+  if (input.isReview || input.hasCodeSnippet) return "code_review";
+  if (!input.hasOptions && PARAM_TUNING_RE.test(text)) return "parameter_tuning";
+  if (!input.hasOptions && CODE_REVIEW_RE.test(text)) return "code_review";
   if (input.hasOptions || input.category === "architecture" || input.category === "scope") {
     return "architecture_tradeoff";
   }
   return "general_clarification";
 }
 
-export function isSafeUiUrl(raw: string | undefined): boolean {
-  if (!raw) return false;
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith("/")) return !trimmed.startsWith("//");
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
-
 export function hasAnySecretFieldHint(label: string, id: string): boolean {
   return SECRET_FIELD_PATTERN.test(label) || SECRET_FIELD_PATTERN.test(id);
+}
+
+/** Whether two options of a card are the same option. */
+export function sameText(a: string, b: string): boolean {
+  const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
+  return norm(a) === norm(b);
+}
+
+/** Shortens text to a contract limit and shows that it was shortened. */
+function clipText(text: string, max: number): string {
+  const clean = text.trim();
+  return clean.length <= max ? clean : `${clean.slice(0, max - 1).trimEnd()}…`;
+}
+
+/** The checklist an AI added to a layout of the board; the board never writes this id itself. */
+export const AI_CHECKLIST_ID = "chk_ai_enriched";
+
+const LEVEL_NAMES: Record<string, { ar: string; en: string }> = {
+  project_gm: { ar: arabic`مدير المشروع`, en: "Project GM" },
+  executive_gm: { ar: arabic`المدير التنفيذي`, en: "Executive GM" },
+  research_advisor: { ar: arabic`مستشار البحث`, en: "Research Advisor" },
+  owner: { ar: arabic`أنت`, en: "Owner" },
+};
+
+/** What the team tried before it asked the owner, as steps of the card's timeline. */
+export function attemptSteps(
+  attempts: ReadonlyArray<{ level: string; action: string; summary: string }>,
+  locale: "ar" | "en",
+): StepTimelineBlock["steps"] {
+  return attempts.slice(-6).map((a) => ({
+    actor: LEVEL_NAMES[a.level]?.[locale] ?? a.level,
+    summary: a.summary,
+    outcome: a.action.includes("fail")
+      ? "failed"
+      : a.action.includes("escalat")
+        ? "escalated"
+        : "tried",
+  }));
 }
 
 /**
@@ -321,6 +452,7 @@ export function buildClientFallbackInteractionUiSpec(ctx: {
   targetUrl?: string;
 }): InteractionUiSpec {
   const ar = ctx.locale === "ar";
+  const title = clipText(ctx.title, 200) || (ar ? arabic`قرار مطلوب منك` : "Your decision is needed");
   const archetype = classifyInteractionArchetype({
     title: ctx.title,
     summary: `${ctx.summary}\n${ctx.whyNeeded ?? ""}`,
@@ -339,10 +471,16 @@ export function buildClientFallbackInteractionUiSpec(ctx: {
         ? "warn"
         : "info";
 
-  if (ctx.metrics && ctx.metrics.length > 0) {
+  const metrics = (ctx.metrics ?? []).filter((m) => m.label.trim() && m.value.trim());
+  if (metrics.length > 0) {
     blocks.push({
       type: "metric_strip",
-      items: ctx.metrics.slice(0, 6),
+      items: metrics.slice(0, 6).map((m) => ({
+        ...m,
+        label: clipText(m.label, 80),
+        value: clipText(m.value, 80),
+        ...(m.hint ? { hint: clipText(m.hint, 160) } : {}),
+      })),
     });
   }
 
@@ -350,32 +488,28 @@ export function buildClientFallbackInteractionUiSpec(ctx: {
     blocks.push({
       type: "callout_banner",
       tone: "warn",
-      title: ar ? "تحقق فعلي / متجر مطلوب" : "Hardware or store verification required",
-      body:
-        ctx.whyNeeded ||
-        (ar
-          ? "لا يستطيع الذكاء الاصطناعي توقيع التطبيقات أو تشغيلها على أجهزة فعلية غير متصلة."
-          : "AI cannot sign store builds or verify on disconnected physical hardware."),
+      title: ar ? arabic`يحتاج جهازك أو حسابك` : "Needs your device or your account",
+      body: ar ? arabic`لا يستطيع الفريق القيام بهذه الخطوة من دونك.` : "The team cannot do this step without you.",
     });
     blocks.push({
       type: "checklist_gate",
       id: "chk_hw_release",
-      title: ar ? "قائمة تحقق سريعة قبل الاعتماد" : "Quick pre-flight checklist",
+      title: ar ? arabic`قبل أن تجيب` : "Before you answer",
       requireAll: false,
       items: [
         {
           id: "device_ready",
-          label: ar ? "تجهيز الجهاز أو بيئة التوقيع المطلوبة" : "Target device or signing host ready",
+          label: ar ? arabic`الجهاز المطلوب جاهز` : "The device is ready",
           required: false,
         },
         {
           id: "build_verified",
-          label: ar ? "تجربة النسخة فعلياً والتأكد من فتح الشاشات الأساسية" : "Build launched and core screens verified",
+          label: ar ? arabic`جرّبتُ التطبيق وفتحتُ شاشاته الأساسية` : "I have tried the app and opened its main screens",
           required: false,
         },
         {
           id: "store_meta",
-          label: ar ? "مراجعة الملاحظات والتحفظات قبل النشر العام" : "Review caveats before public release",
+          label: ar ? arabic`قرأتُ ما لم يكتمل بعد` : "I have read what is still open",
           required: false,
         },
       ],
@@ -385,28 +519,28 @@ export function buildClientFallbackInteractionUiSpec(ctx: {
       kind: /store|play|testflight|متجر/i.test(`${ctx.title} ${ctx.summary}`)
         ? "store_release"
         : "hardware_device",
-      title: ar ? "خطوات إتمام سريعة" : "Quick handoff steps",
+      title: ar ? arabic`ما عليك فعله` : "What you have to do",
       instructions: ar
         ? [
-            "نفّذ الفحص أو التوقيع من جهازك أو جلسة Live Takeover.",
-            "أشّر على البنود المكتملة في قائمة التحقق أعلاه.",
-            "اضغط «تم التوفير — أعد التحقق» ليتابع الفريق تلقائياً.",
+            arabic`نفّذ هذه الخطوة على جهازك.`,
+            arabic`علّم ما انتهيت منه في القائمة أعلاه.`,
+            arabic`بعد الانتهاء تابع من أزرار هذه البطاقة.`,
           ]
         : [
-            "Complete the device check or signing in your host / Live Takeover.",
-            "Tick completed checklist items above.",
-            "Click 'Resource ready — re-verify' so agents resume automatically.",
+            "Do this step on your own device.",
+            "Tick what is done in the list above.",
+            "When you are done, go on with the buttons on this card.",
           ],
-      ...(isSafeUiUrl(ctx.targetUrl) ? { targetUrl: ctx.targetUrl } : {}),
+      ...(webAddress(ctx.targetUrl) ? { targetUrl: ctx.targetUrl } : {}),
     });
   } else if (archetype === "secure_handoff") {
     blocks.push({
       type: "callout_banner",
       tone: "danger",
-      title: ar ? "إجراء آمن — لا تُدخل أسراراً هنا" : "Secure action — do not enter secrets here",
+      title: ar ? arabic`لا تكتب كلمات المرور هنا` : "Do not write passwords here",
       body: ar
-        ? "لحماية بياناتك، لا نطلب كلمات مرور أو مفاتيح API أو رموز 2FA داخل نماذج اللوحة. أكمل الإجراء داخل جلسة Cloudroom الآمنة."
-        : "To protect your credentials, passwords, API keys, and 2FA codes are never collected in board forms. Complete this securely in Cloudroom.",
+        ? arabic`اكتبها بنفسك في صفحة الخدمة. الفريق لا يحتاجها.`
+        : "Enter them yourself on the page of the service. The team does not need them.",
     });
     blocks.push({
       type: "secure_handoff_action",
@@ -415,69 +549,72 @@ export function buildClientFallbackInteractionUiSpec(ctx: {
         : /2fa|otp|captcha|تحقق|كابتشا|login|دخول/i.test(`${ctx.title} ${ctx.summary}`)
           ? "login_2fa"
           : "credentials",
-      title: ar ? "تسليم آمن عبر Cloudroom" : "Secure Cloudroom handoff",
+      title: ar ? arabic`ما عليك فعله` : "What you have to do",
       instructions: ar
         ? [
-            "افتح جلسة Live Takeover لإدخال البيانات مباشرة لدى المزوّد الرسمي.",
-            "لا تُلصق أي مفتاح سري أو كلمة مرور في حقل الملاحظات.",
-            "بعد الانتهاء، اضغط «تم التوفير — أعد التحقق الآن».",
+            arabic`سجّل الدخول أو ادفع بنفسك في صفحة الخدمة.`,
+            arabic`بعد الانتهاء تابع من أزرار هذه البطاقة.`,
           ]
         : [
-            "Open Live Takeover to complete auth/billing directly with the provider.",
-            "Never paste raw keys or passwords into the note field.",
-            "Once complete, click 'Resource ready — re-verify'.",
+            "Sign in or pay yourself on the page of the service.",
+            "When you are done, go on with the buttons on this card.",
           ],
-      ...(isSafeUiUrl(ctx.targetUrl) ? { targetUrl: ctx.targetUrl } : {}),
+      ...(webAddress(ctx.targetUrl) ? { targetUrl: ctx.targetUrl } : {}),
     });
   } else if (archetype === "parameter_tuning") {
     blocks.push({
       type: "parameter_controls",
       id: "params_tuning",
-      title: ar ? "اضبط القيم المناسبة" : "Tune parameters",
+      title: ar ? arabic`اضبط القيم المناسبة` : "Tune parameters",
       controls: [
         {
           id: "priority_mode",
           kind: "segmented",
-          label: ar ? "الأولوية" : "Priority",
+          label: ar ? arabic`الأولوية` : "Priority",
           defaultValue: "balanced",
           options: [
-            { value: "fast", label: ar ? "أسرع تنفيذ" : "Fastest" },
-            { value: "balanced", label: ar ? "متوازن" : "Balanced" },
-            { value: "safe", label: ar ? "أعلى أمان" : "Safest" },
+            { value: "fast", label: ar ? arabic`أسرع تنفيذ` : "Fastest" },
+            { value: "balanced", label: ar ? arabic`متوازن` : "Balanced" },
+            { value: "safe", label: ar ? arabic`أعلى أمان` : "Safest" },
           ],
         },
-        {
-          id: "rollout_pct",
-          kind: "slider",
-          label: ar ? "نسبة التطبيق التدريجي" : "Rollout percentage",
-          unit: "%",
-          min: 10,
-          max: 100,
-          step: 10,
-          defaultValue: 100,
-        },
-        {
-          id: "auto_resume",
-          kind: "toggle",
-          label: ar ? "متابعة التنفيذ تلقائياً بعد الحفظ" : "Resume agents automatically",
-          defaultValue: true,
-        },
+        ...(ROLLOUT_RE.test(`${ctx.title} ${ctx.summary}`)
+          ? [
+              {
+                id: "rollout_pct",
+                kind: "slider" as const,
+                label: ar ? arabic`نسبة التطبيق التدريجي` : "Rollout percentage",
+                unit: "%",
+                min: 10,
+                max: 100,
+                step: 10,
+                defaultValue: 100,
+              },
+            ]
+          : []),
       ],
     });
   }
 
-  if (ctx.visuals && ctx.visuals.length > 0) {
+  const visuals = (ctx.visuals ?? []).filter(
+    (v) => v.id && v.id.length <= 80 && v.label.trim() && (v.imagePath?.length ?? 0) <= 600,
+  );
+  if (visuals.length > 0) {
     blocks.push({
       type: "visual_compare",
-      mode: ctx.visuals.length === 2 ? "before_after" : "gallery",
-      items: ctx.visuals.slice(0, 6),
+      mode: visuals.length === 2 ? "before_after" : "gallery",
+      items: visuals.slice(0, 6).map((v) => ({
+        ...v,
+        label: clipText(v.label, 120),
+        ...(v.caption ? { caption: clipText(v.caption, 240) } : {}),
+      })),
     });
   }
 
   if (ctx.codeSnippet && ctx.codeSnippet.snippet.trim()) {
     blocks.push({
       type: "diff_or_code_preview",
-      title: ctx.codeSnippet.title,
+      title: clipText(ctx.codeSnippet.title, 160) || (ar ? arabic`معاينة التغيير` : "Change preview"),
       ...(ctx.codeSnippet.filePath ? { filePath: ctx.codeSnippet.filePath } : {}),
       ...(ctx.codeSnippet.language ? { language: ctx.codeSnippet.language } : {}),
       snippet: ctx.codeSnippet.snippet.slice(0, 2400),
@@ -485,83 +622,54 @@ export function buildClientFallbackInteractionUiSpec(ctx: {
     });
   }
 
-  if (ctx.options && ctx.options.length > 0 && archetype !== "secure_handoff") {
+  const options = (ctx.options ?? []).filter((o) => o.id && o.id.length <= 80 && o.title.trim());
+  if (options.length > 0) {
     blocks.push({
       type: "comparison_matrix",
-      options: ctx.options.slice(0, 4),
+      options: options.slice(0, 4).map((o) => ({
+        ...o,
+        title: clipText(o.title, 160),
+        summary: clipText(o.summary, 500),
+        ...(o.pros ? { pros: o.pros.slice(0, 4).map((p) => clipText(p, 320)) } : {}),
+        ...(o.cons ? { cons: o.cons.slice(0, 4).map((c) => clipText(c, 320)) } : {}),
+        ...(o.effort ? { effort: clipText(o.effort, 80) } : {}),
+      })),
     });
   }
 
-  if (ctx.steps && ctx.steps.length > 0) {
+  const steps = (ctx.steps ?? []).filter((s) => s.actor.trim() && s.summary.trim());
+  if (steps.length > 0) {
     blocks.push({
       type: "step_timeline",
-      title: ar ? "ماذا جرّب الفريق حتى الآن" : "What agents already tried",
-      steps: ctx.steps.slice(0, 8),
+      title: ar ? arabic`ماذا جرّب الفريق حتى الآن` : "What agents already tried",
+      steps: steps.slice(0, 8).map((s) => ({
+        ...s,
+        actor: clipText(s.actor, 80),
+        summary: clipText(s.summary, 260),
+      })),
     });
   }
 
   if (blocks.length === 0) {
     blocks.push({
       type: "summary_header",
-      title: ctx.title,
-      subtitle: ctx.summary,
+      title,
+      subtitle: clipText(ctx.summary, 600),
       severity,
     });
   }
 
-  if (!blocks.some((b) => b.type === "quick_reply_chips") && archetype !== "secure_handoff") {
-    blocks.push({
-      type: "quick_reply_chips",
-      prompt: ar ? "رد سريع بنقرة واحدة:" : "1-tap quick reply:",
-      chips: ar
-        ? [
-            {
-              id: "approve_rec",
-              label: "اعتمد الموصى به وأكمل",
-              value: "اعتمد الخيار الموصى به وأكمل العمل فوراً مع التحقق.",
-              tone: "primary",
-            },
-            {
-              id: "defer_rest",
-              label: "أجّل هذه النقطة وأكمل الباقي",
-              value: "أجّل هذه الخطوة مؤقتاً وتابع جميع المهام المستقلة الأخرى دون توقف.",
-              tone: "neutral",
-            },
-            {
-              id: "ready_recheck",
-              label: "تم التوفير — أعد التحقق",
-              value: "تم توفير المطلوب — أعد التحقق الآن وحدّث الحالة.",
-              tone: "neutral",
-            },
-          ]
-        : [
-            {
-              id: "approve_rec",
-              label: "Approve recommended & continue",
-              value: "Approve the recommended option and continue immediately with verification.",
-              tone: "primary",
-            },
-            {
-              id: "defer_rest",
-              label: "Defer & continue others",
-              value: "Defer this step temporarily and continue all remaining independent tasks.",
-              tone: "neutral",
-            },
-            {
-              id: "ready_recheck",
-              label: "Provided — re-verify",
-              value: "Required resource is ready — re-verify now and update status.",
-              tone: "neutral",
-            },
-          ],
-    });
-  }
+  blocks.push({
+    type: "quick_reply_chips",
+    prompt: ar ? arabic`رد سريع:` : "Quick reply:",
+    chips: STANDARD_QUICK_REPLIES[ar ? "ar" : "en"].map((chip) => ({ ...chip })),
+  });
 
   return {
     version: 1,
     archetype,
     generatedBy: "deterministic",
-    headline: ctx.title.slice(0, 140),
+    headline: clipText(title, 140),
     blocks: blocks.slice(0, 12),
     generatedAt: Date.now(),
   };

@@ -3,14 +3,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  createFakePluginHost,
-  makePluginAgentConfigurationContext,
-  makeThreadResponse,
-} from "@cloudroom-dev/plugin-sdk/testing";
+import { makePluginAgentConfigurationContext, makeThreadResponse } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "../server";
+import { CommandCenterDb } from "../src/server/db";
+import { isStoodStill } from "../src/server/board-language";
 import { onlyBlockedStepsRemain } from "../src/server/escalations";
 import { classifyTaskRisk, isRiskWithinAutoCap } from "../src/shared/model";
+import { byHand, createFakePluginHost, letCount } from "./by-hand";
 
 describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Desk", () => {
   const tempDirs: string[] = [];
@@ -85,44 +84,45 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
     };
 
     await plugin(bb);
-    return { harness, spawned, sent };
+    return { harness, db: new CommandCenterDb(bb.storage.database()), spawned, sent };
   }
 
   it.each([false, true])("holds all remaining blocked steps after prior work: %s", async (started) => {
     const { harness, spawned, sent } = await setup(async () => ({}));
     const rpc = harness.behavior.callRpc;
-    const created = await rpc("createTask", {
+    const created = await byHand(harness).createTask({
       projectId: "proj_alpha", title: "Check physical run", useSwarm: false,
     }) as { snapshot: { tasks: Array<{ id: string }> } };
     const id = created.snapshot.tasks[0]!.id;
     if (started) {
       await rpc("dispatchTask", { taskId: id, stepIndex: 0 });
-      const local = await rpc("createSubtask", { taskId: id, title: "Local checks" }) as {
+      const local = await byHand(harness).createSubtask({ taskId: id, title: "Local checks" }) as {
         snapshot: { subtasks: Array<{ id: string }> };
       };
       await rpc("updateSubtask", { id: local.snapshot.subtasks[0]!.id, status: "done" });
       await rpc("updateTask", { id, progressPct: 92 });
     }
-    const added = await rpc("createSubtask", { taskId: id, title: "Wait for receipt" }) as {
+    const added = await byHand(harness).createSubtask({ taskId: id, title: "Wait for receipt" }) as {
       snapshot: { subtasks: Array<{ id: string; title: string }> };
     };
     const child = added.snapshot.subtasks.find(s => s.title === "Wait for receipt")!.id;
     await rpc("updateSubtask", { id: child, status: "blocked" });
-    await rpc("stopTaskAgent", { taskId: id });
+    await rpc("updateTask", { id, stage: "blocked" });
     const priorSpawns = spawned.length;
     await rpc("setProjectAutonomy", { projectId: "proj_alpha", autonomyMode: "full_autonomous" });
+    await letCount(harness);
     const snapshot = async () => (await rpc("getBoardSnapshot", null) as {
       snapshot: { tasks: Array<{ stage: string; lastError: string | null }>; escalations: Array<{ id: string; taskId: string; level: string }> };
     }).snapshot;
-    await rpc("runWatchdogNow", null);
-    await rpc("runWatchdogNow", null);
+    await harness.behavior.runSchedule("command-center-watchdog");
+    await harness.behavior.runSchedule("command-center-watchdog");
     expect((await snapshot()).tasks[0]?.stage).toBe("blocked");
     expect((await snapshot()).escalations).toHaveLength(0);
     expect(spawned).toHaveLength(priorSpawns);
-    const ready = await rpc("createSubtask", { taskId: id, title: "Ready to verify" }) as {
+    const ready = await byHand(harness).createSubtask({ taskId: id, title: "Ready to verify" }) as {
       snapshot: { subtasks: Array<{ id: string; title: string }> };
     };
-    await rpc("runWatchdogNow", null);
+    await harness.behavior.runSchedule("command-center-watchdog");
     expect((await snapshot()).escalations).toContainEqual(expect.objectContaining({ taskId: id }));
 
     // A dependency can become blocked while the recovery request is in flight.
@@ -136,11 +136,19 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
       escalationId: (await snapshot()).escalations[0]!.id, action: "steer",
       resolutionSummary: "All remaining work is on hold", workerGuidance: "Wait for prerequisites",
     } as never, ctx as never);
-    await rpc("runWatchdogNow", null);
+    await harness.behavior.runSchedule("command-center-watchdog");
     const after = await snapshot();
     expect(after.tasks[0]).toMatchObject({ stage: "blocked", lastError: null });
     expect(after.escalations.map(e => e.level)).toEqual(["resolved"]);
     expect([spawned.length, sent.length]).toEqual(before);
+  });
+
+  it("knows the problem of work that stood still in both languages and in the words of an earlier version", () => {
+    for (const problem of ["توقف هذا العمل دون سبب معروف: Run", "This work stopped, and nothing says why: Run", "Blocked task needs recovery: Run"]) {
+      expect(isStoodStill(problem, "Run")).toBe(true);
+      expect(isStoodStill(problem, "Another run")).toBe(false);
+    }
+    expect(isStoodStill("The build failed: Run", "Run")).toBe(false);
   });
 
   it("requires a real dependency and no runnable work for a hold", () => {
@@ -157,7 +165,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
   it.each(["help", "failure"])("respects an explicit stop after worker %s without approving reviews or waking QA", async (source) => {
     const { harness, spawned, sent } = await setup(async () => ({}));
     const rpc = harness.behavior.callRpc;
-    const created = await rpc("createTask", {
+    const created = await byHand(harness).createTask({
       projectId: "proj_alpha", title: "Device run", useSwarm: false,
     }) as { snapshot: { tasks: Array<{ id: string }> } };
     const taskId = created.snapshot.tasks[0]!.id;
@@ -165,7 +173,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
       snapshot: { tasks: Array<{ activeThreadId: string }> };
     };
     for (const status of ["review", "blocked"]) {
-      const result = await rpc("createSubtask", { taskId, title: status }) as {
+      const result = await byHand(harness).createSubtask({ taskId, title: status }) as {
         snapshot: { subtasks: Array<{ id: string; title: string }> };
       };
       const step = result.snapshot.subtasks.find(s => s.title === status)!;
@@ -197,7 +205,8 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
       resolutionSummary: "Keep the dependency hold", workerGuidance: "Wait for the receipt",
     });
     await rpc("setProjectAutonomy", { projectId: "proj_alpha", autonomyMode: "full_autonomous" });
-    await rpc("runWatchdogNow", null);
+    await letCount(harness);
+    await harness.behavior.runSchedule("command-center-watchdog");
     const after = await snapshot();
     expect(after.tasks[0]).toMatchObject({ stage: "blocked", lastError: null });
     expect(after.subtasks.map(s => s.status).sort()).toEqual(["blocked", "review"]);
@@ -222,15 +231,12 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
 
   it("keeps supervised default owner-gated, while autopilot_gated auto-approves low risk, revises up to cap, holds high risk, and supports undo", async () => {
     let criticQueue: Array<Record<string, unknown>> = [];
-    const { harness, sent } = await setup(async ({ prompt }) => {
-      if (prompt.includes("executive brief")) {
-        return { summary: "1 done, 1 running", highlights: ["Alpha moving cleanly"] };
-      }
-      return criticQueue.shift() ?? { verdict: "pass", confidence: 92, summary: "All checks green", gaps: [] };
-    });
+    const { harness, db, sent } = await setup(async () =>
+      criticQueue.shift() ?? { verdict: "pass", confidence: 92, summary: "All checks green", gaps: [] },
+    );
 
     // 1. Default autonomyMode is supervised: low-risk task stays in review
-    const sup = (await harness.behavior.callRpc("createTask", {
+    const sup = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Add unit helper",
       pipelineTemplateId: "pipe_quick",
@@ -254,14 +260,11 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
       autonomyMode: "autopilot_gated",
       autoApproveMaxRisk: "medium",
     });
-    const msRes = (await harness.behavior.callRpc("upsertMilestone", {
-      projectId: "proj_alpha",
-      title: "M1 Polish",
-    })) as { snapshot: { milestones: Array<{ id: string }> } };
-    const msId = msRes.snapshot.milestones[0]!.id;
+    await letCount(harness);
+    const msId = db.upsertMilestone({ projectId: "proj_alpha", title: "M1 Polish" }).id;
 
     criticQueue.push({ verdict: "pass", confidence: 90, summary: "Verified cleanly", gaps: [] });
-    const lowRes = (await harness.behavior.callRpc("createTask", {
+    const lowRes = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       milestoneId: msId,
       title: "Polish helper copy",
@@ -298,7 +301,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
 
     // 3. High/Critical risk NEVER auto-approves even if Critic says pass 99%
     criticQueue.push({ verdict: "pass", confidence: 99, summary: "Looks fine", gaps: [] });
-    const critRes = (await harness.behavior.callRpc("createTask", {
+    const critRes = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Deploy production release with SSH key",
       pipelineTemplateId: "pipe_quick",
@@ -316,7 +319,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
 
     // 4. Critic revise triggers autonomous retry (autoRevisionCount increments)
     criticQueue.push({ verdict: "revise", confidence: 70, summary: "Missing edge test", gaps: ["Add null check test"] });
-    const revRes = (await harness.behavior.callRpc("createTask", {
+    const revRes = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Add formatter utility",
       pipelineTemplateId: "pipe_quick",
@@ -337,8 +340,8 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
     await harness.lifecycle.dispose();
   });
 
-  it("handles rate-limit failover, watchdog pause/recovery, live desk snapshot descendants, and executive brief", async () => {
-    const { harness, spawned } = await setup(async () => ({
+  it("handles rate-limit failover, watchdog pause/recovery, and live desk snapshot descendants", async () => {
+    const { sent, harness, spawned } = await setup(async () => ({
       summary: "Alpha running 1 live Swarm.",
       highlights: ["Provider codex rate-limited; routed to claude"],
     }));
@@ -368,7 +371,7 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
       ],
     });
 
-    const created = (await harness.behavior.callRpc("createTask", {
+    const created = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "Routed task",
       pipelineTemplateId: "pipe_quick",
@@ -376,34 +379,23 @@ describe("Command Center v3: AI Critic, Watchdog, Rate-Limit Failover & Live Des
     expect(spawned[0]?.providerId).toBe("claude");
     expect(spawned[0]?.model).toBe("claude-healthy");
 
-    // Live Desk Snapshot exposes descendants + providerHealth
+    // Live Desk Snapshot exposes descendants
     const desk = (await harness.behavior.callRpc("getLiveDeskSnapshot", {
       projectId: "proj_alpha",
     })) as {
       activeSwarms: Array<{ taskId: string; descendantCount: number }>;
-      providerHealth: Array<{ providerId: string; status: string; usedPercent: number }>;
     };
     expect(desk.activeSwarms[0]?.taskId).toBe(created.snapshot.tasks[0]!.id);
     expect(desk.activeSwarms[0]?.descendantCount).toBe(2);
-    expect(desk.providerHealth[0]).toMatchObject({ providerId: "codex", status: "blocked", usedPercent: 100 });
-
-    // Executive Brief
-    const brief = (await harness.behavior.callRpc("generateExecutiveBrief", {
-      projectId: "proj_alpha",
-    })) as { brief: { summary: string; highlights: string[] } };
-    expect(brief.brief.summary).toContain("Alpha");
 
     // Pause blocks watchdog recovery
     await harness.behavior.callRpc("pauseOrResumeProject", {
       projectId: "proj_alpha",
       paused: true,
     });
-    const sweepPaused = (await harness.behavior.callRpc("runWatchdogNow", null)) as {
-      recoveredTasks: string[];
-      kickedTasks: string[];
-    };
-    expect(sweepPaused.recoveredTasks).toEqual([]);
-    expect(sweepPaused.kickedTasks).toEqual([]);
+    const before = [spawned.length, sent.length];
+    await harness.behavior.runSchedule("command-center-watchdog");
+    expect([spawned.length, sent.length]).toEqual(before);
 
     await harness.lifecycle.dispose();
   });

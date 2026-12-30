@@ -2,6 +2,11 @@
  * Pure, zero-zod Executive Governance & Zero-Blame Shield policy.
  * Safe for both browser bundles and server modules.
  */
+import type { OwnerAnswerIntent } from "./owner-answer-intent";
+import { findOwnerGate } from "./owner-gates";
+import { arabic } from "./arabic";
+
+export { isStagingOrPreviewDeploy } from "./owner-gates";
 
 export const REVIEW_LANES = ["owner", "gm_review", "executive_review"] as const;
 export type ReviewLane = (typeof REVIEW_LANES)[number];
@@ -25,6 +30,28 @@ export type BlockedHandlingMode =
   | "gm_waiting_hold"
   | "gm_recovering";
 
+/** The project waits for its daily budget, not for the owner: this pause ends by itself. */
+export function isBudgetPause(
+  project: { pausedByOwner?: boolean; pauseReason?: string } | null | undefined,
+): boolean {
+  return project?.pausedByOwner === true && project.pauseReason === "budget";
+}
+
+/** The owner stopped this task or put it on hold himself: only his own action lets it go on. */
+export function isHeldByOwner(task: { stage: string; blockedKind?: BlockedKind }): boolean {
+  return task.stage === "blocked" && task.blockedKind === "owner_hold";
+}
+
+/** True for a task somebody put aside on purpose. It goes on only when that is lifted. */
+export function isParkedTask(task: { stage: string; blockedKind?: BlockedKind }): boolean {
+  return (
+    task.stage === "blocked" &&
+    (task.blockedKind === "owner_hold" ||
+      task.blockedKind === "gm_dependency_hold" ||
+      task.blockedKind === "morning_quarantine")
+  );
+}
+
 /**
  * Pure check: returns true when a task has remaining non-done, non-review steps
  * and every single remaining step is explicitly marked `blocked` (dependency hold).
@@ -44,7 +71,7 @@ export function hasOnlyBlockedRemainingSteps(
 
 /**
  * Classifies how a `stage === "blocked"` task without an open escalation should be handled:
- * - `owner_manual`: `supervised`, `pausedByOwner`, or `human`-owned task (shows Restart button).
+ * - `owner_manual`: `supervised`, paused until the owner resumes it, or `human`-owned task (shows Restart button).
  * - `gm_waiting_hold`: intentional dependency hold supervised by GM (hidden from owner badge).
  * - `gm_recovering`: unexpected failure/orphan in autonomous mode (auto-escalated to GM).
  */
@@ -55,14 +82,18 @@ export function classifyBlockedTaskHandling(input: {
     lastError: string | null;
     blockedKind?: BlockedKind;
   };
-  project: { autonomyMode?: string; pausedByOwner?: boolean } | null | undefined;
+  project: { autonomyMode?: string; pausedByOwner?: boolean; pauseReason?: string } | null | undefined;
   subtasks: readonly { taskId: string; status: string }[];
 }): BlockedHandlingMode {
   const mode = input.project?.autonomyMode ?? "supervised";
   const isAutonomous =
     (mode === "autopilot_gated" || mode === "full_autonomous") &&
-    !input.project?.pausedByOwner;
-  if (!isAutonomous || input.task.ownerKind === "human") {
+    (!input.project?.pausedByOwner || isBudgetPause(input.project));
+  if (
+    !isAutonomous ||
+    input.task.ownerKind === "human" ||
+    input.task.blockedKind === "owner_hold"
+  ) {
     return "owner_manual";
   }
   if (
@@ -87,35 +118,38 @@ export const OWNER_GATE_CATEGORIES = [
 export type OwnerGateCategory = (typeof OWNER_GATE_CATEGORIES)[number];
 
 export const OWNER_GATE_LABELS_AR: Record<OwnerGateCategory, string> = {
-  none: "عمل تقني داخلي",
-  financial_spend: "إنفاق مالي / فوترة",
-  live_public_release: "نشر حي أو متاجر",
-  physical_hardware_or_keys: "أجهزة أو مفاتيح توقيع",
-  legal_or_policy: "قرار قانوني / ترخيص",
-  final_launch_signoff: "اعتماد الإطلاق النهائي",
+  none: arabic`عمل الفريق`,
+  financial_spend: arabic`صرف مال`,
+  live_public_release: arabic`نشر للناس`,
+  physical_hardware_or_keys: arabic`أجهزة ومفاتيح`,
+  legal_or_policy: arabic`أمر قانوني`,
+  final_launch_signoff: arabic`إطلاق المشروع`,
 };
 
 export const OWNER_GATE_LABELS_EN: Record<OwnerGateCategory, string> = {
-  none: "Internal engineering",
-  financial_spend: "Financial spend / billing",
-  live_public_release: "Live public / store release",
-  physical_hardware_or_keys: "Physical hardware / signing keys",
-  legal_or_policy: "Legal / license decision",
-  final_launch_signoff: "Final launch sign-off",
+  none: "The team's own work",
+  financial_spend: "Spending money",
+  live_public_release: "Publishing to people",
+  physical_hardware_or_keys: "Devices and keys",
+  legal_or_policy: "A legal matter",
+  final_launch_signoff: "Launching the project",
 };
 
 const HARD_FAILURE_RE =
-  /لا يمكن اعتماد|لا يمكن تمرير|الأدلة متعارضة|غائبة|فشل\s+\d|فشل\s+(?:Android|iOS|بناء|اختبار|التحقق|الدمج|الحذف)|أخفقت|لا توجد حزمة|لا يوجد أرشيف|غير مكتمل|غير جاهز|missing evidence|cannot approve|failed\s+\d|failing tests/i;
+  /لا يمكن اعتماد|لا يمكن تمرير|الأدلة متعارضة|غائبة|فشل\s+[1-9]|فشل\s+(?:Android|iOS|بناء|اختبار|التحقق|الدمج|الحذف)|أخفقت|لا توجد حزمة|لا يوجد أرشيف|غير مكتمل|غير جاهز|missing evidence|cannot approve|failed\s+[1-9]|(?<!\b(?:no|0|zero|without)\s)failing tests/i;
 
 const HOLD_MARKER_RE =
   /\bHOLD\b|التحقق المستقل مطلوب|معلّق حتى|متوقفة حتى|بانتظار دمج|بانتظار تأكيد المالك/i;
+
+/** What keeps finished work from being approved, wherever a report says it. */
+export const HOLDS_APPROVAL_RE = new RegExp(`${HARD_FAILURE_RE.source}|${HOLD_MARKER_RE.source}`, "i");
 
 /**
  * Detects whether a task's review package still represents a HOLD, failed check,
  * conflicting evidence, or missing deliverable — so it must NEVER be presented
  * to a non-technical owner as a ready "Approve" button.
  *
- * Benign local-only notes such as "استمرار HOLD دون نشر" on a task whose Critic
+ * Benign local-only notes such as "HOLD stays in force without a deploy" on a task whose Critic
  * verdict is explicitly `pass` with zero failures/missing artifacts do NOT trip HOLD.
  */
 export function detectHoldOrIncompleteEvidence(input: {
@@ -141,8 +175,8 @@ export function detectHoldOrIncompleteEvidence(input: {
     return {
       isHold: true,
       reason: ar
-        ? "تتضمن المراجعة فجوة أو فشلاً أو نقصاً في الأدلة — تحتاج مراجعة GM قبل أي اعتماد."
-        : "Review reports a gap, failure, or missing evidence — requires GM review before approval.",
+        ? arabic`وجد الفحص خطأ أو شيئاً ناقصاً، فلا يُعتمد هذا العمل بعد.`
+        : "The check found a mistake or something missing, so this work cannot be approved yet.",
     };
   }
 
@@ -157,8 +191,8 @@ export function detectHoldOrIncompleteEvidence(input: {
     return {
       isHold: true,
       reason: ar
-        ? "الأدلة تشير إلى اختبار فاشل أو ملف غير جاهز — يُحظر الاعتماد المباشر."
-        : "Evidence indicates a failing test or missing deliverable — direct approval blocked.",
+        ? arabic`في تقرير هذا العمل خطأ أو شيء لم يكتمل، فلا يُعتمد بعد.`
+        : "The report on this work names a mistake or something unfinished, so it cannot be approved yet.",
     };
   }
 
@@ -166,49 +200,64 @@ export function detectHoldOrIncompleteEvidence(input: {
     return {
       isHold: true,
       reason: ar
-        ? "المهمة لا تزال في حالة HOLD أو بانتظار تحقق إضافي — أُحيلت لمراجعة GM."
-        : "Task is still on HOLD or awaiting extra verification — routed to GM review.",
+        ? arabic`ينتظر هذا العمل حتى يُفحص مرة أخرى.`
+        : "This work waits until it has been checked again.",
     };
   }
 
   return { isHold: false, reason: "" };
 }
 
-const READONLY_OR_LOCAL_EXCLUSION_RE =
-  /\b(cost\s+audit|audit|inventory|local|simulation|mock|dry[- ]run|read[- ]only)\b|جرد\s+مسارات\s+التكلفة|عزل\s+التمويل|بدون\s+رسوم|مجانية|محاكاة\s+محلية|محلياً|محليا|بناء\s+ويب\s+مستقل|تدقيق|جرد\b/i;
+const OWNER_GATE_REASONS: Record<Exclude<ConfirmedMatter, "none">, { ar: string; en: string }> = {
+  approval: {
+    ar: arabic`لا يقرّر هذا أحد غيرك.`,
+    en: "Only you decide this.",
+  },
+  final_launch_signoff: {
+    ar: arabic`هذا يطلق المشروع، ولا يحدث بلا موافقتك.`,
+    en: "This launches the project. It does not happen without your yes.",
+  },
+  legal_or_policy: {
+    ar: arabic`هذا أمر قانوني باسمك، ولا يوافق عليه أحد غيرك.`,
+    en: "This is a legal matter in your name. Nobody else can agree to it.",
+  },
+  financial_spend: {
+    ar: arabic`هذا يكلّف مالاً، ولا يُدفع شيء بلا موافقتك.`,
+    en: "This costs money. Nothing is paid without your yes.",
+  },
+  live_public_release: {
+    ar: arabic`هذا يغيّر ما يراه الناس أو يستخدمونه، ولا يحدث بلا موافقتك.`,
+    en: "This changes what people see or use. It does not happen without your yes.",
+  },
+  physical_hardware_or_keys: {
+    ar: arabic`هذا يحتاج جهازاً أو كلمة مرور أو مفتاحاً لا يملكه غيرك.`,
+    en: "This needs a device, a password or a key that only you have.",
+  },
+};
 
-const FINANCIAL_SPEND_RE =
-  /\b(billing|charge|invoice|paid\s+plan|credit\s+card|payment|subscription|paid\s+api)\b|\d+\s*(?:رصيد|credits?)|فوترة\s+حقيقية|دفع\s+مالي|اشتراك\s+مدفوع|شراء\s+خطة|رسوم\s+مدفوعة/i;
+/** What he confirms once more: one of his 5 decisions, or an approval that names none of them. */
+export type ConfirmedMatter = OwnerGateCategory | "approval";
 
-const STAGING_OR_PREVIEW_RE =
-  /\b(staging|preview|dev(?:elopment)?|qa|sandbox|canary|test[- ]env(?:ironment)?|local\s+deploy|localhost|127\.0\.0\.1)\b|بيئة\s+(?:تجريبية|اختبار|تطوير|معاينة)|نشر\s+(?:تجريبي|معاينة|محلي|داخلي)|خادم\s+(?:تجريبي|محلي|اختبار)/i;
-
-const EXPLICIT_PRODUCTION_RELEASE_RE =
-  /\b(deploy\s+prod(?:uction)?|production\s+release|publish\s+to\s+(?:play|app\s*store|prod)|store\s+submission|live\s+public|public\s+release|drop\s+table|delete\s+prod|open\s+ssh|firewall)\b|نشر\s+(?:حي|إنتاجي|عام)|إرسال\s+النسخ\s+المعتمدة|رفع\s+للمتجر|إطلاق\s+للجمهور|خادم\s+حي/i;
-
-const LIVE_PUBLIC_RELEASE_RE = EXPLICIT_PRODUCTION_RELEASE_RE;
-
-/**
- * Returns true when text refers to a staging/preview/dev/sandbox/QA/local deploy
- * and does NOT simultaneously target live production, store release, or public launch.
- */
-export function isStagingOrPreviewDeploy(text: string): boolean {
-  const value = (text ?? "").trim();
-  if (!value) return false;
-  return (
-    STAGING_OR_PREVIEW_RE.test(value) &&
-    !EXPLICIT_PRODUCTION_RELEASE_RE.test(value)
-  );
+export function ownerGateReason(category: ConfirmedMatter, ar = true): string {
+  return category === "none" ? "" : OWNER_GATE_REASONS[category][ar ? "ar" : "en"];
 }
 
-const PHYSICAL_OR_KEYS_RE =
-  /\b(ssh\s*key|signing\s*key|2fa|otp|physical\s+(device|iphone|mac|phone)|biometric)\b|مفتاح\s+توقيع|شهادة\s+توقيع|جهاز\s+فعلي|هاتفين\s+فعلي|جهاز\s+Mac|ربط\s+iPhone\s+للاختبار|توقيع\s+فعلي/i;
+/** How earlier versions began these sentences. They still stand on cards that were asked then. */
+const EARLIER_REASONS: Record<Exclude<OwnerGateCategory, "none">, RegExp> = {
+  final_launch_signoff: /^(?:يتطلب قرارك النهائي لإطلاق|Requires your final sign-off)/,
+  legal_or_policy: /^(?:يتطلب قراراً قانونياً أو موافقة ترخيص|Requires a legal or licensing decision)/,
+  financial_spend: /^(?:يتضمن تكلفة مالية أو اشتراكاً|Involves financial spend)/,
+  live_public_release: /^(?:يتضمن نشراً حياً أو إرسالاً|Involves a live release)/,
+  physical_hardware_or_keys: /^(?:يحتاج جهازاً فعلياً أو مفتاح توقيع|Requires physical hardware, signing keys)/,
+};
 
-const LEGAL_OR_POLICY_RE =
-  /\b(legal|license\s+decision|copyright|trademark|privacy\s+policy\s+sign|terms\s+of\s+service)\b|حقوق\s+(الملكية|التوزيع|النشر)|ترخيص\s+قانوني|قرار\s+قانوني/i;
-
-const FINAL_LAUNCH_SIGNOFF_RE =
-  /\b(final\s+owner\s+sign[- ]?off|final\s+launch\s+approval)\b|الاعتماد\s+النهائي\s+(?:للإطلاق|لإطلاق(?:\s+المشروع)?)|إقرار\s+الإطلاق\s+النهائي/i;
+/** Which decision one of these sentences names. An obstacle that the board brought to him keeps nothing else about it. */
+export function gateOfReason(text: string): OwnerGateCategory | undefined {
+  const said = text.trim();
+  return OWNER_GATE_CATEGORIES.find(
+    (c) => c !== "none" && ([true, false].some((ar) => ownerGateReason(c, ar) === said) || EARLIER_REASONS[c].test(said)),
+  );
+}
 
 /**
  * Strictly isolates the 5 exclusive owner business/trust gates (Decision 1. أ).
@@ -223,72 +272,35 @@ export function classifyOwnerBusinessGate(input: {
   ownerKind?: string;
   ar?: boolean;
 }): { requiresOwner: boolean; category: OwnerGateCategory; reason: string } {
-  const ar = input.ar !== false;
-  const title = (input.title ?? "").trim();
-  const body = `${title}\n${input.targetOutcome ?? ""}`;
-  const isPrepOnly =
-    /تجهيز\s+تطبيق|إعداد\s+خطة|مراجعة\s+مستقلة|مراجعة\s+البلاغات|تتبع\s+مصادر|تجميع\s+جرد|إصلاح\s+تداخل|عزل\s+اتجاه|تصحيح\s+عزل|منع\s+البدء|منع\s+استعادة/i.test(
-      title,
-    );
-  const isExcludedInternal =
-    isPrepOnly ||
-    (READONLY_OR_LOCAL_EXCLUSION_RE.test(title) &&
-      !/نشر\s+حي|إرسال\s+النسخ|open\s+ssh|فوترة\s+حقيقية/i.test(title));
-
-  if (FINAL_LAUNCH_SIGNOFF_RE.test(body)) {
-    return {
-      requiresOwner: true,
-      category: "final_launch_signoff",
-      reason: ar
-        ? "يتطلب قرارك النهائي لإطلاق المشروع."
-        : "Requires your final sign-off to launch the project.",
-    };
-  }
-
-  if (LEGAL_OR_POLICY_RE.test(body) && !isPrepOnly) {
-    return {
-      requiresOwner: true,
-      category: "legal_or_policy",
-      reason: ar
-        ? "يتطلب قراراً قانونياً أو موافقة ترخيص من المالك."
-        : "Requires a legal or licensing decision from the owner.",
-    };
-  }
-
-  if (FINANCIAL_SPEND_RE.test(body) && !/عزل\s+التمويل|بدون\s+رسوم|مجانية|جرد\s+مسارات\s+التكلفة/i.test(title)) {
-    return {
-      requiresOwner: true,
-      category: "financial_spend",
-      reason: ar
-        ? "يتضمن تكلفة مالية أو اشتراكاً مدفوعاً يحتاج موافقتك."
-        : "Involves financial spend or a paid subscription requiring your approval.",
-    };
-  }
-
-  const isStagingOnly = isStagingOrPreviewDeploy(body);
-
-  if (LIVE_PUBLIC_RELEASE_RE.test(body) && !isExcludedInternal && !isStagingOnly) {
-    return {
-      requiresOwner: true,
-      category: "live_public_release",
-      reason: ar
-        ? "يتضمن نشراً حياً أو إرسالاً للمتاجر أو تعديلاً إنتاجياً لا يُنفّذ بلا موافقتك."
-        : "Involves a live release, store submission, or production change requiring your approval.",
-    };
-  }
-
-  if (PHYSICAL_OR_KEYS_RE.test(body) && !isExcludedInternal) {
-    return {
-      requiresOwner: true,
-      category: "physical_hardware_or_keys",
-      reason: ar
-        ? "يحتاج جهازاً فعلياً أو مفتاح توقيع أو تحققاً ثنائياً لا يملكه إلا المالك."
-        : "Requires physical hardware, signing keys, or 2FA held exclusively by the owner.",
-    };
-  }
-
-  return { requiresOwner: false, category: "none", reason: "" };
+  const title = input.title ?? "";
+  // Work that is called "Launch the website" does that, although the same words in a report may only tell of it.
+  const [category = "none"] = [
+    findOwnerGate(`${title}\n${input.targetOutcome ?? ""}`),
+    findOwnerGate(title, "name"),
+    findOwnerGate(input.description ?? "", "instructions"),
+  ].filter((found) => found !== "none");
+  return { requiresOwner: category !== "none", category, reason: ownerGateReason(category, input.ar !== false) };
 }
+
+/** The team's own number before a title ("S4.14b · ", "T3.1-LIVE: ") tells the owner nothing. */
+export function plainTitle(title: string): string {
+  const plain = title
+    .replace(/^\s*[A-Za-z]{1,4}-?\d+(?:[.-]\d+)*[A-Za-z]?(?:-[A-Z]{2,})?\s*[·:|–—-]\s*/u, "")
+    // The team marks work for him with this word. He knows who he is.
+    .replace(/^\s*(?:المالك|Owner)\s*:\s*/iu, "")
+    // Nor does the id of a saved version, wherever it stands.
+    .replace(/[ \t]*[([]?(?<![\p{L}\p{N}])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}(?![\p{L}\p{N}])[)\]]?/gu, "")
+    .trim();
+  return plain || title.trim();
+}
+
+/** What the owner reads as the name of a task. */
+export const taskName = (task: { title: string; ownerTitle?: string }): string => task.ownerTitle || plainTitle(task.title);
+
+/** A name from the code, such as "trapServices". Products are written like that too: "iPhone", "macOS". */
+const CODE_NAME = /\b(?!(?:i(?:Phones?|Pads?|PadOS|Pods?|Macs?|OS|Cloud|Message|Tunes)|(?:mac|watch|tv|vision)OS|eBay|eSIMs?)\b)[a-z]+[A-Z][A-Za-z0-9]+\b/g;
+/** A number alone is none: it may be an amount or a phone number. */
+const CHECKSUM = /\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/gi;
 
 /**
  * Strips raw developer jargon, IDs, SHAs, and internal file paths so owner-facing
@@ -309,15 +321,15 @@ export function humanizeTechnicalText(
     /Executive GM did not resolve within\s+\d+m\.?/gi,
     /\b\d{1,2}:\d{2}Z\b/gi,
     /\b(?:esc|task|sub|ev|dec|ms|seat)_[a-z0-9_]+\b/gi,
-    /\b[0-9a-f]{7,40}\b/gi,
+    CHECKSUM,
+    CODE_NAME,
     /\.gm\/[^\s،,.;)]+/gi,
     /symlinks\/[a-z0-9_.-]+/gi,
     /(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|apk|aab|dll)/gi,
     /\b[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|log|diff|patch|dll)\b/gi,
     /\.\s*\}\.?|\.(?:md|json|log)\.\}\.?/gi,
     /\bmanifest\/REPORT\b|\bREPORT\b/g,
-    /\b(?:[a-z]+[A-Z][A-Za-z0-9]+|core\.autocrlf=true|Windows junction|cap:sync:ios|TAP|DTO|ENOENT|xcrun|DEX|JVM|BOM|FCM|SHA-256|SwiftPM|Capacitor|EPERM)\b/g,
-    /\b\d+\/\d+\s*(?:حالات|بند)?\s*(?:في\s+)?[a-z]+[A-Z][A-Za-z0-9]+/g,
+    /\b(?:core\.autocrlf=true|Windows junction|cap:sync:ios|TAP|DTO|ENOENT|xcrun|DEX|JVM|BOM|FCM|SHA-256|SwiftPM|Capacitor|EPERM)\b/g,
   ];
 
   let hadJargon = false;
@@ -335,28 +347,22 @@ export function humanizeTechnicalText(
     const creditMatch = text.match(/(\d+)\s*(?:رصيد|credits?)/i);
     const costMention = creditMatch
       ? ar
-        ? ` (خيار Cloudroom Mac السحابي مكلّف: ${creditMatch[1]} رصيد/دقيقة)`
-        : ` (Cloudroom Mac costs ${creditMatch[1]} credits/min)`
+        ? arabic` الرصيد المذكور لجهاز Mac عبر الإنترنت: ${creditMatch[1]}.`
+        : ` Credits named for a Mac over the internet: ${creditMatch[1]}.`
       : "";
     return {
       plain: ar
-        ? `لا يوجد جهاز Mac متصل حالياً لتوقيع وبناء نسخة iPhone؛ يُرجى تحديد مسار جهاز Mac أو فريق مخوّل أو تأجيل نسخة iPhone مؤقتاً.${costMention}`
-        : `No Mac is currently connected to build and sign the iPhone app. Choose a Mac/team option or defer iOS for now.${costMention}`,
+        ? arabic`لا يوجد جهاز Mac متصل لإكمال نسخة iPhone. اختر جهاز Mac لها، أو أجّلها الآن.${costMention}`
+        : `No Mac is connected to finish the iPhone version. Choose a Mac for it, or leave it for later.${costMention}`,
       hadJargon: true,
     };
   }
 
-  const execTimeoutMatch = text.match(/Executive GM did not resolve within\s+(\d+)m\.?/i);
-  if (execTimeoutMatch) {
-    const mins = execTimeoutMatch[1] ?? "6";
-    const replacement = ar
-      ? `تعذّر على المدير التنفيذي حسم النقطة تلقائياً خلال ${mins} دقيقة فحوّلها لقرارك.`
-      : `Executive GM could not resolve this automatically within ${mins}m and escalated it for your call.`;
-    text = text.replace(/\.?\s*Executive GM did not resolve within\s+\d+m\.?/gi, replacement);
-    if (text.trim() === replacement) {
-      return { plain: replacement, hadJargon: true };
-    }
-  }
+  const unsettled = ar
+    ? arabic`لم يستطع المدير حسم هذا وحده، فصار القرار لك.`
+    : "The manager could not settle this alone, so it is yours to decide.";
+  text = text.replace(/\.?\s*Executive GM did not resolve within\s+\d+m\.?/gi, (_all, at: number) => (at > 0 ? `. ${unsettled}` : unsettled));
+  if (text.trim() === unsettled) return { plain: unsettled, hadJargon: true };
 
   text = text
     .replace(/\bhq_[a-z0-9_]+\b/gi, "")
@@ -368,10 +374,10 @@ export function humanizeTechnicalText(
     .replace(/\.\s*\}\.?|\.(?:md|json|log)\.\}\.?/gi, "")
     .replace(/\b\d{1,2}:\d{2}Z\b/gi, "")
     .replace(/\bmanifest\/REPORT\b|\bREPORT\b/g, "")
-    .replace(/\b[0-9a-f]{7,40}\b/gi, "")
+    .replace(CHECKSUM, "")
     .replace(/XcodeBuildMCP|spawn\s+xcrun\s+ENOENT|core\.autocrlf=true|Windows junction|cap:sync:ios/gi, "")
     .replace(/\b(?:TAP|ENOENT|xcrun|DEX|JVM|BOM|SHA-256|SwiftPM|Capacitor|EPERM|FCM)\b/gi, "")
-    .replace(/\b[a-z]+[A-Z][A-Za-z0-9]+\b/g, "")
+    .replace(CODE_NAME, "")
     .replace(/(?:دليل|بصمة|متابعة|المرجع|في|عند|بلا)\s*[:.,؛)]?\s*(?=[.،,)]|$)/g, "")
     .replace(/\(\s*\)/g, "")
     .replace(/\s{2,}/g, " ")
@@ -383,8 +389,8 @@ export function humanizeTechnicalText(
   if (!text) {
     return {
       plain: ar
-        ? "ملخّص تقني محوّل لمراجعة المدير التنفيذي؛ التفاصيل الخام متاحة داخل قسم المطورين."
-        : "Technical summary simplified for executive review; raw details remain in the developer section.",
+        ? arabic`هذه تفاصيل تقنية، وتجدها كاملة تحت «التفاصيل التقنية».`
+        : "These are technical details. You find all of them under “Technical details”.",
       hadJargon: true,
     };
   }
@@ -398,9 +404,13 @@ export type ExecutiveReviewResolution =
   | { action: "auto_defer_dependency"; reason: string }
   | {
       action: "auto_escalate_human";
+      /** A physical device somebody has to handle, or one of the owner's business gates. */
+      about: "device" | "gate";
       plainSummary: string;
       whyHumanNeeded: string;
       choices: string[];
+      /** What each choice does with the task, in the order of `choices`. */
+      choiceIntents: OwnerAnswerIntent[];
     }
   | { action: "re_prompt_gm"; reason: string; canAutoRevise: boolean };
 
@@ -409,7 +419,7 @@ const VERIFIED_PASS_RE =
 const OPEN_SOFTWARE_BUG_RE =
   /عيوب\s+Android\s+مفتوحة|فقدان الكتابة|تجاوز إداري|فشل\s+O\b|فشل\s+\d|دون دليل خادمي|اختبارات حرجة غير مكتملة|failing tests|open\s+bugs?|race condition/i;
 const PHYSICAL_HUMAN_BLOCKER_RE =
-  /لا يوجد\s+Mac|يتطلب\s+Mac|بدون\s+Mac|Xcode\s*\d*\+?\s*(?:مقوض|مفقود|غير متاح)|هوية\s+Apple|عتادًا?\s+فعلي|الأدلة الحية للمرشح الحالي مفقودة|أجهزة\s+فعلية|هاتفين\s+و?Android\s+TV|no\s+authorized\s+mac|requires?\s+(?:a\s+)?mac|physical\s+(?:iphone|device|android\s+tv)|apple\s+developer\s+(?:team|account|signing)|release\s+keystore/i;
+  /لا يوجد\s+Mac|يتطلب\s+Mac|بدون\s+Mac|Xcode\s*\d*\+?\s*(?:مقوض|مفقود|غير متاح)|هوية\s+Apple|عتادًا?\s+فعلي|الأدلة الحية للمرشح الحالي مفقودة|أجهزة\s+فعلية|هاتفين\s+و?Android\s+TV|no\s+authorized\s+mac|requires?\s+(?:a\s+)?mac|physical\s+(?:iphone|device|android\s+tv)|apple\s+developer\s+(?:team|account|signing)|\b(?:missing|lost|no|not|cannot|can.t|unable|without|need\w*|waits?|waiting)\b[^.\n]{0,40}release\s+keystore|release\s+keystore[^.\n]{0,40}\b(?:missing|lost|not|gone|unavailable|damaged|leaked|stolen|needed|required|password)\b/i;
 const DEPENDENCY_WAIT_RE =
   /بعد\s+[A-Z]\d+(?:\.\d+)?(?:-LIVE)?|لا توجد حزم معتمدة|لم يحدث نشر|اختبار Oracle الإنتاجي محجوب|الأدلة الفعلية مفقودة|بعد اكتمال الجولة|بانتظار اكتمال|pending\s+prerequisites|blocked\s+on\s+dep|waiting\s+(?:for|on)\s+(?:build|deploy|release)/i;
 const READY_FOR_RELEASE_RE =
@@ -418,7 +428,7 @@ const READY_FOR_RELEASE_RE =
 /**
  * Pure classification for tasks sitting in `gm_review` or `executive_review`.
  * Strictly enforces AI-first autonomous resolution while escalating only true
- * human-only blockers (physical Mac/devices/signing keys or ready exclusive owner gates).
+ * human-only blockers (physical Mac/devices, a missing signing key or ready exclusive owner gates).
  */
 export function classifyExecutiveReviewResolution(input: {
   task: {
@@ -498,18 +508,18 @@ export function classifyExecutiveReviewResolution(input: {
       reason:
         humanizeTechnicalText(task.criticSummary, ar).plain ||
         (ar
-          ? "اجتازت المهمة التحقق المستقل دون أخطاء واعتُمدت تلقائياً."
-          : "Passed independent verification with zero failures and auto-approved."),
+          ? arabic`لم يجد الفحص خطأ، فاعتُمد العمل تلقائياً.`
+          : "The check found no mistake, so the work was approved automatically."),
     };
   }
 
   // Evaluate dependency / hardware / open-bug classification against the latest critic summary
-  // plus *latest* evidence only (historical rounds may mention superseded failures).
+  // plus the *latest* evidence only, which comes first (older reports may mention superseded failures).
   const latestText = [
     task.title,
     task.criticSummary,
-    ...(input.evidenceSummaries.slice(-2)),
-    ...(input.caveats.slice(-2)),
+    ...input.evidenceSummaries.slice(0, 2),
+    ...input.caveats.slice(0, 2),
   ]
     .filter(Boolean)
     .join("\n");
@@ -532,8 +542,8 @@ export function classifyExecutiveReviewResolution(input: {
       reason:
         cleaned ||
         (ar
-          ? "مؤجلة تلقائياً بانتظار اكتمال المهام أو الحزم السابقة المعتمدة."
-          : "Automatically deferred pending prerequisite tasks or signed builds."),
+          ? arabic`ينتظر هذا العمل حتى يكتمل عمل قبله.`
+          : "This work waits until other work before it is finished."),
     };
   }
 
@@ -558,44 +568,48 @@ export function classifyExecutiveReviewResolution(input: {
     if (isMacIos) {
       return {
         action: "auto_escalate_human",
+        about: "device",
         plainSummary: ar
-          ? "اكتملت الفحوص المحلية بنجاح، لكن توقيع وأرشفة وتشغيل نسخة iPhone يحتاج جهاز Mac مفوّضاً وهوية Apple وجهاز iPhone فعلي."
-          : "Local checks passed, but signing, archiving, and running the iPhone build requires an authorized Mac, Apple Developer identity, and physical iPhone.",
+          ? arabic`نجح كل ما يمكن تجربته هنا. لإكمال نسخة iPhone يحتاج الفريق جهاز Mac وحساب Apple للمطورين وهاتف iPhone.`
+          : "Everything that can be tried here works. To finish the iPhone version, the team needs a Mac, an Apple developer account and an iPhone.",
         whyHumanNeeded: ar
-          ? "لا يستطيع الذكاء الاصطناعي توفير جهاز Mac أو شهادة Apple أو هاتف iPhone فعلي."
-          : "AI cannot supply a physical Mac, Apple signing identity, or physical iPhone.",
+          ? arabic`ليس لدى الفريق جهاز Mac ولا حساب Apple للمطورين ولا هاتف iPhone.`
+          : "The team has no Mac, no Apple developer account and no iPhone.",
         choices: ar
           ? [
-              "ربط جهاز Mac وهوية Apple وiPhone لاستكمال الأرشفة والتوقيع",
-              "تأجيل حزمة iPhone مؤقتاً ومتابعة إطلاق الويب وAndroid أولاً",
-              "إعداد خط بناء سحابي CI بعد توفير شهادة التوقيع",
+              arabic`سأوصل جهاز Mac وحساب Apple وهاتف iPhone`,
+              arabic`أجّلوا نسخة iPhone وتابعوا الويب وAndroid أولاً`,
+              arabic`استخدموا جهاز Mac عبر الإنترنت بعد أن أعطيكم حساب Apple`,
             ]
           : [
-              "Connect an authorized Mac, Apple account, and iPhone to finish signing",
-              "Defer iPhone packaging for now and ship Web & Android first",
-              "Set up a macOS CI build pipeline once signing certificates are provided",
+              "I will connect a Mac, an Apple account and an iPhone",
+              "Leave the iPhone version for later and go on with the web and Android first",
+              "Use a Mac over the internet once I have given you the Apple account",
             ],
+        choiceIntents: ["recheck", "hold", "continue"],
       };
     }
     return {
       action: "auto_escalate_human",
+      about: "device",
       plainSummary: ar
-        ? "اكتملت الفحوص المحلية، لكن التحقق النهائي يتطلب تشغيل النسخة على الأجهزة الفعلية وتأكيد النتيجة."
-        : "Local checks passed, but final verification requires running the build on physical devices and confirming results.",
+        ? arabic`نجح كل ما يمكن تجربته هنا، وبقيت تجربة التطبيق على جهاز حقيقي.`
+        : "Everything that can be tried here works. What is left is to try the app on a real device.",
       whyHumanNeeded: ar
-        ? "لا يستطيع الذكاء الاصطناعي تشغيل التطبيق على أجهزة فعلية غير متصلة."
-        : "AI cannot test on physical devices that are not connected.",
+        ? arabic`لا يوجد جهاز حقيقي متصل يستطيع الفريق استخدامه.`
+        : "No real device is connected that the team could use.",
       choices: ar
         ? [
-            "تشغيل الحزمة على الأجهزة الفعلية وتأكيد النتيجة",
-            "تفويض شخص آخر لتنفيذ جولة الأجهزة الفعلية",
-            "تأجيل الإطلاق العام لحين توفر الأجهزة",
+            arabic`سأجرّبه على جهازي وأخبركم بالنتيجة`,
+            arabic`سيجرّبه شخص آخر`,
+            arabic`انتظروا حتى يتوفر جهاز`,
           ]
         : [
-            "Run the build on physical devices and confirm the result",
-            "Delegate the physical device verification round to a teammate",
-            "Defer public release until devices are available",
+            "I will try it on my device and tell you the result",
+            "Somebody else will try it",
+            "Wait until there is a device",
           ],
+      choiceIntents: ["recheck", "continue", "hold"],
     };
   }
 
@@ -603,21 +617,23 @@ export function classifyExecutiveReviewResolution(input: {
   if (gate.requiresOwner && !holdInfo.isHold) {
     return {
       action: "auto_escalate_human",
+      about: "gate",
       plainSummary:
         humanizeTechnicalText(task.criticSummary || task.title, ar).plain ||
         task.title,
       whyHumanNeeded: gate.reason,
       choices: ar
         ? [
-            "اعتماد التنفيذ/الإطلاق الآن",
-            "طلب مراجعة إضافية قبل الاعتماد",
-            "تأجيل الإطلاق مؤقتاً",
+            arabic`نعم، نفّذوه الآن`,
+            arabic`افحصوه مرة أخرى أولاً`,
+            arabic`ليس الآن`,
           ]
         : [
-            "Approve execution / release now",
-            "Request an extra review before approval",
-            "Defer release for now",
+            "Yes, do it now",
+            "Check it once more first",
+            "Not now",
           ],
+      choiceIntents: ["continue", "recheck", "hold"],
     };
   }
 
@@ -628,8 +644,8 @@ export function classifyExecutiveReviewResolution(input: {
       ? holdInfo.reason
       : humanizeTechnicalText(task.criticSummary, ar).plain ||
         (ar
-          ? "مهمة تقنية بانتظار حسم GM أو إرجاعها للوكلاء لإصلاح العيوب."
-          : "Technical task awaiting GM resolution or revision by agents."),
+          ? arabic`يقرّر المدير: يُعتمد هذا العمل أو يُصلَح أولاً.`
+          : "The manager decides: approve this work, or have it fixed first."),
     canAutoRevise: !gate.requiresOwner && !hasPhysicalBlocker,
   };
 }
@@ -639,7 +655,9 @@ export type AutonomousDeadlockKind =
   | "paused_without_owner"
   | "auto_advance_disabled"
   | "backlog_stalled"
-  | "dependency_deadlock";
+  | "dependency_deadlock"
+  /** The owner has been asked for something, and everything else stands still behind it. */
+  | "waits_for_owner";
 
 export type AutonomousDeadlockStatus = {
   deadlocked: boolean;
@@ -647,14 +665,14 @@ export type AutonomousDeadlockStatus = {
   unfinishedCount: number;
   backlogAgentIds: string[];
   dependencyHoldIds: string[];
-  reason: string;
 };
 
 /**
  * Pure check for silent starvation / deadlocks in autonomous projects:
  * active, unpaused `autopilot_gated` / `full_autonomous` projects that still have
- * unfinished tasks yet zero running tasks, zero reviews, zero open escalations,
- * zero open blocking requirements decisions, and zero open human-owned tasks/subtasks.
+ * unfinished tasks yet zero running tasks, zero reviews, zero obstacles with the managers
+ * and zero open blocking requirements decisions. Something that waits for the owner is no
+ * excuse: only his own part may wait for him, so queued work beside it counts as stalled.
  */
 export function detectAutonomousProjectDeadlock(input: {
   project:
@@ -674,6 +692,7 @@ export function detectAutonomousProjectDeadlock(input: {
     ownerKind: string;
     lastError: string | null;
     blockedKind?: BlockedKind;
+    reviewLane?: string | null;
   }[];
   escalations: readonly { projectId: string; level: string }[];
   decisions: readonly {
@@ -683,16 +702,13 @@ export function detectAutonomousProjectDeadlock(input: {
     category: string;
   }[];
   subtasks: readonly { taskId: string; ownerKind: string; status: string }[];
-  ar?: boolean;
 }): AutonomousDeadlockStatus {
-  const ar = input.ar !== false;
   const empty: AutonomousDeadlockStatus = {
     deadlocked: false,
     kind: "none",
     unfinishedCount: 0,
     backlogAgentIds: [],
     dependencyHoldIds: [],
-    reason: "",
   };
   const project = input.project;
   if (
@@ -733,9 +749,6 @@ export function detectAutonomousProjectDeadlock(input: {
       unfinishedCount: unfinished.length,
       backlogAgentIds,
       dependencyHoldIds,
-      reason: ar
-        ? "المشروع في حالة paused رغم عدم إيقافه من المالك وفي وضع الاستقلالية الكاملة."
-        : "Project is paused without owner pause while in full autonomous mode.",
     };
   }
   if (project.status !== "active") {
@@ -745,10 +758,13 @@ export function detectAutonomousProjectDeadlock(input: {
 
   const unfinishedIds = new Set(unfinished.map((t) => t.id));
   const hasDoing = unfinished.some((t) => t.stage === "doing");
-  const hasReview = unfinished.some((t) => t.stage === "review");
-  const hasOpenEsc = input.escalations.some(
-    (e) => e.projectId === pid && e.level !== "resolved",
+  const hasReview = unfinished.some((t) => t.stage === "review" && t.reviewLane !== "owner");
+  const isWithManagers = input.escalations.some(
+    (e) => e.projectId === pid && e.level !== "resolved" && e.level !== "human",
   );
+  const ownerWasAsked =
+    input.escalations.some((e) => e.projectId === pid && e.level === "human") ||
+    unfinished.some((t) => t.stage === "review" && t.reviewLane === "owner");
   const hasOpenBlockingDec = input.decisions.some(
     (d) =>
       d.projectId === pid &&
@@ -767,10 +783,8 @@ export function detectAutonomousProjectDeadlock(input: {
   if (
     hasDoing ||
     hasReview ||
-    hasOpenEsc ||
-    hasOpenBlockingDec ||
-    hasOpenHumanTask ||
-    hasOpenHumanSubtask
+    isWithManagers ||
+    hasOpenBlockingDec
   ) {
     return {
       deadlocked: false,
@@ -778,13 +792,22 @@ export function detectAutonomousProjectDeadlock(input: {
       unfinishedCount: unfinished.length,
       backlogAgentIds: [],
       dependencyHoldIds: [],
-      reason: "",
     };
   }
 
   const backlogAgentIds = unfinished
     .filter((t) => t.stage === "backlog" && t.ownerKind === "agent")
     .map((t) => t.id);
+  if (ownerWasAsked || hasOpenHumanTask || hasOpenHumanSubtask) {
+    const deadlocked = backlogAgentIds.length > 0;
+    return {
+      deadlocked,
+      kind: deadlocked ? "waits_for_owner" : "none",
+      unfinishedCount: unfinished.length,
+      backlogAgentIds,
+      dependencyHoldIds: [],
+    };
+  }
   const dependencyHoldIds = unfinished
     .filter(
       (t) =>
@@ -808,9 +831,6 @@ export function detectAutonomousProjectDeadlock(input: {
       unfinishedCount: unfinished.length,
       backlogAgentIds,
       dependencyHoldIds,
-      reason: ar
-        ? "تم إيقاف التقدّم التلقائي للمراحل مع وجود مهام متبقية دون عمل جارٍ."
-        : "Pipeline auto-advance is disabled while unfinished tasks have no active work.",
     };
   }
 
@@ -821,9 +841,6 @@ export function detectAutonomousProjectDeadlock(input: {
       unfinishedCount: unfinished.length,
       backlogAgentIds,
       dependencyHoldIds,
-      reason: ar
-        ? `توقفت ${backlogAgentIds.length} مهمة في الانتظار دون تشغيل فعلي.`
-        : `${backlogAgentIds.length} queued task(s) are stalled with no active work.`,
     };
   }
 
@@ -834,9 +851,6 @@ export function detectAutonomousProjectDeadlock(input: {
       unfinishedCount: unfinished.length,
       backlogAgentIds,
       dependencyHoldIds,
-      reason: ar
-        ? `جميع المهام المتبقية (${dependencyHoldIds.length}) في حالة انتظار تبعيات دون أي مهمة نشطة تفكّها.`
-        : `All ${dependencyHoldIds.length} remaining task(s) are parked on dependencies with zero active work to unblock them.`,
     };
   }
 
@@ -846,6 +860,5 @@ export function detectAutonomousProjectDeadlock(input: {
     unfinishedCount: unfinished.length,
     backlogAgentIds: [],
     dependencyHoldIds: [],
-    reason: "",
   };
 }

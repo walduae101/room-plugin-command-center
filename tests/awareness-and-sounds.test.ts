@@ -9,10 +9,8 @@ import {
 import {
   dismissAwarenessBanner,
   getAwarenessState,
-  markAllNotificationsRead,
   pushAwarenessEvent,
   resetAwarenessStoreForTest,
-  setSnoozeMinutes,
   updateAwarenessPrefs,
 } from "../src/app/notifications-store";
 
@@ -122,7 +120,17 @@ describe("Command Center awareness and studio sound catalog", () => {
     }
   });
 
-  it("caps inbox at 15 items, deduplicates rapid events, supports dismiss/mark-all/snooze", () => {
+  it("says nothing about a change in the team", () => {
+    resetAwarenessStoreForTest();
+    updateAwarenessPrefs({ enabled: true, mutedUntilMs: null, volume: 100 });
+    pushAwarenessEvent({ kind: "approval", projectId: "p1", taskId: "t1", title: "Review build", createdAt: 10_000 }, { skipSound: true });
+    const { added, played } = pushAwarenessEvent({ kind: "team", projectId: "p1", title: "Agent retired: Ada", createdAt: 30_000 });
+    expect([added, played]).toEqual([true, false]);
+    expect(getAwarenessState().bannerItem?.title).toBe("Review build");
+    resetAwarenessStoreForTest();
+  });
+
+  it("deduplicates rapid events, and the notice on the board can be put away", () => {
     resetAwarenessStoreForTest();
     updateAwarenessPrefs({ enabled: true, mutedUntilMs: null, volume: 100 });
 
@@ -158,30 +166,5 @@ describe("Command Center awareness and studio sound catalog", () => {
 
     dismissAwarenessBanner();
     expect(getAwarenessState().bannerItem).toBeNull();
-    expect(getAwarenessState().items).toHaveLength(1);
-
-    for (let i = 0; i < 20; i++) {
-      pushAwarenessEvent(
-        {
-          kind: "milestone",
-          projectId: "p1",
-          projectName: "Atlas",
-          taskId: `t_m_${i}`,
-          title: `Milestone ${i}`,
-          createdAt: 20_000 + i * 100,
-        },
-        { skipSound: true },
-      );
-    }
-    expect(getAwarenessState().items).toHaveLength(15);
-
-    markAllNotificationsRead();
-    expect(getAwarenessState().items.every((item) => item.read)).toBe(true);
-    expect(getAwarenessState().bannerItem).toBeNull();
-
-    setSnoozeMinutes(30);
-    expect((getAwarenessState().prefs.mutedUntilMs ?? 0) > Date.now()).toBe(true);
-    setSnoozeMinutes(null);
-    expect(getAwarenessState().prefs.mutedUntilMs).toBeNull();
   });
 });

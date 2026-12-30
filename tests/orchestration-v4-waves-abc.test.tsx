@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent } from "@testing-library/react";
 import { renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 import { CommandCenterDb } from "../src/server/db";
 import {
@@ -13,6 +14,7 @@ import {
 import {
   clearCostGovernorState,
   recordThreadUsageAndCheckBudget,
+  overrideDailyBudget,
 } from "../src/server/cost-governor";
 import {
   discoverHostCapabilities,
@@ -27,17 +29,11 @@ import {
 import { runWatchdogSweep } from "../src/server/watchdog";
 import {
   DEFAULT_PHONE_PUSH_SETTINGS,
-  defaultCapabilityPolicyForMode,
-  emptyBoardSnapshot,
 } from "../src/shared/model";
-import {
-  getAwarenessState,
-  pushAwarenessEvent,
-} from "../src/app/notifications-store";
-import { LiveTakeoverTray } from "../src/app/LiveTakeoverTray";
-import { ScorecardPanel } from "../src/app/ScorecardPanel";
-import { CapabilitiesHub } from "../src/app/CapabilitiesHub";
-import { ReviewDrawer } from "../src/app/ReviewDrawer";
+import { pushAwarenessEvent } from "../src/app/notifications-store";
+import { applySnapshot, resetUiStateForTest } from "../src/app/store";
+import { TaskDetails } from "../src/app/TaskSheet";
+import { Settings } from "./settings-fixture";
 
 describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
   const tempDirs: string[] = [];
@@ -82,9 +78,9 @@ describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
             id: threadId,
             title: `Worker ${threadId.slice(-4)}`,
             status: "active",
-            model: "gemini-2.5-pro",
             createdAt: Date.now() - 45_000,
           })),
+          defaultExecutionOptions: vi.fn(async () => ({ model: "gemini-2.5-pro" })),
           stop: vi.fn(async () => ({ ok: true })),
           send: vi.fn(async () => ({ ok: true })),
           experimental_listDescendants: vi.fn(async () => ({
@@ -137,7 +133,7 @@ describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
       details: longDetails,
     });
 
-    const lite = db.getSnapshot({ lite: true });
+    const lite = db.getSnapshot();
     expect(lite.evidence[0]!.details.length).toBeLessThanOrEqual(240);
     const full = db.listEvidenceForTask(task.id);
     expect(full[0]!.details.length).toBe(900);
@@ -165,6 +161,16 @@ describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
       expect(pruned.prunedActivity).toBeGreaterThanOrEqual(5);
     }
     expect(db.getSnapshot().activity.some((a) => a.summary === "Recent activity")).toBe(true);
+  });
+
+  it("the activity list shows the later of two entries of the same moment first", () => {
+    const db = makeDb();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    for (const summary of ["first", "second", "third"]) {
+      db.logActivity({ projectId: "proj_atlas", taskId: null, actorSeatId: null, kind: "note", summary });
+    }
+    clock.mockRestore();
+    expect(db.getSnapshot().activity.slice(0, 3).map((a) => a.summary)).toEqual(["third", "second", "first"]);
   });
 
   it("Wave A3: enforces default Phone Push policy (urgent ON, milestone OFF), cooldown, and awareness kinds", async () => {
@@ -207,17 +213,9 @@ describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
     expect(pushMock).toHaveBeenCalledTimes(1);
 
     // Awareness store preserves takeover & interaction kinds.
-    pushAwarenessEvent(
-      { kind: "takeover", projectId: "proj_atlas", title: "Login needed" },
-      { skipSound: true },
-    );
-    pushAwarenessEvent(
-      { kind: "interaction", projectId: "proj_atlas", title: "Approve command" },
-      { skipSound: true },
-    );
-    const kinds = getAwarenessState().items.slice(0, 2).map((i) => i.kind);
-    expect(kinds).toContain("takeover");
-    expect(kinds).toContain("interaction");
+    const kindOf = (event: Parameters<typeof pushAwarenessEvent>[0]) => pushAwarenessEvent(event, { skipSound: true }).item?.kind;
+    expect(kindOf({ kind: "takeover", projectId: "proj_atlas", title: "Login needed" })).toBe("takeover");
+    expect(kindOf({ kind: "interaction", projectId: "proj_atlas", title: "Approve command" })).toBe("interaction");
   });
 
   it("Wave A4: migrates legacy gm_dependency_hold tasks into DAG dependsOn and unblocks ready tasks", async () => {
@@ -328,22 +326,39 @@ describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
       reason: "Rate limit",
       updatedAt: Date.now(),
     });
-    const route = selectAdaptiveModelCandidates(db, {
+    const routeArgs = {
       seatId: "seat_builder",
       projectId: "proj_atlas",
-      riskLevel: "low",
+      riskLevel: "low" as const,
       attemptIndex: 0,
       allowLocalFallback: true,
-    });
+    };
+    // Smart-harness emergency fallbacks (built-in priority slots) are healthy options, so no local
+    // fallback is suggested until every cloud provider the router would try is also blocked.
+    const firstRoute = selectAdaptiveModelCandidates(db, routeArgs);
+    expect(firstRoute.localFallbackSuggested).toBe(false);
+    for (const providerId of new Set(firstRoute.candidates.map((c) => c.providerId))) {
+      db.upsertProviderHealth({
+        providerId,
+        status: "blocked",
+        usedPercent: 100,
+        resetsAtMs: Date.now() + 3_600_000,
+        reason: "Rate limit",
+        updatedAt: Date.now(),
+      });
+    }
+    const route = selectAdaptiveModelCandidates(db, routeArgs);
+    expect(route.candidates.length).toBeGreaterThan(0);
     expect(route.localFallbackSuggested).toBe(true);
 
-    // Unpause briefly and confirm watchdog runs scheduled QA verification & sets timestamp.
+    // He lets it go on today in spite of the limit, and the sweep runs the scheduled QA verification & sets the timestamp.
+    overrideDailyBudget(db, "proj_atlas");
     db.updateProjectProfile({ projectId: "proj_atlas", pausedByOwner: false });
     await runWatchdogSweep(room, db);
     expect(db.getProject("proj_atlas")!.lastScheduledQaAt).not.toBeNull();
   });
 
-  it("Wave C UI: renders LiveTakeoverTray, ScorecardPanel, CapabilitiesHub & ReviewDrawer in Arabic RTL with 0-9 numerals and 0 nested buttons", () => {
+  it("Wave C UI: renders the settings & TaskDetails in Arabic RTL with 0-9 numerals and 0 nested buttons", () => {
     const db = makeDb();
     db.updateProjectProfile({
       projectId: "proj_atlas",
@@ -441,55 +456,11 @@ describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
       },
     };
 
-    const trayView = renderSlot(
-      { component: LiveTakeoverTray },
-      {
-        pendingInteractions: [],
-        takeovers: [
-          {
-            id: "tko_1",
-            taskId: task.id,
-            projectId: "proj_atlas",
-            threadId: "th_atlas_1",
-            kind: "browser_auth",
-            status: "waiting_human",
-            summary: "تسجيل الدخول لبوابة الاختبار",
-            instructionsAr: "أكمل الدخول ثم اضغط استئناف.",
-            instructionsEn: "Complete login then click resume.",
-            targetUrl: "https://example.com",
-            browserTabId: null,
-            desktopAppName: null,
-            terminalId: null,
-            interactionId: null,
-            originalVisibility: "hidden",
-            ownerNote: "",
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-            resolvedAt: null,
-          },
-        ],
-        locale: "ar",
-        onInspectTask: () => undefined,
-      },
-      opts,
-    );
-    const scoreView = renderSlot(
-      { component: ScorecardPanel },
-      { snapshot: snap, selectedProject: project, locale: "ar" },
-      opts,
-    );
-    const hubView = renderSlot(
-      { component: CapabilitiesHub },
-      {
-        project,
-        capabilities: snap.capabilities,
-        phonePushSettings: DEFAULT_PHONE_PUSH_SETTINGS,
-        locale: "ar",
-      },
-      opts,
-    );
+    resetUiStateForTest();
+    applySnapshot(snap);
+    const hubView = renderSlot({ component: Settings }, { locale: "ar", at: "usage" }, opts);
     const drawerView = renderSlot(
-      { component: ReviewDrawer },
+      { component: TaskDetails },
       {
         task,
         project,
@@ -502,29 +473,22 @@ describe("AI Agent Orchestration v4.0 — Waves A + B + C", () => {
       opts,
     );
 
+    fireEvent.click(drawerView.getByRole("button", { name: "التفاصيل التقنية" }));
     const combinedText = [
-      trayView.container.textContent ?? "",
-      scoreView.container.textContent ?? "",
       hubView.container.textContent ?? "",
       drawerView.container.textContent ?? "",
     ].join(" ");
-    expect(combinedText).toContain("تسجيل الدخول لبوابة الاختبار");
-    expect(combinedText).toContain("استهلاك الرموز والميزانية (FinOps)");
-    expect(combinedText).toContain("إشعارات الجوال الفورية (Phone Push)");
-    expect(combinedText).toContain("Qwen 2.5 Coder 7B (ollama)");
-    expect(combinedText).toContain("إيصال التحقق الحتمي والتسليم");
-    expect(combinedText).toContain("تحقق حتمي الآن");
-    expect(combinedText).toContain("دمج الآن");
+    expect(combinedText).toContain("نبّهني على هاتفي");
+    expect(combinedText).toContain("استهلك فريقك اليوم 120 ألف وحدة، و540 ألف منذ البداية.");
+    expect(combinedText).toContain("شغّل فحوص المشروع الآن");
+    expect(combinedText).toContain("أضفه إلى المشروع الآن");
+    expect(drawerView.container.textContent).not.toMatch(/Swarm|حتمي|دمج|دليل/);
     expect(combinedText).not.toMatch(/[\u0660-\u0669\u06F0-\u06F9]/);
     expect(
-      trayView.container.querySelectorAll("button button").length +
-        scoreView.container.querySelectorAll("button button").length +
-        hubView.container.querySelectorAll("button button").length +
+      hubView.container.querySelectorAll("button button").length +
         drawerView.container.querySelectorAll("button button").length,
     ).toBe(0);
 
-    trayView.lifecycle.unmount();
-    scoreView.lifecycle.unmount();
     hubView.lifecycle.unmount();
     drawerView.lifecycle.unmount();
   });

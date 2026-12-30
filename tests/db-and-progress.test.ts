@@ -1,11 +1,9 @@
 // @vitest-environment node
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CommandCenterDb } from "../src/server/db";
 import {
-  computeMilestoneProgress,
   computeProjectProgress,
-  computeSeatLiveState,
   computeTaskProgress,
   normalizeProposedTaskRisk,
   rankDesignOptionsByTaste,
@@ -149,25 +147,13 @@ describe("CommandCenterDb & honest progress math", () => {
     db.updateTask(t2.id, { stage: "doing", progressPct: 50 }, "worker");
 
     const snap2 = db.getSnapshot();
-    const mRoll = computeMilestoneProgress(ms.id, snap2.tasks, snap2.subtasks);
-    expect(mRoll).toMatchObject({
+    expect(computeProjectProgress("proj_x", snap2.tasks, snap2.subtasks)).toMatchObject({
       totalTasks: 2,
       doneTasks: 1,
       doingTasks: 1,
       verifiedPct: 50,
       activePct: 75,
     });
-
-    const liveBuilder = computeSeatLiveState(
-      db.getSeat("seat_builder")!,
-      snap2.tasks,
-      snap2.subtasks,
-      new Map(),
-    );
-    expect(liveBuilder.status).toBe("WORKING");
-    expect(liveBuilder.activeTask?.id).toBe(t2.id);
-    expect(liveBuilder.progressPct).toBe(50);
-
     sqlite.close();
   });
 
@@ -265,8 +251,9 @@ describe("CommandCenterDb & honest progress math", () => {
       publishedAt: 12345,
     });
 
-    // nextModelChoicesForSeat: auto -> [], priority_fallback -> stable order, round_robin -> rotates cursor
-    expect(db.nextModelChoicesForSeat("seat_builder")).toEqual([]);
+    // The models of a seat: auto -> [], priority_fallback -> stable order, round_robin -> rotates cursor
+    const modelsOf = () => db.resolveSeatExecutionSpec("seat_builder", null).choices;
+    expect(modelsOf()).toEqual([]);
     db.upsertSeat({
       id: "seat_builder",
       name: "Builder",
@@ -278,11 +265,11 @@ describe("CommandCenterDb & honest progress math", () => {
         { providerId: "claude", model: "model-b", reasoningLevel: "medium" },
       ],
     });
-    expect(db.nextModelChoicesForSeat("seat_builder").map((m) => m.model)).toEqual([
+    expect(modelsOf().map((m) => m.model)).toEqual([
       "model-a",
       "model-b",
     ]);
-    expect(db.nextModelChoicesForSeat("seat_builder").map((m) => m.model)).toEqual([
+    expect(modelsOf().map((m) => m.model)).toEqual([
       "model-a",
       "model-b",
     ]);
@@ -293,11 +280,11 @@ describe("CommandCenterDb & honest progress math", () => {
       role: "Implementation Engineer",
       poolStrategy: "round_robin",
     });
-    expect(db.nextModelChoicesForSeat("seat_builder").map((m) => m.model)).toEqual([
+    expect(modelsOf().map((m) => m.model)).toEqual([
       "model-a",
       "model-b",
     ]);
-    expect(db.nextModelChoicesForSeat("seat_builder").map((m) => m.model)).toEqual([
+    expect(modelsOf().map((m) => m.model)).toEqual([
       "model-b",
       "model-a",
     ]);
@@ -326,7 +313,8 @@ describe("CommandCenterDb & honest progress math", () => {
     expect(answered.answer).toContain("Offline PWA mode");
 
     // Non-blocking design options + adaptive taste learning
-    expect(db.getProject("p_old")?.designAutopilot).toBe(true);
+    // Who chooses how something looks: the owner, until he leaves it to the team.
+    expect(db.getProject("p_old")?.designAutopilot).toBe(false);
     db.updateProjectProfile({ projectId: "p_old", intakeStatus: "running" });
     const designOpts = [
       {
@@ -386,6 +374,32 @@ describe("CommandCenterDb & honest progress math", () => {
     expect(ranked.bestOption?.id).toBe("opt_b");
     expect(ranked.matchedTraits).toContain("dense");
 
+    sqlite.close();
+  });
+
+  it("cuts what he said at a word and says so, also what an earlier version cut within one", () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "p", name: "Alpha" }]);
+    const said = "اجعل كل الألوان هادئة والأزرار كبيرة وواضحة ولا تستعمل الحركة إلا عندما يتغير شيء مهم فعلاً";
+    const card = db.askDecision({ projectId: "p", prompt: "كيف يبدو؟", choices: ["هادئ"], category: "design" } as never);
+    db.recordTasteFromDecision(card, [], said);
+    db.recordTasteFromDecision(card, [], said);
+    const traits = () => db.listTastePreferences().map((t) => t.trait);
+    const [shown] = traits();
+    expect(db.listTastePreferences()).toMatchObject([{ weight: 6 }]);
+    expect(shown!.length).toBeLessThanOrEqual(80);
+    expect(shown!.endsWith("…") && said.startsWith(`${shown!.slice(0, -1)} `)).toBe(true);
+
+    const old = (id: string, trait: string, category: string) =>
+      sqlite.prepare("INSERT INTO taste_preferences (id, project_id, trait, category, updated_at) VALUES (?, NULL, ?, ?, 1)").run(id, trait, category);
+    old("a", said.slice(0, 80), "design");
+    old("b", "the owner wants calm pages with few words and very large buttons that stay in one place always".slice(0, 60), "imported_chat");
+    old("c", "whole", "imported_chat");
+    sqlite.prepare("DELETE FROM board_meta WHERE key = 'migrated_taste_ends_v1'").run();
+    const again = new CommandCenterDb(sqlite).listTastePreferences();
+    const trait = (id: string) => again.find((t) => t.id === id)?.trait;
+    expect([trait("a"), trait("b"), trait("c")]).toEqual([shown, "the owner wants calm pages with few words and very large…", "whole"]);
     sqlite.close();
   });
 
@@ -519,7 +533,7 @@ describe("CommandCenterDb & honest progress math", () => {
     sqlite.close();
   });
 
-  it("prunes weak taste traits, copies project model configs atomically, and normalizes false-positive critical risk", () => {
+  it("forgets what he passed over a month ago, copies project model configs atomically, and normalizes false-positive critical risk", () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
     db.syncProjects([
@@ -527,12 +541,16 @@ describe("CommandCenterDb & honest progress math", () => {
       { id: "proj_dst", name: "Dest", kind: "standard" },
     ]);
 
-    // Weak taste pruning
     db.upsertTastePreference({ projectId: "proj_src", trait: "good", weight: 3 });
-    db.upsertTastePreference({ projectId: "proj_src", trait: "zero", weight: 0 });
-    db.upsertTastePreference({ projectId: "proj_src", trait: "bad", weight: -2 });
-    expect(db.pruneWeakTastePreferences()).toBe(2);
-    expect(db.listTastePreferences().map((t) => t.trait)).toEqual(["good"]);
+    // What he passed over counts for a month. Then it goes by itself, so that no button is needed for it.
+    const setBack = (trait: string, days: number) =>
+      sqlite.prepare("UPDATE taste_preferences SET updated_at = ? WHERE trait = ?").run(Date.now() - days * 86_400_000, trait);
+    db.upsertTastePreference({ projectId: "proj_src", trait: "passed over", weight: -1 });
+    db.upsertTastePreference({ projectId: "proj_src", trait: "long ago", weight: -1 });
+    setBack("long ago", 31);
+    setBack("good", 31);
+    db.pruneOldOperationalRecords();
+    expect(db.listTastePreferences().map((t) => t.trait)).toEqual(["good", "passed over"]);
 
     // Atomic copy of GM + project_seat_overrides
     db.updateProjectProfile({
@@ -557,7 +575,7 @@ describe("CommandCenterDb & honest progress math", () => {
       normalizeProposedTaskRisk("critical", "A1.1 · تدقيق نسخة الويب وتحديد المتطلبات"),
     ).toBe("low");
     expect(
-      normalizeProposedTaskRisk("critical", "S1.1 · جرد مسارات التكلفة والتحقق من الأهلية"),
+      normalizeProposedTaskRisk("critical", "B1.1 · قائمة بنود الكلفة والتحقق من الأهلية"),
     ).toBe("low");
     expect(
       normalizeProposedTaskRisk("critical", "T3.1 · فتح SSH 22 على خادم حي"),
@@ -701,6 +719,28 @@ describe("CommandCenterDb & honest progress math", () => {
     ).toThrow("PROJECT_SEAT_CAP_REACHED");
 
     sqlite.close();
+  });
+
+  it("many clicks on one setting are one line in the diary; other projects and later days keep theirs", () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_800_000_000_000 });
+    try {
+      const db = new CommandCenterDb(new Database(":memory:"));
+      const click = (summary: string, projectId: string | null = null) =>
+        db.logActivity({ projectId, taskId: null, actorSeatId: "owner", kind: "smart_harness_policy_updated", summary }, { joined: true });
+      const lines = () => db.getSnapshot().activity.filter((a) => a.kind === "smart_harness_policy_updated").map((a) => a.summary);
+      click("one");
+      click("in a project", "proj_a");
+      click("two");
+      expect(lines().sort()).toEqual(["in a project", "two"]);
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      click("three");
+      expect(lines().sort()).toEqual(["in a project", "three", "two"]);
+      // What agents do is never joined.
+      for (const summary of ["a", "b"]) db.logActivity({ projectId: null, taskId: null, actorSeatId: null, kind: "worker_progress", summary });
+      expect(db.getSnapshot().activity.filter((a) => a.kind === "worker_progress")).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("auto-closes subtasks when task becomes done, keeps review activePct >= 90, and separates ownerReviewTasks vs gmReviewTasks (v1.0.2)", () => {

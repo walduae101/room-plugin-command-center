@@ -1,6 +1,6 @@
 {
   "name": "room-plugin-command-center",
-  "version": "1.0.9",
+  "version": "1.1.0",
   "type": "module",
   "license": "MIT",
   "author": "walduae101",
@@ -12,17 +12,17 @@
   "bugs": {
     "url": "https://github.com/walduae101/room-plugin-command-center/issues"
   },
-  "description": "Autonomous Executive GM board for Cloudroom: unified portfolio goals, Swarms, Smart AI Harness & multi-account token pacing, safe Generative UI, Live Takeover, and bilingual AR/EN awareness.",
+  "description": "Describe a project in your own words. A team of AI agents plans it, builds it and shows you the result on one page. English and Arabic.",
   "keywords": [
     "cloudroom",
     "cloudroom-plugin",
-    "executive-gm",
-    "autopilot",
-    "swarm",
-    "governance",
-    "kanban",
-    "goals",
-    "decisions"
+    "ai-agents",
+    "projects",
+    "project-management",
+    "automation",
+    "night-mode",
+    "arabic",
+    "rtl"
   ],
   "engines": {
     "room": ">=221.0",
@@ -30,7 +30,7 @@
   },
   "room": {
     "name": "Command Center",
-    "description": "Autonomous Executive GM board with portfolio goals, Swarms, Smart AI Harness, safe Declarative Generative UI, Live Takeover, evidence previews, and bilingual AR/EN alerts.",
+    "description": "Describe a project in your own words. A team of AI agents plans it, builds it and shows you the result on one page. It asks you about money, publishing, your devices and keys, the law and the final launch. English and Arabic.",
     "branding": {
       "icon": "./assets/icon.svg"
     },

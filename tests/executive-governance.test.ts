@@ -1,9 +1,6 @@
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
-import {
-  createFakePluginHost,
-  makePluginAgentConfigurationContext,
-} from "@cloudroom-dev/plugin-sdk/testing";
+import { makePluginAgentConfigurationContext } from "@cloudroom-dev/plugin-sdk/testing";
 import {
   classifyBlockedTaskHandling,
   classifyExecutiveReviewResolution,
@@ -21,16 +18,17 @@ import {
   checkGmWaitingHoldsForProject,
   evaluateAndRouteReviewTask,
   kickAutoSwarmQueue,
-  kickProjectQueueExplicit,
-  resetBlockedHoldCooldownForTest,
   resetDeadlockBreakCooldownForTest,
   resetExecutiveReviewCooldownForTest,
   resolveStaleExecutiveReviews,
   retriageFullAutonomousReviews,
   triageAutonomousBlockedTasks,
 } from "../src/server/orchestrator";
+import { takeRightsObstaclesAway } from "../src/server/escalations";
+import { clearRightsRequestState } from "../src/server/proof-of-rights";
 import { runWatchdogSweep } from "../src/server/watchdog";
 import plugin from "../server";
+import { byHand, createFakePluginHost, letCount } from "./by-hand";
 
 function createTestRoom(opts?: { criticResult?: unknown }) {
   const sent: unknown[] = [];
@@ -77,12 +75,12 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
   it("classifies the 5 exclusive owner gates vs internal engineering tasks", () => {
     expect(
       classifyOwnerBusinessGate({
-        title: "T8.1 · بناء ويب مستقل بإشعار متاح ومطابقة بيانات اللعبتين",
+        title: "B8.1 · بناء صفحة ويب مستقلة ومطابقة بيانات النسختين",
       }).requiresOwner,
     ).toBe(false);
     expect(
       classifyOwnerBusinessGate({
-        title: "S2.1 · تصحيح عزل التمويل بعد الحجز والجدولة",
+        title: "B2.1 · إصلاح عزل الفواتير بعد الحجز والموعد",
       }).requiresOwner,
     ).toBe(false);
     expect(
@@ -92,13 +90,13 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     ).toBe(false);
     expect(
       classifyOwnerBusinessGate({
-        title: "A3.1 · تجهيز تطبيق Android وحزمة Google Play",
+        title: "C3.1 · إعداد نسخة Android وحزمة Google Play",
       }).requiresOwner,
     ).toBe(false);
 
     // Genuine owner gates
     expect(
-      classifyOwnerBusinessGate({ title: "A4.2 · إرسال النسخ المعتمدة والتحقق من الإتاحة المجانية" }),
+      classifyOwnerBusinessGate({ title: "C4.2 · إرسال النسخ المعتمدة والتأكد من ظهورها في المتجر" }),
     ).toMatchObject({ requiresOwner: true, category: "live_public_release" });
     expect(
       classifyOwnerBusinessGate({ title: "شراء خطة استضافة مدفوعة وتفعيل فوترة حقيقية" }),
@@ -123,8 +121,8 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       detectHoldOrIncompleteEvidence({
         criticVerdict: "pass",
         criticSummary:
-          "يمكن تمرير S2.3 autonomously: تحقق مستقل 9/9، واستمرار HOLD دون نشر.",
-        caveats: ["استمرار HOLD دون نشر"],
+          "يمكن تمرير S2.3 autonomously: تحقق مستقل 9/9، وHOLD stays in force without a deploy.",
+        caveats: ["HOLD stays in force without a deploy"],
       }).isHold,
     ).toBe(false);
 
@@ -209,7 +207,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
     const holdTask = db.createTask({
       projectId: "proj_p",
-      title: "T8.3 · تجميع جرد M8 وإعادة تدقيق الحزم",
+      title: "B8.3 · جمع القوائم وإعادة فحص الحزم",
       riskLevel: "high",
     });
     db.addEvidence({
@@ -241,7 +239,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
 
     const ownerTask = db.createTask({
       projectId: "proj_p",
-      title: "A4.2 · إرسال النسخ المعتمدة والتحقق من الإتاحة المجانية",
+      title: "C4.2 · إرسال النسخ المعتمدة والتأكد من ظهورها في المتجر",
       riskLevel: "critical",
     });
     db.addEvidence({
@@ -291,14 +289,15 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       pluginId: "command-center",
     });
     await plugin(bb);
+    new CommandCenterDb(bb.storage.database()).syncProjects([{ id: "proj_alpha", name: "Alpha", kind: "standard" }]);
 
-    await harness.behavior.callRpc("syncCloudroomProjects", null);
     await harness.behavior.callRpc("setProjectAutonomy", {
       projectId: "proj_alpha",
       autonomyMode: "full_autonomous",
     });
+    await letCount(harness);
 
-    const createdInternal = (await harness.behavior.callRpc("createTask", {
+    const createdInternal = (await byHand(harness).createTask({
       projectId: "proj_alpha",
       title: "T8.1 · بناء ويب مستقل محلي",
       riskLevel: "high",
@@ -308,14 +307,14 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       t.title.includes("T8.1"),
     )!.id;
 
-    const createdOwner = (await harness.behavior.callRpc("createTask", {
+    const createdOwner = (await byHand(harness).createTask({
       projectId: "proj_alpha",
-      title: "A4.2 · إرسال النسخ المعتمدة للمتجر",
+      title: "C4.2 · إرسال النسخ المعتمدة للمتجر",
       riskLevel: "critical",
       useSwarm: false,
     })) as { snapshot: { tasks: Array<{ id: string; title: string }> } };
     const ownerId = createdOwner.snapshot.tasks.find((t) =>
-      t.title.includes("A4.2"),
+      t.title.includes("C4.2"),
     )!.id;
 
     const gmCfg = await harness.behavior.resolveAgentConfiguration(
@@ -324,9 +323,15 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     const reviewTool = gmCfg.tools.find((t) => t.name === "hq_gm_review_task")!;
     const ctx = {
       threadId: "thr_gm",
+      thread: { pluginMetadata: { boardRole: "gm" } },
       projectId: "proj_alpha",
       signal: new AbortController().signal,
     };
+    const db = new CommandCenterDb(bb.storage.database() as never);
+    for (const id of [internalId, ownerId]) {
+      db.addEvidence({ taskId: id, kind: "report", summary: "Built and checked." });
+      db.updateTask(id, { stage: "review" }, "owner");
+    }
 
     // Hard block: live public release cannot be approved by GM
     const blockedRes = await reviewTool.execute(
@@ -413,7 +418,6 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
   });
 
   it("parks defer_waiting in gm_dependency_hold without kickAutoSwarmQueue loops, auto-clears metadata on exit, and sends cooled-down unblock checks", async () => {
-    resetBlockedHoldCooldownForTest();
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
@@ -500,8 +504,8 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
         evidenceSummaries: ["Audit report — HOLD until verified."],
         ar: false,
       }).reason,
-    ).toMatch(/^Task is still on HOLD/);
-    expect(resolveTextDir("A3.2 · تجهيز تطبيق iPhone", "ar")).toBe("rtl");
+    ).toMatch(/^This work waits until it has been checked/);
+    expect(resolveTextDir("C3.2 · إعداد نسخة iPhone", "ar")).toBe("rtl");
     expect(resolveTextDir("Build release pipeline", "ar")).toBe("ltr");
     expect(resolveTextDir("1234", "ar")).toBe("rtl");
     expect(resolveTextDir("1234", "en")).toBe("ltr");
@@ -515,8 +519,8 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       classifyExecutiveReviewResolution({
         task: {
           id: "t_a23",
-          projectId: "proj_aryoon",
-          title: "A2.3 · مراجعة البلاغات المصوّرة في لوحة المشرف قبل النشر",
+          projectId: "proj_atlas",
+          title: "C2.3 · مراجعة الصور المرسلة في لوحة المشرف قبل النشر",
           riskLevel: "low",
           stage: "review",
           reviewLane: "executive_review",
@@ -535,8 +539,8 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     const a32 = classifyExecutiveReviewResolution({
       task: {
         id: "t_a32",
-        projectId: "proj_aryoon",
-        title: "A3.2 · تجهيز تطبيق iPhone وحزمة App Store",
+        projectId: "proj_atlas",
+        title: "C3.2 · إعداد نسخة iPhone وحزمة App Store",
         riskLevel: "critical",
         stage: "review",
         reviewLane: "executive_review",
@@ -561,8 +565,8 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       classifyExecutiveReviewResolution({
         task: {
           id: "t_a42",
-          projectId: "proj_aryoon",
-          title: "A4.2 · إرسال النسخ المعتمدة والتحقق من الإتاحة المجانية",
+          projectId: "proj_atlas",
+          title: "C4.2 · إرسال النسخ المعتمدة والتأكد من ظهورها في المتجر",
           riskLevel: "critical",
           stage: "review",
           reviewLane: "executive_review",
@@ -582,8 +586,8 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     const s21 = classifyExecutiveReviewResolution({
       task: {
         id: "t_s21",
-        projectId: "proj_siraj",
-        title: "S2.1 · تصحيح عزل التمويل بعد الحجز والجدولة",
+        projectId: "proj_sable",
+        title: "B2.1 · إصلاح عزل الفواتير بعد الحجز والموعد",
         riskLevel: "low",
         stage: "review",
         reviewLane: "executive_review",
@@ -599,17 +603,17 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     expect(s21).toMatchObject({ action: "re_prompt_gm", canAutoRevise: true });
   });
 
-  it("auto-resolves stale executive_review items in runWatchdogSweep (approve, defer, escalate L3, nudge idle GM)", async () => {
+  it("auto-resolves stale executive_review items in runWatchdogSweep (approve, defer, ask about a device, nudge idle GM)", async () => {
     resetExecutiveReviewCooldownForTest();
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
-    db.syncProjects([{ id: "proj_p", name: "Aryoon", kind: "standard" }]);
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
     db.updateProjectProfile({ projectId: "proj_p", autonomyMode: "full_autonomous", maxAutoRevisions: 2 });
 
     const now = Date.now();
     const oldTs = now - 25 * 60 * 1000;
 
-    const passT = db.createTask({ projectId: "proj_p", title: "A2.3 · مراجعة البلاغات", riskLevel: "low" });
+    const passT = db.createTask({ projectId: "proj_p", title: "C2.3 · مراجعة الصور المرسلة", riskLevel: "low" });
     db.addEvidence({ taskId: passT.id, kind: "report", summary: "All checks passed cleanly." });
     db.updateTask(passT.id, {
       stage: "review",
@@ -619,7 +623,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       criticSummary: "اجتازت المراجعة والاختبارات المطلوبة دون فحوص فاشلة.",
     }, "owner");
 
-    const depT = db.createTask({ projectId: "proj_p", title: "A4.2 · إرسال النسخ المعتمدة", riskLevel: "critical" });
+    const depT = db.createTask({ projectId: "proj_p", title: "C4.2 · إرسال النسخ المعتمدة", riskLevel: "critical" });
     db.updateTask(depT.id, {
       stage: "review",
       reviewLane: "executive_review",
@@ -628,7 +632,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       criticSummary: "لم يحدث نشر أو إرسال، ولا توجد حزم معتمدة بعد.",
     }, "owner");
 
-    const macT = db.createTask({ projectId: "proj_p", title: "A3.2 · تجهيز تطبيق iPhone", riskLevel: "critical" });
+    const macT = db.createTask({ projectId: "proj_p", title: "C3.2 · إعداد نسخة iPhone", riskLevel: "critical" });
     db.updateTask(macT.id, {
       stage: "review",
       reviewLane: "executive_review",
@@ -637,7 +641,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       criticSummary: "يتطلب Mac مفوضًا وهوية Apple وعتادًا فعليًا لتشغيل iPhone.",
     }, "owner");
 
-    const bugT = db.createTask({ projectId: "proj_p", title: "S2.1 · تصحيح عزل التمويل", riskLevel: "low" });
+    const bugT = db.createTask({ projectId: "proj_p", title: "B2.1 · إصلاح عزل الفواتير", riskLevel: "low" });
     db.updateTask(bugT.id, {
       stage: "review",
       reviewLane: "executive_review",
@@ -653,8 +657,8 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     expect(sweep.autoResolvedReviews).toContain(macT.id);
     expect(db.getTask(passT.id)?.stage).toBe("done");
     expect(db.getTask(depT.id)).toMatchObject({ stage: "blocked", blockedKind: "gm_dependency_hold" });
-    expect(db.findOpenEscalationByTask(macT.id)?.level).toBe("human");
-    expect(published.some((p) => p.channel === "owner-attention")).toBe(true);
+    expect(db.findOpenEscalationByTask(macT.id)?.level).toBe("project_gm");
+    expect(published.some((p) => p.channel === "owner-attention")).toBe(false);
     expect(sent.some((m) => JSON.stringify(m).includes(bugT.id))).toBe(true);
 
     // Calling again immediately respects 10m cooldown for bugT
@@ -778,6 +782,73 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     ).toBe(false);
   });
 
+  it("a question for the owner is no excuse for the work beside it", () => {
+    const project = { projectId: "proj_p", status: "active", autonomyMode: "full_autonomous", autoAdvancePipeline: true, pausedByOwner: false };
+    const work = (id: string, stage: string, extra: object = {}) => ({ id, projectId: "proj_p", stage, ownerKind: "agent", lastError: null, ...extra });
+    const look = (input: Partial<Parameters<typeof detectAutonomousProjectDeadlock>[0]>) =>
+      detectAutonomousProjectDeadlock({ project, tasks: [], escalations: [], decisions: [], subtasks: [], ...input });
+    const hisAnswer = { escalations: [{ projectId: "proj_p", level: "human" }] };
+
+    for (const input of [
+      { ...hisAnswer, tasks: [work("asked", "blocked"), work("behind", "backlog")] },
+      { tasks: [work("asked", "review", { reviewLane: "owner" }), work("behind", "backlog")] },
+      { tasks: [work("asked", "blocked", { ownerKind: "human" }), work("behind", "backlog")] },
+      { tasks: [work("asked", "blocked"), work("behind", "backlog")], subtasks: [{ taskId: "asked", ownerKind: "human", status: "todo" }] },
+    ]) {
+      expect(look(input)).toMatchObject({ deadlocked: true, kind: "waits_for_owner", backlogAgentIds: ["behind"], dependencyHoldIds: [] });
+      // Somebody works, or nothing but his own part is left.
+      expect(look({ ...input, tasks: [...input.tasks, work("runs", "doing")] }).deadlocked).toBe(false);
+      expect(look({ ...input, tasks: [...input.tasks, work("checked", "review", { reviewLane: "critic" })] }).deadlocked).toBe(false);
+      expect(look({ ...input, tasks: input.tasks.filter((t) => t.id !== "behind") })).toMatchObject({ deadlocked: false, kind: "none" });
+    }
+    // The managers look into it already.
+    expect(
+      look({ escalations: [{ projectId: "proj_p", level: "human" }, { projectId: "proj_p", level: "project_gm" }], tasks: [work("asked", "blocked"), work("behind", "backlog")] })
+        .deadlocked,
+    ).toBe(false);
+  });
+
+  it("tells the manager twice to free the work behind the owner's question, and never asks him again", async () => {
+    const sqlite = new Database(":memory:");
+    const db = new CommandCenterDb(sqlite);
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_p", autonomyMode: "full_autonomous", autopilotEnabled: true, ultimateGoal: "Ship Atlas cleanly" });
+    const phone = db.createTask({ projectId: "proj_p", title: "Try the sign-in on the phone", useSwarm: false });
+    const store = db.createTask({ projectId: "proj_p", title: "Prepare the store package", useSwarm: false, dependsOn: [phone.id] });
+    const texts = db.createTask({ projectId: "proj_p", title: "Write the store texts", useSwarm: false, dependsOn: [store.id] });
+    db.updateTask(phone.id, { stage: "blocked", blockedReason: "Waits for the owner's account" }, "owner");
+    db.createEscalation({ projectId: "proj_p", taskId: phone.id, level: "human", obstacleSummary: "Can you sign in on the phone now?" });
+    const { room, sent } = createTestRoom();
+    const said = () => sent.map((m) => JSON.stringify(m)).filter((m) => m.includes("ONLY THE OWNER'S PART MAY WAIT"));
+    const start = Date.now();
+    const look = (minutes: number) => breakAutonomousProjectDeadlock(room, db, "proj_p", { now: start + minutes * 60_000 });
+
+    expect(await look(1)).toMatchObject({ deadlocked: true, action: "cooldown_or_busy" });
+    expect(await look(11)).toMatchObject({ action: "woke_executive_gm" });
+    expect(said()).toHaveLength(1);
+    for (const part of ["Can you sign in on the phone now?", phone.id, `behind it: [${store.id}]`, `behind it: [${texts.id}]`, "dependsOn", "do not ask him again"]) {
+      expect(said()[0]).toContain(part);
+    }
+    expect(await look(20)).toMatchObject({ action: "cooldown_or_busy" });
+    expect(await look(27)).toMatchObject({ action: "woke_executive_gm" });
+    // He was told twice that these tasks stand still: more messages would only cost.
+    resetDeadlockBreakCooldownForTest(db);
+    for (const minutes of [45, 60, 90, 600]) expect(await look(minutes)).toMatchObject({ action: "none" });
+    expect(said()).toHaveLength(2);
+    expect(db.getSnapshot().escalations.filter((e) => e.level === "human")).toHaveLength(1);
+    expect(db.getTask(store.id)?.stage).toBe("backlog");
+
+    // Something else stands still now: that is news.
+    const icons = db.createTask({ projectId: "proj_p", title: "Draw the icons", useSwarm: false, dependsOn: [phone.id] });
+    expect(await look(700)).toMatchObject({ action: "woke_executive_gm" });
+    expect(said()[2]).toContain(icons.id);
+
+    // What he freed starts by itself with the next look.
+    db.setTaskDependencies(store.id, []);
+    expect(await look(720)).toMatchObject({ action: "restored_and_kicked", startedIds: [store.id] });
+    sqlite.close();
+  });
+
   it("clears stale activeThreadId on backlog transition and during DB startup cleanup", () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
@@ -803,11 +874,12 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       pluginId: "command-center",
     });
     await plugin(bb);
-    await harness.behavior.callRpc("syncCloudroomProjects", null);
+    new CommandCenterDb(bb.storage.database()).syncProjects([{ id: "proj_alpha", name: "Alpha", kind: "standard" }]);
     await harness.behavior.callRpc("setProjectAutonomy", {
       projectId: "proj_alpha",
       autonomyMode: "full_autonomous",
     });
+    await letCount(harness);
 
     const gmCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({ pluginMetadata: { boardRole: "gm" } }),
@@ -815,7 +887,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     const setGoalTool = gmCfg.tools.find((t) => t.name === "hq_set_project_goal")!;
     const res = await setGoalTool.execute(
       { projectId: "proj_alpha", autoAdvancePipeline: false },
-      { threadId: "thr_gm", projectId: "proj_alpha", signal: new AbortController().signal },
+      { threadId: "thr_gm", thread: { pluginMetadata: { boardRole: "gm" } }, projectId: "proj_alpha", signal: new AbortController().signal } as never,
     );
     const parsed = JSON.parse(String((res as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? res));
     expect(parsed.ok).toBe(true);
@@ -824,7 +896,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     await harness.lifecycle.dispose();
   });
 
-  it("clears stale activeThreadId and dispatches backlog tasks in kickAutoSwarmQueue and kickProjectQueueExplicit", async () => {
+  it("clears stale activeThreadId and dispatches backlog tasks in kickAutoSwarmQueue", async () => {
     const sqlite = new Database(":memory:");
     const db = new CommandCenterDb(sqlite);
     db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
@@ -851,16 +923,132 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     expect(db.getTask(t1.id)?.stage).toBe("doing");
     expect(db.getTask(t1.id)?.activeThreadId).toBe("thr_spawn_1");
 
-    // Verify kickProjectQueueExplicit also restores autoAdvancePipeline and clears stale thread
-    const t3 = db.createTask({ projectId: "proj_p", title: "Atlas task 3", useSwarm: false });
-    sqlite.prepare("UPDATE tasks SET stage = 'backlog', active_thread_id = 'thr_dead_3' WHERE id = ?").run(t3.id);
-    db.updateProjectProfile({ projectId: "proj_p", autoAdvancePipeline: false });
-
-    const kickedExplicit = await kickProjectQueueExplicit(room, db, "proj_p");
-    expect(kickedExplicit).toEqual([t3.id]);
-    expect(db.getProject("proj_p")?.autoAdvancePipeline).toBe(true);
-    expect(db.getTask(t3.id)?.stage).toBe("doing");
     sqlite.close();
+  });
+
+  it("starts work that only waits for a proof of rights again, with the rule, instead of asking the owner", async () => {
+    const db = new CommandCenterDb(new Database(":memory:"));
+    resetDeadlockBreakCooldownForTest(db);
+    clearRightsRequestState();
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_p", autonomyMode: "full_autonomous", autoAdvancePipeline: true, autopilotEnabled: true, ultimateGoal: "Ship Atlas cleanly" });
+    const task = db.createTask({ projectId: "proj_p", title: "Put the picture in the lobby" });
+    db.updateTask(task.id, { stage: "blocked", blockedKind: "gm_dependency_hold", blockedReason: "Waiting for proof of the rights to the lobby picture", lastError: null }, "owner");
+    const { room, sent } = createTestRoom();
+    const spawn = vi.fn(async (_args: unknown) => ({ id: "thr_worker", environmentId: "env_1" }));
+    Object.assign((room as unknown as { sdk: { threads: object } }).sdk.threads, { spawn });
+    const read: string[] = [];
+    const complete = async ({ prompt }: { prompt: string }) => {
+      read.push(prompt);
+      return { hisPart: "", onlyRights: true };
+    };
+    Object.assign(room, { experimental_aiServices: { complete } });
+
+    const start = Date.now() + DEADLOCK_INITIAL_GRACE_MS + 1000;
+    const actions: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const done = await breakAutonomousProjectDeadlock(room, db, "proj_p", { now: start + i * (DEADLOCK_BREAK_COOLDOWN_MS + 1000) });
+      actions.push(done.action);
+    }
+    expect(actions).toEqual(["woke_executive_gm", "woke_executive_gm", "restored_and_kicked"]);
+    expect(db.getTask(task.id)?.stage).toBe("doing");
+    expect(db.findOpenEscalationByTask(task.id)).toBeNull();
+    expect(JSON.stringify([...spawn.mock.calls, ...sent])).toContain("RIGHTS_ARE_YOURS");
+    // All that is known of the task is read, not only why it is held.
+    expect(read.some((prompt) => prompt.includes("Put the picture in the lobby"))).toBe(true);
+
+    // A manager who holds it for the same again and again gets it set aside in the end, and the owner is still not asked.
+    for (let i = 3; i < 15; i += 1) {
+      if (db.getTask(task.id)?.stage === "doing") {
+        db.updateTask(task.id, { stage: "blocked", activeThreadId: null, blockedKind: "gm_dependency_hold", blockedReason: "Waiting for proof of the rights to the lobby picture", lastError: null }, "owner");
+      }
+      const done = await breakAutonomousProjectDeadlock(room, db, "proj_p", { now: start + i * (DEADLOCK_BREAK_COOLDOWN_MS + 1000) });
+      actions.push(done.action);
+    }
+    expect(actions.filter((action) => action === "restored_and_kicked")).toHaveLength(2);
+    expect(actions).not.toContain("escalated_human_fallback");
+    expect(db.getTask(task.id)).toMatchObject({ stage: "blocked", blockedKind: "morning_quarantine" });
+    expect(db.listEscalations({ taskId: task.id }).map((e) => e.level)).toEqual(["resolved", "resolved", "resolved"]);
+  });
+
+  it("a release that is not finished waits for a proof of rights as little as any other work", async () => {
+    const db = new CommandCenterDb(new Database(":memory:"));
+    resetDeadlockBreakCooldownForTest(db);
+    clearRightsRequestState();
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_p", autonomyMode: "full_autonomous", autoAdvancePipeline: true, autopilotEnabled: true, ultimateGoal: "Ship Atlas cleanly" });
+    const task = db.createTask({ projectId: "proj_p", title: "Publish the app on Google Play" });
+    const held = { stage: "blocked", blockedKind: "gm_dependency_hold", blockedReason: "Waiting for proof of the rights to the start picture", activeThreadId: null, lastError: null } as const;
+    db.updateTask(task.id, held, "owner");
+    const { room } = createTestRoom();
+    Object.assign((room as unknown as { sdk: { threads: object } }).sdk.threads, { spawn: vi.fn(async () => ({ id: "thr_worker", environmentId: "env_1" })) });
+    Object.assign(room, { experimental_aiServices: { complete: async () => ({ hisPart: "", onlyRights: true }) } });
+    const actions: string[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      const now = Date.now() + DEADLOCK_INITIAL_GRACE_MS + 1000 + i * (DEADLOCK_BREAK_COOLDOWN_MS + 1000);
+      actions.push((await breakAutonomousProjectDeadlock(room, db, "proj_p", { now })).action);
+      await takeRightsObstaclesAway(room, db);
+      if (db.getTask(task.id)?.stage === "doing") db.updateTask(task.id, held, "owner");
+    }
+    expect(actions[2]).toBe("restored_and_kicked");
+    expect(actions).not.toContain("escalated_human_fallback");
+  });
+
+  it.each([
+    ["with dots", (text: string) => `${text.slice(0, 277).trim()}...`],
+    ["without a sign", (text: string) => text.slice(0, 400)],
+  ])("a hold that names a contract where the board cut its reason %s is his, and he reads of the contract", async (_how, inShort) => {
+    const db = new CommandCenterDb(new Database(":memory:"));
+    resetDeadlockBreakCooldownForTest(db);
+    clearRightsRequestState();
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_p", autonomyMode: "full_autonomous", autoAdvancePipeline: true, autopilotEnabled: true, ultimateGoal: "Ship Atlas cleanly" });
+    const task = db.createTask({ projectId: "proj_p", title: "Record the voices" });
+    const reason = `${"Nobody has shown the rights to the voices of the story. ".repeat(7)}The owner has to sign the contract with the studio first.`;
+    const { id } = db.createEscalation({ projectId: "proj_p", taskId: task.id, workerThreadId: null, level: "executive_gm", obstacleSummary: "The voices", rawDetails: "", choices: [] });
+    db.updateEscalation(id, { level: "resolved", resolvedBy: "executive_gm", resolutionSummary: reason });
+    expect(inShort(reason)).not.toContain("contract with the studio");
+    db.updateTask(task.id, { stage: "blocked", blockedKind: "gm_dependency_hold", blockedReason: inShort(reason), lastError: null }, "owner");
+    const { room } = createTestRoom();
+    const complete = async ({ prompt }: { prompt: string }) => ({ hisPart: "", onlyRights: !prompt.includes("contract with the studio") });
+    Object.assign(room, { experimental_aiServices: { complete } });
+    const actions: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const now = Date.now() + DEADLOCK_INITIAL_GRACE_MS + 1000 + i * (DEADLOCK_BREAK_COOLDOWN_MS + 1000);
+      actions.push((await breakAutonomousProjectDeadlock(room, db, "proj_p", { now })).action);
+    }
+    expect(actions.at(-1)).toBe("escalated_human_fallback");
+    await takeRightsObstaclesAway(room, db);
+    expect(db.findOpenEscalationByTask(task.id)).toMatchObject({ level: "human", plainSummary: expect.stringContaining("sign the contract with the studio") });
+  });
+
+  it.each([
+    ["You have to sign the contract with the studio for the rights to its songs before Friday.", true],
+    ["Somebody has to buy the hosting plan for 40 dollars right now, or the game goes offline.", true],
+    ["Please confirm that you own the rights to the pictures on Google Play.", false],
+  ])("of what the board cut off he reads '%s' beside another matter of his: %s", async (sentence, isRead) => {
+    const db = new CommandCenterDb(new Database(":memory:"));
+    resetDeadlockBreakCooldownForTest(db);
+    clearRightsRequestState();
+    db.syncProjects([{ id: "proj_p", name: "Atlas", kind: "standard" }]);
+    db.updateProjectProfile({ projectId: "proj_p", autonomyMode: "full_autonomous", autoAdvancePipeline: true, autopilotEnabled: true, ultimateGoal: "Ship Atlas cleanly" });
+    const task = db.createTask({ projectId: "proj_p", title: "Record the voices" });
+    const other = "The store account needs your password.";
+    const reason = `${"Nobody has shown the rights to the voices of the story. ".repeat(7)}${sentence} ${other}`;
+    const { id } = db.createEscalation({ projectId: "proj_p", taskId: task.id, workerThreadId: null, level: "executive_gm", obstacleSummary: "The voices", rawDetails: "", choices: [] });
+    db.updateEscalation(id, { level: "resolved", resolvedBy: "executive_gm", resolutionSummary: reason });
+    db.updateTask(task.id, { stage: "blocked", blockedKind: "gm_dependency_hold", blockedReason: `${reason.slice(0, 277).trim()}...`, lastError: null }, "owner");
+    const { room } = createTestRoom();
+    const complete = async ({ prompt }: { prompt: string }) => ({ hisPart: "", onlyRights: !prompt.includes(other) && !(isRead && prompt.includes(sentence)) });
+    Object.assign(room, { experimental_aiServices: { complete } });
+    for (let i = 0; i < 3; i += 1) {
+      const now = Date.now() + DEADLOCK_INITIAL_GRACE_MS + 1000 + i * (DEADLOCK_BREAK_COOLDOWN_MS + 1000);
+      await breakAutonomousProjectDeadlock(room, db, "proj_p", { now });
+    }
+    const card = db.findOpenEscalationByTask(task.id)!;
+    expect(card.level).toBe("human");
+    expect(card.plainSummary).toContain(other);
+    expect(card.plainSummary.includes(sentence)).toBe(isRead);
   });
 
   it("self-heals autoAdvancePipeline, wakes Executive GM with cooldown, and escalates to human after 2 unaddressed wakes", async () => {
@@ -936,7 +1124,7 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
     expect(wake3.escalatedTaskId).toBe(tBacklog.id);
     expect(db.findOpenEscalationByTask(tBacklog.id)?.level).toBe("human");
 
-    // Once an open escalation exists, project is no longer deadlocked and counter resets
+    // The owner has the question now, and nothing else is left to do: the counter resets.
     const cleared = await breakAutonomousProjectDeadlock(room, db, "proj_p", {
       now: wake1Time + 3 * DEADLOCK_BREAK_COOLDOWN_MS,
     });

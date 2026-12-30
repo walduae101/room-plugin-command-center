@@ -1,65 +1,81 @@
 import { useSyncExternalStore } from "react";
+import { recall, remember } from "./remember";
+import {
+  applyBoardChanges,
+  fillLeftOut,
+  isOlderBoard,
+  openBoard,
+  type BoardChanges,
+} from "../shared/live-board";
 import {
   emptyBoardSnapshot,
   type BoardLocale,
   type BoardSnapshot,
-  type ProjectProfile,
-  type TaskItem,
 } from "../shared/ui-model";
 
-export type BoardTabId = "focus" | "projects" | "plan" | "settings";
-export type PlanViewMode = "list" | "kanban" | "dag" | "studio";
-export type SnapshotSource = "rpc" | "realtime" | "hydrate";
+type BoardTabId = "focus" | "projects" | "plan" | "settings";
+/** One task or one agent, always named in full, so that nothing of the target before stays on screen. */
+export type InspectorTarget = { taskId: string; seatId: null } | { taskId: null; seatId: string };
+type SnapshotSource = "rpc" | "realtime" | "hydrate";
 
-const PENDING_FOCUS_TTL_MS = 15_000;
-const PENDING_ESCALATION_TTL_MS = 120_000;
-const PENDING_DECISION_TTL_MS = 60_000;
-const PENDING_TASK_TTL_MS = 45_000;
-const PENDING_PROJECT_TTL_MS = 30_000;
+const LOCALE_KEY = "cc_locale";
+/** A load without any answer counts as failed, so that it is tried again. */
+const BOARD_LOAD_TIMEOUT_MS = 30_000;
 
-export type UiState = {
+/** A project this window had open and that is no longer on the board; `movedTo` is the merge target. */
+type LeftProject = { name: string; movedTo: string | null };
+
+type UiState = {
   snapshot: BoardSnapshot;
+  /** True once the server has sent a board. Before that nothing about projects or agents is known. */
   hydrated: boolean;
+  /** Loads of the board that failed in a row; 0 again as soon as a board arrives. */
+  failedLoads: number;
+  /** When this window last received a board (ms on its own clock). */
+  receivedAt: number | null;
   locale: BoardLocale;
   selectedProjectId: string | null;
+  leftProject: LeftProject | null;
   activeTab: BoardTabId;
-  planView: PlanViewMode;
   inspectedTaskId: string | null;
-  inspectedSeatId: string | null;
   gmChatScope: string | null;
   activeChatSeatId: string | null;
   gmAutoStartProjectId: string | null;
 };
 
-let uiState: UiState = {
-  snapshot: emptyBoardSnapshot(),
-  hydrated: false,
-  locale: "en",
-  selectedProjectId: null,
-  activeTab: "focus",
-  planView: "list",
-  inspectedTaskId: null,
-  inspectedSeatId: null,
-  gmChatScope: null,
-  activeChatSeatId: null,
-  gmAutoStartProjectId: null,
-};
+/** The language of the last visit, so that the loading screen does not switch language and side. */
+function initialLocale(): BoardLocale {
+  const last = recall(LOCALE_KEY);
+  if (last === "ar" || last === "en") return last;
+  return typeof navigator !== "undefined" && navigator.language?.startsWith("ar") ? "ar" : "en";
+}
 
-let pendingFocusTarget: { projectId: string | null; setAt: number } | null = null;
-const pendingResolvedEscalations = new Map<
-  string,
-  { resolvedAt: number; label: string }
->();
-const pendingAnsweredDecisions = new Map<string, number>();
-const pendingTaskOverrides = new Map<
-  string,
-  { setAt: number; patch: Partial<TaskItem> }
->();
-const pendingProjectOverrides = new Map<
-  string,
-  { setAt: number; patch: Partial<ProjectProfile> }
->();
+function initialUiState(): UiState {
+  return {
+    snapshot: emptyBoardSnapshot(),
+    hydrated: false,
+    failedLoads: 0,
+    receivedAt: null,
+    locale: initialLocale(),
+    selectedProjectId: null,
+    leftProject: null,
+    activeTab: "focus",
+    inspectedTaskId: null,
+    gmChatScope: null,
+    activeChatSeatId: null,
+    gmAutoStartProjectId: null,
+  };
+}
+
+let uiState: UiState = initialUiState();
+
+/** The remembered project of the server is only the start of a window in which nobody has chosen yet. */
+let chosenInThisWindow = false;
 let boardSnapshotInFlight: Promise<BoardSnapshot> | null = null;
+/** The board as the server sent it, with the work of hidden projects. */
+let serverBoard: BoardSnapshot | null = null;
+/** The last board with nothing left out. The window asks for what changed since then. */
+let completeBoard: { version: string | null; updatedAt: number } = { version: null, updatedAt: 0 };
 
 const listeners = new Set<() => void>();
 
@@ -82,117 +98,16 @@ export function useBoardUi(): UiState {
   return useSyncExternalStore(subscribeUiState, getUiState, getUiState);
 }
 
-export function markEscalationResolvedOptimistic(
-  escalationId: string,
-  label: string,
-): void {
-  const now = Date.now();
-  pendingResolvedEscalations.set(escalationId, { resolvedAt: now, label });
-  const nextEscalations = uiState.snapshot.escalations.map((esc) =>
-    esc.id === escalationId
-      ? {
-          ...esc,
-          level: "resolved" as const,
-          resolvedBy: "owner" as const,
-          resolutionSummary: label,
-        }
-      : esc,
-  );
-  uiState = {
-    ...uiState,
-    snapshot: {
-      ...uiState.snapshot,
-      escalations: nextEscalations,
-    },
-  };
-  emit();
+/** Keys and clicks right after a card changed or moved by itself were meant for the one before it. */
+export const SETTLE_MS = 600;
+
+export function getCompleteBoard(): Readonly<typeof completeBoard> {
+  return completeBoard;
 }
 
-export function clearEscalationResolvedOptimistic(escalationId: string): void {
-  pendingResolvedEscalations.delete(escalationId);
-}
-
-export function markDecisionsAnsweredOptimistic(decisionIds: readonly string[]): void {
-  if (decisionIds.length === 0) return;
-  const now = Date.now();
-  const idSet = new Set(decisionIds);
-  for (const id of decisionIds) {
-    pendingAnsweredDecisions.set(id, now);
-  }
-  uiState = {
-    ...uiState,
-    snapshot: {
-      ...uiState.snapshot,
-      decisions: uiState.snapshot.decisions.map((d) =>
-        idSet.has(d.id) ? { ...d, status: "answered" as const } : d,
-      ),
-    },
-  };
-  emit();
-}
-
-export function clearDecisionsAnsweredOptimistic(decisionIds: readonly string[]): void {
-  for (const id of decisionIds) pendingAnsweredDecisions.delete(id);
-}
-
-export function markTasksPatchedOptimistic(
-  taskIds: readonly string[],
-  patch: Partial<TaskItem>,
-): void {
-  if (taskIds.length === 0) return;
-  const now = Date.now();
-  const idSet = new Set(taskIds);
-  for (const id of taskIds) {
-    const prev = pendingTaskOverrides.get(id);
-    pendingTaskOverrides.set(id, {
-      setAt: now,
-      patch: prev ? { ...prev.patch, ...patch } : { ...patch },
-    });
-  }
-  uiState = {
-    ...uiState,
-    snapshot: {
-      ...uiState.snapshot,
-      tasks: uiState.snapshot.tasks.map((t) =>
-        idSet.has(t.id) ? { ...t, ...patch } : t,
-      ),
-    },
-  };
-  emit();
-}
-
-export function clearTasksPatchedOptimistic(taskIds: readonly string[]): void {
-  for (const id of taskIds) pendingTaskOverrides.delete(id);
-}
-
-export function markProjectsPatchedOptimistic(
-  projectIds: readonly string[],
-  patch: Partial<ProjectProfile>,
-): void {
-  if (projectIds.length === 0) return;
-  const now = Date.now();
-  const idSet = new Set(projectIds);
-  for (const id of projectIds) {
-    const prev = pendingProjectOverrides.get(id);
-    pendingProjectOverrides.set(id, {
-      setAt: now,
-      patch: prev ? { ...prev.patch, ...patch } : { ...patch },
-    });
-  }
-  uiState = {
-    ...uiState,
-    snapshot: {
-      ...uiState.snapshot,
-      projects: uiState.snapshot.projects.map((p) =>
-        idSet.has(p.projectId) ? { ...p, ...patch } : p,
-      ),
-    },
-  };
-  emit();
-}
-
-export function clearProjectsPatchedOptimistic(projectIds: readonly string[]): void {
-  for (const id of projectIds) pendingProjectOverrides.delete(id);
+/** The board of this window with the changes in it; null when they do not fit and all of it is needed. */
+export function withBoardChanges(changes: BoardChanges): BoardSnapshot | null {
+  return serverBoard && applyBoardChanges(serverBoard, changes);
 }
 
 export function fetchBoardSnapshotDeduped(
@@ -200,148 +115,85 @@ export function fetchBoardSnapshotDeduped(
   source: SnapshotSource = "hydrate",
 ): Promise<BoardSnapshot> {
   if (boardSnapshotInFlight) return boardSnapshotInFlight;
-  const work = fetcher()
-    .then((res) => {
-      applySnapshot(res.snapshot, { source });
-      return res.snapshot;
+  const answer = fetcher().then((res) => {
+    applySnapshot(res.snapshot, { source });
+    return res.snapshot;
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const noAnswer = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("The board did not answer in time.")), BOARD_LOAD_TIMEOUT_MS);
+  });
+  const work = Promise.race([answer, noAnswer])
+    .catch((err: unknown) => {
+      uiState = { ...uiState, failedLoads: uiState.failedLoads + 1 };
+      emit();
+      throw err;
     })
     .finally(() => {
+      clearTimeout(timer);
       boardSnapshotInFlight = null;
     });
   boardSnapshotInFlight = work;
   return work;
 }
 
-export function clearPendingFocusTarget(): void {
-  pendingFocusTarget = null;
-}
-
 export function resetUiStateForTest(): void {
-  uiState = {
-    snapshot: emptyBoardSnapshot(),
-    hydrated: false,
-    locale: "en",
-    selectedProjectId: null,
-    activeTab: "focus",
-    planView: "list",
-    inspectedTaskId: null,
-    inspectedSeatId: null,
-    gmChatScope: null,
-    activeChatSeatId: null,
-    gmAutoStartProjectId: null,
-  };
-  pendingFocusTarget = null;
-  pendingResolvedEscalations.clear();
-  pendingAnsweredDecisions.clear();
-  pendingTaskOverrides.clear();
-  pendingProjectOverrides.clear();
+  uiState = initialUiState();
+  chosenInThisWindow = false;
   boardSnapshotInFlight = null;
+  serverBoard = null;
+  completeBoard = { version: null, updatedAt: 0 };
   emit();
 }
 
+/**
+ * A hidden project is out of the owner's sight, and so is everything in it that waits for him.
+ * The server keeps it all for the day the project is shown again.
+ */
+function withoutHiddenProjectWork(snapshot: BoardSnapshot): BoardSnapshot {
+  const hidden = new Set(snapshot.projects.filter((p) => p.hidden).map((p) => p.projectId));
+  if (hidden.size === 0) return snapshot;
+  const isShown = (item: { projectId?: string | null }) =>
+    !item.projectId || !hidden.has(item.projectId);
+  const tasks = snapshot.tasks.filter(isShown);
+  const taskIds = new Set(tasks.map((t) => t.id));
+  return {
+    ...snapshot,
+    tasks,
+    subtasks: snapshot.subtasks.filter((s) => taskIds.has(s.taskId)),
+    decisions: snapshot.decisions.filter(isShown),
+    escalations: snapshot.escalations.filter(isShown),
+    pendingInteractions: snapshot.pendingInteractions?.filter(isShown),
+    takeoverSessions: snapshot.takeoverSessions?.filter(isShown),
+  };
+}
+
+/**
+ * Puts a board of the server on screen. Answers can arrive in any order, so an older one is dropped
+ * wherever it comes from: `source` is only for the reader of the call.
+ */
 export function applySnapshot(
-  snapshot: BoardSnapshot,
-  opts?: { source?: SnapshotSource },
+  answer: BoardSnapshot,
+  _opts?: { source?: SnapshotSource },
 ): void {
-  const source = opts?.source ?? "rpc";
   const prev = uiState.snapshot;
   const now = Date.now();
 
-  if (
-    (source === "realtime" || source === "hydrate") &&
-    uiState.hydrated &&
-    snapshot.updatedAt > 0 &&
-    prev.updatedAt > 0 &&
-    snapshot.updatedAt < prev.updatedAt
-  ) {
+  if (serverBoard && isOlderBoard(answer, serverBoard)) {
+    if (uiState.failedLoads > 0) {
+      uiState = { ...uiState, failedLoads: 0, receivedAt: now };
+      emit();
+    }
     return;
   }
 
-  for (const [id, entry] of pendingResolvedEscalations) {
-    if (now - entry.resolvedAt > PENDING_ESCALATION_TTL_MS) {
-      pendingResolvedEscalations.delete(id);
-    }
-  }
+  const isComplete = !answer.leftOut?.length;
+  if (isComplete) completeBoard = { version: answer.version ?? null, updatedAt: answer.updatedAt };
+  serverBoard = serverBoard ? fillLeftOut(serverBoard, answer) : answer;
+  const snapshot = openBoard(serverBoard);
 
-  const nextEscalations =
-    pendingResolvedEscalations.size === 0
-      ? snapshot.escalations
-      : snapshot.escalations.map((esc) => {
-          const entry = pendingResolvedEscalations.get(esc.id);
-          if (!entry) return esc;
-          if (esc.level === "human" && esc.levelEnteredAt > entry.resolvedAt + 1000) {
-            pendingResolvedEscalations.delete(esc.id);
-            return esc;
-          }
-          if (esc.level !== "resolved") {
-            return {
-              ...esc,
-              level: "resolved" as const,
-              resolvedBy: "owner" as const,
-              resolutionSummary: entry.label,
-            };
-          }
-          return esc;
-        });
-
-  for (const [id, setAt] of pendingAnsweredDecisions) {
-    if (now - setAt > PENDING_DECISION_TTL_MS) pendingAnsweredDecisions.delete(id);
-  }
-  for (const [id, entry] of pendingTaskOverrides) {
-    if (now - entry.setAt > PENDING_TASK_TTL_MS) pendingTaskOverrides.delete(id);
-  }
-  for (const [id, entry] of pendingProjectOverrides) {
-    if (now - entry.setAt > PENDING_PROJECT_TTL_MS) pendingProjectOverrides.delete(id);
-  }
-
-  const nextDecisions =
-    pendingAnsweredDecisions.size === 0
-      ? snapshot.decisions
-      : snapshot.decisions.map((d) => {
-          if (!pendingAnsweredDecisions.has(d.id)) return d;
-          if (d.status !== "open") {
-            pendingAnsweredDecisions.delete(d.id);
-            return d;
-          }
-          return { ...d, status: "answered" as const };
-        });
-
-  const nextTasks =
-    pendingTaskOverrides.size === 0
-      ? snapshot.tasks
-      : snapshot.tasks.map((t) => {
-          const entry = pendingTaskOverrides.get(t.id);
-          if (!entry) return t;
-          const entries = Object.entries(entry.patch) as Array<[keyof TaskItem, unknown]>;
-          const allMatched = entries.every(([k, v]) => t[k] === v);
-          if (allMatched) {
-            pendingTaskOverrides.delete(t.id);
-            return t;
-          }
-          return { ...t, ...entry.patch };
-        });
-
-  const nextProjects =
-    pendingProjectOverrides.size === 0
-      ? snapshot.projects
-      : snapshot.projects.map((p) => {
-          const entry = pendingProjectOverrides.get(p.projectId);
-          if (!entry) return p;
-          const entries = Object.entries(entry.patch) as Array<[keyof ProjectProfile, unknown]>;
-          const allMatched = entries.every(([k, v]) => p[k] === v);
-          if (allMatched) {
-            pendingProjectOverrides.delete(p.projectId);
-            return p;
-          }
-          return { ...p, ...entry.patch };
-        });
-
-  const mergedSnapshot: BoardSnapshot = {
+  const mergedSnapshot: BoardSnapshot = withoutHiddenProjectWork({
     ...snapshot,
-    projects: nextProjects,
-    tasks: nextTasks,
-    decisions: nextDecisions,
-    escalations: nextEscalations,
     capabilities:
       snapshot.capabilities !== undefined ? snapshot.capabilities : prev.capabilities,
     pendingInteractions:
@@ -352,66 +204,77 @@ export function applySnapshot(
       snapshot.costSummaryByProject !== undefined
         ? snapshot.costSummaryByProject
         : prev.costSummaryByProject,
-  };
+  });
 
-  const focusChanged =
-    !uiState.hydrated ||
-    mergedSnapshot.focusedProjectId !== prev.focusedProjectId;
-
-  if (pendingFocusTarget !== null) {
-    if (
-      mergedSnapshot.focusedProjectId === pendingFocusTarget.projectId ||
-      source === "rpc"
-    ) {
-      pendingFocusTarget = null;
-    } else if (now - pendingFocusTarget.setAt > PENDING_FOCUS_TTL_MS) {
-      pendingFocusTarget = null;
-    }
+  if (!uiState.hydrated || mergedSnapshot.locale !== uiState.locale) {
+    remember(LOCALE_KEY, mergedSnapshot.locale);
   }
-
-  let nextSelectedProjectId: string | null;
-  if (pendingFocusTarget !== null) {
-    if (pendingFocusTarget.projectId === null) {
-      nextSelectedProjectId = null;
-    } else if (
-      mergedSnapshot.projects.some(
-        (p) => p.projectId === pendingFocusTarget!.projectId,
-      )
-    ) {
-      nextSelectedProjectId = pendingFocusTarget.projectId;
-    } else {
-      nextSelectedProjectId = mergedSnapshot.focusedProjectId;
-    }
-  } else if (focusChanged) {
-    nextSelectedProjectId = mergedSnapshot.focusedProjectId;
-  } else if (uiState.selectedProjectId === null) {
-    nextSelectedProjectId = null;
-  } else if (
-    mergedSnapshot.projects.some((p) => p.projectId === uiState.selectedProjectId)
-  ) {
-    nextSelectedProjectId = uiState.selectedProjectId;
-  } else {
-    nextSelectedProjectId = mergedSnapshot.focusedProjectId;
-  }
-
-  const clearChatScope = pendingFocusTarget === null && focusChanged;
   uiState = {
     ...uiState,
     snapshot: mergedSnapshot,
-    hydrated: true,
+    hydrated: uiState.hydrated || isComplete,
+    failedLoads: 0,
+    receivedAt: now,
     locale: mergedSnapshot.locale,
-    selectedProjectId: nextSelectedProjectId,
-    gmChatScope: clearChatScope ? null : uiState.gmChatScope,
-    activeChatSeatId: clearChatScope ? null : uiState.activeChatSeatId,
+    ...selectionOn(mergedSnapshot),
   };
   emit();
 }
 
+/**
+ * What this window shows once `next` is on screen. An update never moves the owner to another project
+ * or chat: only a project that is no longer on the board is left, for its merge target or for all projects.
+ */
+function selectionOn(
+  next: BoardSnapshot,
+): Pick<UiState, "selectedProjectId" | "gmChatScope" | "activeChatSeatId" | "leftProject"> {
+  const { selectedProjectId, gmChatScope, activeChatSeatId, leftProject } = uiState;
+  const onBoard = (projectId: string) =>
+    next.projects.find((p) => p.projectId === projectId && !p.hidden);
+  if (!uiState.hydrated && !chosenInThisWindow) {
+    const last = next.focusedProjectId;
+    return {
+      selectedProjectId: last && onBoard(last) ? last : null,
+      gmChatScope,
+      activeChatSeatId,
+      leftProject,
+    };
+  }
+
+  const gone = [selectedProjectId, gmChatScope === "executive" ? null : gmChatScope].filter(
+    (id): id is string => id !== null && !onBoard(id),
+  );
+  if (gone.length === 0) return { selectedProjectId, gmChatScope, activeChatSeatId, leftProject };
+
+  const follow = (projectId: string | null): string | null => {
+    const seen = new Set<string>();
+    let id = projectId;
+    while (id && !onBoard(id) && !seen.has(id)) {
+      seen.add(id);
+      id = next.mergedProjects?.[id] ?? null;
+    }
+    return id && onBoard(id) ? id : null;
+  };
+  const name = [...uiState.snapshot.projects, ...next.projects].find(
+    (p) => p.projectId === gone[0],
+  )?.name;
+  const target = follow(gone[0]!);
+  // The chat follows the selection unless it was opened for a project (or the Executive GM) by name.
+  const chatIsGone = gone.includes(gmChatScope ?? selectedProjectId ?? "");
+  return {
+    selectedProjectId: follow(selectedProjectId),
+    gmChatScope: gmChatScope === "executive" ? gmChatScope : follow(gmChatScope),
+    activeChatSeatId: chatIsGone ? null : activeChatSeatId,
+    leftProject: name ? { name, movedTo: target ? onBoard(target)!.name : null } : leftProject,
+  };
+}
+
 export function setSelectedProjectId(projectId: string | null): void {
-  pendingFocusTarget = { projectId, setAt: Date.now() };
+  chosenInThisWindow = true;
   uiState = {
     ...uiState,
     selectedProjectId: projectId,
+    leftProject: null,
     gmChatScope: null,
     activeChatSeatId: null,
   };
@@ -423,27 +286,19 @@ export function setActiveTab(activeTab: BoardTabId): void {
   emit();
 }
 
-export function setPlanView(planView: PlanViewMode): void {
-  uiState = { ...uiState, planView };
+export function setInspectedTarget({ taskId }: InspectorTarget): void {
+  uiState = { ...uiState, inspectedTaskId: taskId };
   emit();
 }
 
-export function setInspectedTarget(target: {
-  taskId?: string | null;
-  seatId?: string | null;
-}): void {
-  uiState = {
-    ...uiState,
-    inspectedTaskId:
-      target.taskId !== undefined ? target.taskId : uiState.inspectedTaskId,
-    inspectedSeatId:
-      target.seatId !== undefined ? target.seatId : uiState.inspectedSeatId,
-  };
-  emit();
-}
-
+/** Opens the GM chat of a project (or `executive`), so an agent tab that was open before is left. */
 export function setGmChatScope(gmChatScope: string | null): void {
-  uiState = { ...uiState, gmChatScope };
+  uiState = { ...uiState, gmChatScope, activeChatSeatId: null };
+  emit();
+}
+
+export function dismissLeftProject(): void {
+  uiState = { ...uiState, leftProject: null };
   emit();
 }
 
@@ -460,12 +315,4 @@ export function setGmAutoStartProjectId(gmAutoStartProjectId: string | null): vo
 export function setLocalLocale(locale: BoardLocale): void {
   uiState = { ...uiState, locale };
   emit();
-}
-
-/**
- * Picks localized Arabic or English copy cleanly while preserving Western 0-9 numerals.
- */
-export function useT() {
-  const { locale } = useBoardUi();
-  return (ar: string, en: string) => (locale === "ar" ? ar : en);
 }
