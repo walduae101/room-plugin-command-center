@@ -358,6 +358,20 @@ export const LESSON_TRIGGER_KINDS = [
 ] as const;
 export type LessonTriggerKind = (typeof LESSON_TRIGGER_KINDS)[number];
 
+/** What went wrong in the work that a rule of the team comes from. */
+export const LESSON_RULE_KINDS = [
+  "proof",
+  "unfinished",
+  "untried",
+  "failure_path",
+  "broke_other",
+  "scope",
+  "mixed_up",
+  "look",
+  "stuck",
+] as const;
+export type LessonRuleKind = (typeof LESSON_RULE_KINDS)[number];
+
 export type CommandReceiptEntry = {
   command: string;
   exitCode: number | null;
@@ -374,7 +388,12 @@ export type ExecutionReceipt = {
   harnessSummary: string;
 };
 
-/** What the project's own checks say about a task, in the owner's words. */
+/** Whether the checks of a task were those of its project. Otherwise the server chose them from the files of the task. */
+export function areProjectChecks(receipt: Pick<ExecutionReceipt, "commands">, projectChecks: readonly string[]): boolean {
+  return projectChecks.length > 0 && receipt.commands.every((c) => c.source !== "harness" || projectChecks.includes(c.command));
+}
+
+/** What the checks that the server ran say about a task, in the owner's words. */
 export function describeCheckResult(
   receipt: Pick<ExecutionReceipt, "commands" | "harnessPassed">,
   projectHasChecks: boolean,
@@ -382,11 +401,20 @@ export function describeCheckResult(
 ): string {
   const checks = receipt.commands.filter((c) => c.source === "harness");
   const last = checks[checks.length - 1];
+  if (receipt.harnessPassed && !projectHasChecks) {
+    const passed = checks.filter((c) => c.exitCode === 0).length;
+    return ar ? arabic`نجحت الفحوص التي أجرتها اللوحة على هذا العمل: ${passed}.` : `The checks that the board ran on this work passed: ${passed}.`;
+  }
   if (receipt.harnessPassed) {
     return ar ? arabic`نجحت كل فحوص المشروع: ${checks.length}.` : `All checks of the project passed: ${checks.length}.`;
   }
   if (last && receipt.harnessPassed === false) {
     return ar ? arabic`لم ينجح هذا الفحص: ${last.command}` : `This check did not pass: ${last.command}`;
+  }
+  if (last?.exitCode) {
+    return ar
+      ? arabic`لا ينجح هذا الفحص في المشروع حتى من دون هذا العمل: ${last.command}`
+      : `This check does not pass in the project without this work either: ${last.command}`;
   }
   if (last) {
     return ar
@@ -441,6 +469,8 @@ export type ProjectLesson = {
   projectId: string;
   scopePaths: string[];
   triggerKind: LessonTriggerKind;
+  /** Only on a rule that was made of several notes: then `antiPattern` tells the owner what went wrong, and `fixPattern` is the rule. */
+  rule?: LessonRuleKind;
   antiPattern: string;
   fixPattern: string;
   hitCount: number;
@@ -1045,6 +1075,8 @@ export type SmartHarnessPolicy = {
   autoModelPlan: AutoModelPlanEntry[];
   /** Counts for a list in the owner's own order; the other orders settle it themselves (`balancesByDifficulty`). */
   allowSmartRerankWithinPlan: boolean;
+  /** Easy work starts with less effort than the list says, and gets all of it once it came back. */
+  lighterEasyWork: boolean;
   modelOrder: ModelOrder;
   /** His own order, by `modelKey`, while the list is sorted by a rule. */
   ownOrder: string[];
@@ -1072,6 +1104,7 @@ export const DEFAULT_SMART_HARNESS_POLICY: SmartHarnessPolicy = {
   autoModelPlanMode: "auto_all",
   autoModelPlan: [],
   allowSmartRerankWithinPlan: true,
+  lighterEasyWork: false,
   modelOrder: "own",
   ownOrder: [],
   uncensoredModelPlan: [],
@@ -1491,6 +1524,7 @@ export function sanitizeSmartHarnessPolicy(
       typeof obj.allowSmartRerankWithinPlan === "boolean"
         ? obj.allowSmartRerankWithinPlan
         : base.allowSmartRerankWithinPlan,
+    lighterEasyWork: typeof obj.lighterEasyWork === "boolean" ? obj.lighterEasyWork : base.lighterEasyWork,
     modelOrder: MODEL_ORDERS.find((order) => order === obj.modelOrder) ?? base.modelOrder,
     ownOrder: Array.isArray(obj.ownOrder)
       ? obj.ownOrder.filter((key): key is string => typeof key === "string" && key.length <= MODEL_KEY_MAX).slice(0, 60)
@@ -1814,6 +1848,10 @@ export type TaskItem = {
   title: string;
   /** What the owner reads in its place: what he gets, in everyday words. Use `taskName`. */
   ownerTitle?: string;
+  /** What people get from this work, in one or two everyday sentences. Written by the AI that names it. */
+  ownerAbout?: string;
+  /** What it waits for while a manager has put it off. It completes "Waits for …" and "ينتظر …". */
+  ownerWait?: string;
   targetOutcome: string;
   description: string;
   assignedSeatId: string | null;
@@ -1889,6 +1927,17 @@ export type TaskStartWait = {
   /** True once somebody asked for this start: it then starts by itself even where the queue is off. */
   asked: boolean;
 };
+
+/** Stands before the reason of a manager who puts a task off. */
+export const PUT_OFF_BY_MANAGER = { ar: "أجّلها مدير المشروع: ", en: "Put off by the project manager: " } as const;
+
+/** What a manager wrote about work that he lets rest: mostly notes among the team. Empty for all other work. */
+export function managersReason(task: Pick<TaskItem, "stage" | "startWait" | "blockedKind" | "blockedReason">): string {
+  if (task.stage === "blocked" && task.blockedKind === "gm_dependency_hold") return task.blockedReason.trim();
+  const wait = task.stage === "backlog" ? task.startWait : null;
+  if (wait?.code !== "held" || wait.questionId || !wait.en.startsWith(PUT_OFF_BY_MANAGER.en)) return "";
+  return wait.en.slice(PUT_OFF_BY_MANAGER.en.length).trim();
+}
 
 export type SubtaskItem = {
   id: string;
@@ -2034,6 +2083,18 @@ export type ProjectMemory = {
   safetyStore?: SafetyStore;
   /** Why the last attempt to save a safety point failed; absent when it worked. */
   safetyProblem?: SafetyProblem;
+  /** The folder is too large for a whole copy: one a day holds its source, and this is what it leaves out. */
+  safetyGaps?: SourceGaps;
+};
+
+/** What a copy of a folder that is too large for a whole one does not hold. */
+export type SourceGaps = {
+  /** Folders of results, finished builds and the like, the ones nearest to the top first. */
+  folders: string[];
+  /** Files for which no room was left, the largest pictures, sounds and videos. */
+  noRoom: number;
+  /** Files that are too large by themselves. */
+  tooLarge: number;
 };
 
 /** The project's own Git repository, or the plugin's private folder when it has none. */
@@ -2046,6 +2107,7 @@ export const SAFETY_PROBLEMS = [
   "git_missing",
   "too_large",
   "timeout",
+  "still_saving",
   "nothing_saved",
   "failed",
 ] as const;
@@ -2072,6 +2134,10 @@ const SAFETY_PROBLEM_TEXT: Record<SafetyProblem, readonly [ar: string, en: strin
     arabic`استغرق حفظ النسخة وقتًا أطول من المسموح فتوقّف.`,
     "Saving the copy took too long and was stopped.",
   ],
+  still_saving: [
+    arabic`المجلد كبير، فيستمر الحفظ في الخلفية بضع دقائق. تظهر النسخة هنا عندما تكتمل.`,
+    "The folder is large, so saving goes on in the background for some minutes. The copy shows up here when it is complete.",
+  ],
   nothing_saved: [
     arabic`لم يُنسخ شيء: كل ما في المجلد ملفات أسرار أو ملفات كبيرة جدًا أو مقفلة.`,
     "Nothing was copied: the folder holds only secret, very large or locked files.",
@@ -2096,6 +2162,15 @@ export function ownerTime(ts: number, now: number, locale: "ar" | "en"): string 
   }).format(ts);
 }
 
+/** Like `ownerTime`, and the next day is called by its short name. For a line of its own, not after "at". */
+export function nearTime(ts: number, now: number, locale: "ar" | "en"): string {
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  if (new Date(ts).toDateString() !== tomorrow.toDateString()) return ownerTime(ts, now, locale);
+  const clock = ownerTime(ts, ts, locale);
+  return locale === "ar" ? arabic`غداً في ${clock}` : `tomorrow at ${clock}`;
+}
+
 export function safetyPointTime(createdAt: number, ar: boolean): string {
   return new Intl.DateTimeFormat(ar ? "ar-AE-u-nu-latn-ca-gregory" : "en-GB", {
     dateStyle: "medium",
@@ -2105,6 +2180,7 @@ export function safetyPointTime(createdAt: number, ar: boolean): string {
 
 const SAFETY_REASON_TEXT: Record<string, readonly [ar: string, en: string]> = {
   owner_manual: [arabic`بطلب منك`, "at your request"],
+  daily: [arabic`النسخة اليومية`, "the copy of the day"],
   autopilot_start: [arabic`قبل بدء الفريق`, "before the team started"],
   pre_overnight: [arabic`قبل عمل الليل`, "before the night"],
   pre_dispatch: [arabic`قبل بدء وكيل`, "before an agent started"],
@@ -2117,6 +2193,9 @@ const SAFETY_REASON_TEXT: Record<string, readonly [ar: string, en: string]> = {
 export function safetyReasonText(reason: string, ar: boolean): string {
   return (SAFETY_REASON_TEXT[reason] ?? [arabic`تلقائيًا`, "automatic"])[ar ? 0 : 1];
 }
+
+/** What was finished on one of the owner's days ("2026-12-28"), and how many questions reached them. */
+export type QualityDay = { day: string; done: number; firstAttempt: number; questions: number };
 
 export type BoardSnapshot = {
   schemaVersion: 2;
@@ -2164,6 +2243,10 @@ export type BoardSnapshot = {
   morningHandover?: MorningHandoverReport | null;
   costSummary?: CostSummary;
   costSummaryByProject?: Record<string, CostSummary>;
+  /** The last days, newest first. */
+  qualityDays?: QualityDay[];
+  /** When the board's own data was last copied. */
+  boardCopyAt?: number;
   tasteProfile: TastePreference[];
   providerHealth: ProviderHealthEntry[];
   smartHarnessPolicy?: SmartHarnessPolicy;

@@ -1,5 +1,53 @@
 # Changelog
 
+## 2.2.0 — 2027-01-01
+
+### What is new for you
+
+- **The board tests work itself.** Where a task has tests of its own, the board runs them when the work is handed in and gives the result to the reviewer. Until now the reviewer had only the agent's word for it.
+- **It is settled first what a task has to do.** Two to four points are written down before the work begins, and the review judges by them. A new wish that comes up during the review becomes a suggestion and no longer sends the work back.
+- **Lessons become rules.** What goes wrong is kept as a short general rule. Rules that came up more than once go to the agents with later tasks.
+- **Models are judged by returned work too.** After ten results of the same kind, a model whose work often comes back loses its place to the next one on your list only when the difference is clear.
+- **Lighter for easy work**, a new switch under Settings, Models. Small work with little risk starts at medium effort. Sent back once, it goes on at full effort. You see the switch once you have set an effort for your models, and it is off until you turn it on.
+- **Large folders get copies.** A project without Git and with more than 50,000 files is now copied once a day: code, texts and settings first, then pictures and sounds while there is room.
+- **The board's own data is copied every day.** The newest seven copies stay, with a way back to each of them.
+- **Progress by stages.** A project with stages shows which stage it is in instead of a percentage, and says what holds up the finish.
+- **Your team's day in 3 lines.** Once a day you read what was finished, what is late and what needs you.
+- **Calmer pages for single tasks.** They say whether you have to do anything, and the rest is under More options.
+- Usage and quality shows for the last days how much was right at the first attempt.
+
+**What changes by itself when you update**
+
+- The daily copies take room on the disk that holds Cloudroom's data. One copy of a large folder takes at most a twentieth of the free space, and never more than 40 GB.
+- The message of the day comes with the same alerts as the morning report. Switch both off together under **Preferences and alerts**.
+- The board sorts the lessons it already has into rules. It asks short AI questions for that, one for up to 40 lessons, until all are sorted.
+- When a task calls for it, the team puts an update of the project's own app on your connected Android phone without asking first. It does not remove the app or clear its data.
+
+### ما الجديد لك
+
+<div dir="rtl">
+
+- **اللوحة تختبر العمل بنفسها.** إن كانت للمهمة اختبارات تخصها شغّلتها اللوحة عند التسليم وأعطت نتيجتها للمراجع. قبل ذلك لم يكن عنده إلا كلام الوكيل.
+- **يُحسم المطلوب قبل البدء.** تُكتب نقطتان إلى أربع نقاط قبل بدء العمل، وتحكم المراجعة بها. وكل طلب جديد يظهر أثناء المراجعة يصبح اقتراحاً ولا يعيد العمل.
+- **الدروس تصبح قواعد.** يُحفظ كل خطأ قاعدة عامة قصيرة. وما تكرر منها يصل إلى الوكلاء مع المهام اللاحقة.
+- **يُحكم على النماذج بالعمل المُعاد أيضاً.** بعد 10 نتائج من النوع نفسه، يتقدم النموذج التالي في قائمتك على نموذج يُعاد عمله كثيراً، إن كان الفرق واضحاً.
+- **السهل أخف**، خيار جديد في الإعدادات ثم «النماذج». يبدأ العمل الصغير قليل المخاطر بجهد متوسط، وإن أُعيد مرة أكمل بالجهد الكامل. يظهر الخيار بعد أن تحدد جهداً لنماذجك، ويبقى مغلقاً حتى تفتحه.
+- **نسخ للمجلدات الكبيرة.** المشروع الذي لا يستعمل Git ويزيد على 50,000 ملف يُنسخ الآن مرة كل يوم: الشيفرة والنصوص والإعدادات أولاً، ثم الصور والأصوات ما دام المكان يتسع.
+- **نسخة يومية من بيانات اللوحة نفسها.** تبقى أحدث 7 نسخ، ومعها طريقة الرجوع إلى كل منها.
+- **التقدم بالمراحل.** المشروع الذي له مراحل يعرض مرحلته الحالية بدل النسبة، ويذكر ما يؤخر النهاية.
+- **يوم فريقك في 3 أسطر.** تقرأ مرة في اليوم ما أُنجز وما تأخر وما يحتاجك.
+- **صفحة أهدأ لكل عمل.** تقول لك هل يلزمك شيء، والباقي تحت «خيارات أخرى».
+- تعرض صفحة «الاستهلاك والجودة» كم عملاً نجح من أول مرة في الأيام الأخيرة.
+
+**ما الذي يتغير وحده عند التحديث**
+
+- تأخذ النسخ اليومية مساحة من القرص الذي فيه بيانات Cloudroom. نسخة المجلد الكبير لا تتجاوز جزءاً من 20 من المساحة الفارغة، ولا تزيد أبداً على 40 GB.
+- تصل رسالة اليوم مع تنبيهات تقرير الصباح نفسها. وتوقفهما معاً من «التفضيلات والتنبيهات».
+- ترتّب اللوحة الدروس المحفوظة عندها في قواعد. تطرح لذلك أسئلة قصيرة على الذكاء الاصطناعي، سؤالاً لكل 40 درساً على الأكثر، حتى تنتهي منها.
+- يضع الفريق تحديث تطبيق المشروع على هاتف Android المتصل عندما تتطلبه المهمة، دون أن يسألك أولاً. ولا يحذف التطبيق ولا يمسح بياناته.
+
+</div>
+
 ## 2.1.0 — 2026-12-30
 
 ### What is new for you

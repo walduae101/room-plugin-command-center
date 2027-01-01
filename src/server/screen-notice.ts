@@ -12,7 +12,7 @@ export type ScreenNotice = {
   reason: string;
   createdAt: number;
   /** Where a click leads when it is neither a task nor a project. */
-  opens?: "morning_report";
+  opens?: "morning_report" | "home";
 };
 
 /** Comes up at once wherever he has Cloudroom open. */

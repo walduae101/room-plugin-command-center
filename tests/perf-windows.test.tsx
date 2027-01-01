@@ -244,7 +244,7 @@ describe("the details of a task", () => {
     const { view } = open(short, { evidence: [], task: full, subtasks: [step] });
     await settle();
     fireEvent.click(view.getByRole("button", { name: "Technical details" }));
-    expect(view.container.textContent).toContain("Last handed over (Build): The page loads");
+    expect(view.container.textContent).toContain("Last handed overBuild: The page loads");
     expect(view.getByRole("region", { name: "The steps of this work" }).textContent).toContain("Measure the page");
   });
 
@@ -256,14 +256,14 @@ describe("the details of a task", () => {
     expect(view.container.textContent).toContain("Ship it");
     expect(view.container.textContent).not.toContain("Before it was renamed");
     fireEvent.click(view.getByRole("button", { name: "Technical details" }));
-    expect(view.container.textContent).toContain("Last handed over (Build): The page loads");
+    expect(view.container.textContent).toContain("Last handed overBuild: The page loads");
   });
 
   it("keep the note the owner is typing when the agent adds a report", async () => {
     const task = makeTask("t1", "p_maj", "Ship it", { stage: "review", reviewLane: "owner" });
     const { view, props } = open(task, { evidence: [], task, subtasks: [] });
     await settle();
-    fireEvent.click(view.getByRole("button", { name: "Technical details" }));
+    fireEvent.click(view.getByRole("button", { name: "More options" }));
     fireEvent.click(view.getByRole("button", { name: "Ask for changes" }));
     const note = () => view.getByRole("textbox", { name: "What should change?" }) as HTMLTextAreaElement;
     fireEvent.change(note(), { target: { value: "Check the phone" } });

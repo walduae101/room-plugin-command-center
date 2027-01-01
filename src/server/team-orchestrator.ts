@@ -21,6 +21,7 @@ import { AGENT_LIMITS, SHOWN } from "../shared/field-limits";
 import { isolated } from "../shared/isolated";
 import { HIS_DECISIONS } from "../shared/owner-gates";
 import { needsOwnersWord, putOffTasks, tasksInQuestion } from "../shared/owner-waits";
+import { answerRule } from "../shared/plain-answer";
 import { sayInBoardLanguage } from "./board-language";
 import type { ExecutiveCenterDb } from "./db";
 import { BoundedMap } from "./bounded-map";
@@ -34,6 +35,7 @@ import { asHeMeant } from "./owner-answers";
 import { formatOwnerDirectivesForPrompt } from "./owner-directives";
 import { restsNow } from "./project-stop";
 import { redactSensitiveText } from "./redaction";
+import { formatWorkWithoutStage } from "./stage-links";
 import { findTaskStartWait, isPutOff, loadStartBoard } from "./task-start";
 import { gameContextOf, gameRoleOf, gameWorkOf, type GameContext } from "./game-work";
 
@@ -831,7 +833,10 @@ export async function keepTeamActiveAndCollaborating(
         msgLines ? `Recent team chatter:\n${msgLines}` : "",
         formatOwnerDirectivesForPrompt(db, { projectId }),
         formatUnaskedWaits(projTasks, freshSnap.decisions),
+        formatWorkWithoutStage(freshSnap, projectId),
         "Check hq_team_status and peer progress via hq_read_agent_chat. Review any pending tasks (hq_gm_review_task), hire missing/numbered specialist roles via hq_hire_project_agent (allowMultipleOfRole=true) if parallel work waits, ensure no two seats overlap on ownedPaths, and coordinate agents via hq_message_agent where their answer changes the next step.",
+        // A chat keeps the instructions it began with. This way the managers at work learn it too.
+        answerRule(freshSnap.locale === "ar"),
         "Each message opens a whole agent session: it costs quota, about 1 GB of memory, and the time of the work that is really running. A seat without a task may rest. Never hand out extra reads or repeated checks to keep somebody busy, never ask several agents the same thing, and put all questions for one agent into one message.",
       ]
         .filter(Boolean)

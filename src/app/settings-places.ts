@@ -4,6 +4,7 @@ export const SETTINGS_PLACES = [
   { id: "order", ar: arabic`أي نموذج يعمل أولاً`, en: "Which model works first", words: arabic`نموذج نماذج موديل غير ترتيب أقوى متوازن مجاني ذكاء model order models strongest balanced free first ai change` },
   { id: "balance", ar: arabic`وازن حسب صعوبة العمل`, en: "Balance by how hard the work is", words: arabic`نموذج توازن خفيف صعب model balance light hard` },
   { id: "effort", ar: arabic`أقصى جهد للكل`, en: "Full effort for all", words: arabic`جهد تفكير بطيء سرعة نموذج effort reasoning thinking slow fast model` },
+  { id: "easy", ar: arabic`السهل أخف`, en: "Lighter for easy work", words: arabic`جهد سهل بسيط صغير خفيف وفر توفير حصة استهلاك نموذج effort easy small simple light save quota model` },
   { id: "list", ar: arabic`قائمة نماذجك`, en: "The list of your models", words: arabic`نموذج موديل أضف احذف رتب اختيار مزود model add remove sort choose provider claude gpt gemini` },
   { id: "credits", ar: arabic`رصيد Cloudroom`, en: "Cloudroom credits", words: arabic`كم رصيد مال فلوس نقود مصاريف مصروف دفع شحن صرف صرفت باقي بقي نموذج credit money balance pay spend cost model` },
   { id: "quotas", ar: arabic`الحصص والحسابات`, en: "Quotas and accounts", words: arabic`كم حصة حساب اشتراك استهلاك متبق باق باقي بقي quota account subscription usage left provider` },
@@ -25,7 +26,7 @@ export const SETTINGS_PLACES = [
   { id: "skills", ar: arabic`المهارات`, en: "Skills", words: arabic`مهارة مهارات قواعد خبرة تثبيت ثبت تصميم حركة كتابة skill skills rules install design motion writing` },
   { id: "web page", ar: arabic`اللوحة صفحةً على الإنترنت`, en: "The board as a page on the web", words: arabic`نشر صفحة رابط مشاركة إنترنت موقع publish page link share web site` },
   { id: "old folders", ar: arabic`مجلدات الأعمال المنتهية`, en: "Folders of finished work", words: arabic`مساحة قرص تخزين تنظيف مجلد ملفات space disk storage clean folder files` },
-  { id: "usage", ar: arabic`الاستهلاك والجودة`, en: "Usage and quality", words: arabic`كم استهلاك صرف صرفت رموز كلمات جودة نجاح إحصاء usage tokens quality success statistics` },
+  { id: "usage", ar: arabic`الاستهلاك والجودة`, en: "Usage and quality", words: arabic`كم نسخة احتياطية أيام استهلاك صرف صرفت رموز كلمات جودة نجاح إحصاء backup copy days usage tokens quality success statistics` },
   { id: "read projects", ar: arabic`حدّث المشاريع من Cloudroom`, en: "Read the projects from Cloudroom again", words: arabic`تحديث مزامنة ناقص مشروع refresh sync reload missing project` },
 ] as const;
 

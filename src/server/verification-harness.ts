@@ -13,6 +13,9 @@ import { readTreeId, repositoryOf } from "./git";
 import { limitedStart } from "./machine-limit";
 import { redactSensitiveText } from "./redaction";
 import { evidenceThreadKey } from "./review-rounds";
+import { runTaskChecks, type TaskCheckPlace } from "./run-task-checks";
+import { planTaskChecks, type TaskCheck } from "./task-checks";
+import { readTaskChanges } from "./task-diff";
 import { projectSharesOneFolder } from "./task-start";
 
 export const SAFE_VERIFY_BINARIES = new Set([
@@ -24,6 +27,7 @@ export const SAFE_VERIFY_BINARIES = new Set([
   "yarn.cmd",
   "npx",
   "npx.cmd",
+  "node",
   "tsc",
   "vitest",
   "jest",
@@ -54,7 +58,10 @@ const WIN_CMD_SHIMS = new Set([
   "jest",
 ]);
 const ALLOWED_PYTHON_MODULES = new Set(["pytest", "unittest"]);
-const ALLOWED_NPX_TOOLS = new Set(["tsc", "vitest", "jest", "eslint", "playwright"]);
+const ALLOWED_NPX_TOOLS = new Set(["tsc", "vitest", "jest", "eslint", "playwright", "tsx"]);
+/** Node runs any code it is given, so it may only run test files that are named, inside the folder. */
+const namesOnlyTests = (args: readonly string[]): boolean =>
+  args[0] === "--test" && args.length > 1 && args.slice(1).every((a) => !a.startsWith("-") && !path.win32.isAbsolute(a) && !path.isAbsolute(a));
 const SAFE_SCRIPT_NAME_RE = /^[A-Za-z0-9:._-]+$/;
 const ALLOWED_NODE_PM_SUBCMDS = new Set(["test", "run"]);
 const ALLOWED_GO_SUBCMDS = new Set(["test", "vet", "build", "fmt"]);
@@ -105,9 +112,10 @@ function splitCommandTokens(raw: string): string[] | null {
 export function parseSafeVerifyCommand(
   raw: string,
   platform: NodeJS.Platform = process.platform,
+  mostChars = 240,
 ): { bin: string; args: string[] } | null {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 240) return null;
+  if (!trimmed || trimmed.length > mostChars) return null;
   if (SHELL_META_RE.test(trimmed)) return null;
   const tokens = splitCommandTokens(trimmed);
   if (!tokens || tokens.length === 0) return null;
@@ -143,6 +151,9 @@ export function parseSafeVerifyCommand(
     if (!toolName || !ALLOWED_NPX_TOOLS.has(toolName)) {
       return null;
     }
+    if (toolName === "tsx" && !namesOnlyTests(args.slice(toolIdx + 1))) return null;
+  } else if (base === "node") {
+    if (!namesOnlyTests(args)) return null;
   } else if (baseNoCmd === "npm" || baseNoCmd === "pnpm" || baseNoCmd === "yarn") {
     let idx = 0;
     if (args[idx] === "--prefix") {
@@ -519,6 +530,8 @@ export type HarnessRunResult = {
   missingPackages?: string[];
   /** Set when `signal` ended the run, so there is no verdict and a later run is worth it. */
   stopped?: boolean;
+  /** With `wholeOutput`: what the last command printed, without secrets. */
+  output?: string;
 };
 
 /** Long enough for a whole test suite on a busy PC; a stuck check still ends here. */
@@ -644,6 +657,7 @@ function runCheckCommand(
   cwd: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  env?: Record<string, string>,
 ): Promise<{
   exitCode: number | null;
   output: string;
@@ -652,13 +666,17 @@ function runCheckCommand(
 }> {
   return new Promise((resolve) => {
     const viaCmd = process.platform === "win32" && /\.(cmd|bat)$/.test(parsed.bin);
+    // Flutter and Dart come as `.bat`, so cmd.exe looks for the ending itself.
+    const bin = viaCmd ? parsed.bin.replace(/^(flutter|dart)\.cmd$/, "$1") : parsed.bin;
     // `parseSafeVerifyCommand` lets no sign through that cmd.exe would act on.
-    const limited = limitedStart([parsed.bin, ...parsed.args]);
+    const limited = limitedStart([bin, ...parsed.args]);
     const child = spawn(
       limited?.file ?? (viaCmd ? process.env.ComSpec || "cmd.exe" : parsed.bin),
-      limited?.args ?? (viaCmd ? ["/d", "/s", "/c", parsed.bin, ...parsed.args] : parsed.args),
+      limited?.args ?? (viaCmd ? ["/d", "/s", "/c", bin, ...parsed.args] : parsed.args),
       {
         cwd,
+        // A check leaves no `__pycache__` in the project.
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", ...env },
         windowsHide: true,
         windowsVerbatimArguments: limited !== null,
         detached: process.platform !== "win32",
@@ -708,6 +726,11 @@ type CheckOptions = {
   signal?: AbortSignal;
   /** Nothing waits for this result, so checks that decide something go first. */
   informs?: boolean;
+  /** Longer commands than the 240 signs that people and agents may write: a list of files that the server made. */
+  mostCommandChars?: number;
+  wholeOutput?: boolean;
+  /** Variables for the check besides those of the plugin. */
+  env?: Record<string, string>;
 };
 
 /**
@@ -745,6 +768,7 @@ async function runChecksInOrder(
 ): Promise<HarnessRunResult> {
   const timeoutMs = opts?.timeoutMs ?? CHECK_TIMEOUT_MS;
   const results: CommandReceiptEntry[] = [];
+  let lastOutput = "";
   const notVerified = (command: string, why: string, durationMs: number): HarnessRunResult => {
     results.push({
       command: redactSensitiveText(command).slice(0, 400),
@@ -769,7 +793,7 @@ async function runChecksInOrder(
 
   for (const rawCmd of commands) {
     if (opts?.signal?.aborted) return stopped(rawCmd, 0);
-    const parsed = parseSafeVerifyCommand(rawCmd);
+    const parsed = parseSafeVerifyCommand(rawCmd, process.platform, opts?.mostCommandChars);
     if (!parsed) {
       results.push({
         command: rawCmd.slice(0, 400),
@@ -791,7 +815,7 @@ async function runChecksInOrder(
     if (packages.all) return notVerified(rawCmd, "its packages are not installed in this checkout.", 0);
 
     const startedAt = Date.now();
-    const outcome = await runCheckCommand(parsed, cwd, timeoutMs, opts?.signal);
+    const outcome = await runCheckCommand(parsed, cwd, timeoutMs, opts?.signal, opts?.env);
     const durationMs = Math.max(0, Date.now() - startedAt);
     if (outcome.cutOff === "stopped") return stopped(rawCmd, durationMs);
     if (outcome.cutOff === "timeout") {
@@ -802,6 +826,7 @@ async function runChecksInOrder(
     }
 
     const safeOutput = redactSensitiveText(outcome.output);
+    lastOutput = safeOutput;
     results.push({
       command: redactSensitiveText(rawCmd).slice(0, 400),
       exitCode: outcome.exitCode,
@@ -821,6 +846,7 @@ async function runChecksInOrder(
         failureOutput: safeOutput.slice(-1800),
         failedCommand: rawCmd,
         ...(missing ? { missingPackages } : {}),
+        ...(opts?.wholeOutput ? { output: safeOutput } : {}),
       };
     }
   }
@@ -831,6 +857,7 @@ async function runChecksInOrder(
     results,
     summary: `All ${results.length} deterministic check(s) passed.`,
     failureOutput: "",
+    ...(opts?.wholeOutput ? { output: lastOutput } : {}),
   };
 }
 
@@ -884,6 +911,49 @@ async function resolveTaskFolder(room: RoomPluginApi, db: ExecutiveCenterDb, tas
   return projectSharesOneFolder(db, task.projectId) ? (db.getProject(task.projectId)?.sourcePath ?? null) : null;
 }
 
+/** What the server can check about a task where the owner chose no checks. It informs the reviewer and decides nothing. */
+async function findTaskChecks(
+  room: RoomPluginApi,
+  db: ExecutiveCenterDb,
+  task: TaskItem,
+  root: string,
+  receipt: { commands: readonly CommandReceiptEntry[]; changedFiles: readonly string[] },
+): Promise<TaskCheck[]> {
+  // Without a worktree nothing names the change but what the agent says about it.
+  const changes = await readTaskChanges(room, db, task).catch(() => null);
+  const said = [...receipt.changedFiles, ...(task.handoffPackets ?? []).flatMap((p) => p.changedFiles)];
+  const planned = planTaskChecks({
+    root,
+    changed: changes ? changes.files.filter((f) => f.changeKind !== "deleted").map((f) => f.path) : said,
+    owned: task.ownedPaths ?? [],
+    onlyIfRan: checkPlaceOf(db, task, root).isProjectFolder ? receipt.commands.map((c) => c.command) : null,
+  });
+  if (planned.length > 0) return planned;
+  // Found in the whole project, by a plan or a night.
+  return (db.getProject(task.projectId)?.verifyCommands ?? []).map((command) => ({ folder: "", command, kind: "tests", otherwise: [] }));
+}
+
+const isSameFolder = (a: string, b: string | null | undefined): boolean =>
+  Boolean(b) && path.relative(path.resolve(a), path.resolve(b!)) === "";
+
+type CheckPlace = TaskCheckPlace & {
+  /** The task has no folder of its own, so a check would run among the files that the owner uses. */
+  isProjectFolder: boolean;
+};
+
+const checkPlaceOf = (db: ExecutiveCenterDb, task: TaskItem, root: string): CheckPlace => {
+  const home = db.getProject(task.projectId)?.sourcePath;
+  const isProjectFolder = isSameFolder(root, home);
+  const source = home && !isProjectFolder && repositoryOf(root) === repositoryOf(home) ? home : null;
+  return { root, source, isProjectFolder, signal: reviewChecks.signal, run: runProjectVerificationHarness };
+};
+
+/** Where the work of a task is checked. Null when its folder is gone. */
+export async function resolveCheckPlace(room: RoomPluginApi, db: ExecutiveCenterDb, task: TaskItem): Promise<CheckPlace | null> {
+  const root = await resolveTaskFolder(room, db, task);
+  return root === null ? null : checkPlaceOf(db, task, root);
+}
+
 /**
  * Combines real worker thread execution events with optional deterministic verification
  * harness checks and persists the receipt onto the task. The checks run once per submission: a review
@@ -895,7 +965,6 @@ export async function buildTaskExecutionReceipt(
   task: TaskItem,
   opts?: { runHarness?: boolean; evidenceThreadId?: string | null; fresh?: boolean },
 ): Promise<ExecutionReceipt> {
-  const project = db.getProject(task.projectId);
   const { key } = db.getSubmission(task.id);
   // Bind the submission before awaiting the SDK. Later checks can run in another step or process.
   if (opts?.evidenceThreadId) {
@@ -916,22 +985,33 @@ export async function buildTaskExecutionReceipt(
   let harnessCommands: CommandReceiptEntry[] = [];
   let checked: string | null = null;
 
-  const configured = project?.verifyCommands ?? [];
-  if (configured.length > 0 && opts?.runHarness === false) {
+  const configured = listOwnChecks(db, task.projectId);
+  if (opts?.runHarness === false) {
     // Whatever an earlier check found says nothing about work that was handed in just now.
-    harnessSummary = "The project's checks have not run on this work yet.";
-  } else if (configured.length > 0) {
+    if (configured.length > 0) harnessSummary = "The project's checks have not run on this work yet.";
+  } else {
     const cwd = await resolveTaskFolder(room, db, task);
+    const found = configured.length === 0 && cwd ? await findTaskChecks(room, db, task, cwd, threadReceipt) : [];
     if (cwd === null) {
-      harnessSummary = "Not verified: the folder with the work of this task was not found, so its checks did not run.";
-    } else {
+      if (configured.length > 0) {
+        harnessSummary = "Not verified: the folder with the work of this task was not found, so its checks did not run.";
+      }
+    } else if (configured.length > 0 || found.length > 0) {
+      const commands = configured.length > 0 ? configured : found.map((check) => `${check.folder}> ${check.command}`);
       // Without Git nothing names the files themselves, so the submission and its folder stand for them.
-      checked = checkedWith((await readTreeId(cwd)) ?? `${key} ${cwd}`, configured);
+      checked = checkedWith((await readTreeId(cwd)) ?? `${key} ${cwd}`, commands);
       const stored = db.getTask(task.id)?.lastExecutionReceipt;
       if (stored && !opts?.fresh && db.getTaskReviewState(task.id).checked === checked) {
         harnessCommands = stored.commands.filter((c) => c.source === "harness");
         harnessPassed = stored.harnessPassed;
         harnessSummary = stored.harnessSummary;
+      } else if (found.length > 0) {
+        const passedBefore = threadReceipt.commands.filter((c) => c.exitCode === 0).map((c) => c.command);
+        const run = await runTaskChecks(db, found, { ...checkPlaceOf(db, task, cwd), passedBefore });
+        harnessCommands = run.results;
+        harnessPassed = run.passed;
+        harnessSummary = run.summary;
+        if (run.stopped) checked = null;
       } else {
         const run = await runProjectVerificationHarness(cwd, configured, { signal: reviewChecks.signal });
         harnessCommands = run.results;

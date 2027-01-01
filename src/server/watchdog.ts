@@ -56,7 +56,9 @@ import {
   autoResolveAutonomousInteractions,
   syncAllActivePendingInteractions,
 } from "./interaction-bridge";
+import { sendDayMessage } from "./day-message";
 import { sendHeldPhoneAlerts, sendPhonePushAlert } from "./phone-push";
+import { settleStandingWork } from "./standing-work";
 import { repeatStops } from "./project-stop";
 import { bringBackPutOff, tellManagersOfPutOff } from "./put-off";
 import { redactSensitiveText } from "./redaction";
@@ -660,6 +662,7 @@ export async function runWatchdogSweep(
         // A stuck project hears about its tasks on hold from the deadlock breaker.
         if (dl.action === "none") {
           await checkGmWaitingHoldsForProject(room, db, project.projectId, "Hourly reminder", { hourly: true, now });
+          await settleStandingWork(room, db, project.projectId, now);
         }
       } catch (err) {
         // After shutdown the DB is closed; this is expected, not a warning.
@@ -938,6 +941,7 @@ export async function runWatchdogSweep(
     room.log.warn(`Overnight mission lifecycle tick failed: ${String(err)}`),
   );
   bringBackPutOff(room, db, now);
+  sendDayMessage(room, db, now);
   // After the end of the night, so that its report is in the same message as everything else that waited.
   void sendHeldPhoneAlerts(room, db, now).catch(() => undefined);
   await tellManagersOfPutOff(room, db, now);

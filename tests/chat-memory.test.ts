@@ -798,6 +798,9 @@ describe("what GMs and agents hear and remember", () => {
         if (!hasProject) continue;
         expect(text, label).toContain("A locked or absent phone, tablet or TV never stops work");
         expect(text, label).toContain("Never touch or capture a phone while another app than yours is in front");
+        // He asked twice for an update on his phone and was told to open the app first.
+        expect(text, label).toContain("put an update of the app on his phone without a question, whatever is open");
+        expect(text, label).toContain("If he asked for it, open it too.");
         for (const rule of [PINNED, DO_NOT_BREAK, PREFERENCE]) expect(text, label).toContain(rule);
       }
       await harness.lifecycle.dispose();

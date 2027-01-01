@@ -13,6 +13,7 @@ import {
 import { ownerQueue } from "../shared/owner-queue";
 import { tasksInQuestion } from "../shared/owner-waits";
 import { sayInBoardLanguage } from "./board-language";
+import { lateLine } from "./day-message";
 import type { ExecutiveCenterDb } from "./db";
 import { fitToSchema } from "./fit-to-schema";
 import { runChecksAfterMerges } from "./merge-train";
@@ -313,7 +314,13 @@ export function announceMorningReport(
       : report.totalCompletedOvernight > 0
         ? say("أنهت فرقك عمل الليلة", "Your teams finished tonight's work")
         : say("لا يوجد عمل تستطيعه فرقك الليلة", "There is nothing your teams can do tonight");
-  const text = say(`المهام المنجزة: ${report.totalCompletedOvernight}.`, `Tasks done: ${report.totalCompletedOvernight}.`);
+  // His phone adds how much waits for him, so these are the three lines of an ordinary morning too.
+  const text = [
+    say(`المهام المنجزة: ${report.totalCompletedOvernight}.`, `Tasks done: ${report.totalCompletedOvernight}.`),
+    lateLine(db, report.generatedAt),
+  ]
+    .filter(Boolean)
+    .join("\n");
   db.logActivity({
     projectId: null,
     taskId: null,

@@ -62,6 +62,7 @@ export function ModelsSettings({
   const { lists, known } = useModelLists(false);
   const list = listOf(policy);
   const paused = list.filter((e) => e.enabled === false).length;
+  const hasOwnEffort = list.some((e) => e.reasoningEffort && e.reasoningEffort !== "auto");
   const left = providerHealth.find((p) => ["uncensored", "cloudroom-agent"].includes(p.providerId) && p.creditsLimit && p.creditsRemaining != null);
   const hasFree = list.length === 0 || known.size === 0 || list.some((e) => known.get(modelKey(e))?.isFreeUnlimited);
 
@@ -107,6 +108,24 @@ export function ModelsSettings({
           save={(on) => setEffort(on ? "full" : "auto")}
         />
       </Setting>
+      {policy.lighterEasyWork || hasOwnEffort ? (
+        <Setting at="easy">
+          <SwitchRow
+            title={placeName("easy", ar)}
+            note={
+              ar
+                ? arabic`العمل الصغير القليل الخطر يبدأ بجهد متوسط، فيوفّر من حصتك. إن أُعيد مرة، يكمل بأقوى نموذج وأعلى جهد.`
+                : "Small work with little risk starts at medium effort and saves quota. Sent back once, it goes on with the strongest model and full effort."
+            }
+            on={policy.lighterEasyWork}
+            save={(on) => change("easy", () => ({ lighterEasyWork: on }))}
+          />
+        </Setting>
+      ) : at === "easy" ? (
+        <p className="cc-owner-card-note" data-setting="easy">
+          {ar ? arabic`جهد كل عمل يناسب صعوبته الآن. يظهر هذا الخيار عندما تختار جهداً لنماذجك.` : "The effort already fits how hard the work is. This choice appears once you set an effort for your models."}
+        </p>
+      ) : null}
       <button type="button" className="cc-toggle-row" data-setting="list" onClick={() => onOpenList("")}>
         <span className="cc-answer-text">
           <span className="cc-answer-title">

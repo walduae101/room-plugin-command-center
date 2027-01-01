@@ -266,7 +266,8 @@ const WARNING_ADVICE: Record<LoopDetection["kind"], string> = {
     "If a step still runs, say what you wait for and look at its output. If it hangs, stop it and go on with a smaller step, or report the obstacle.",
 };
 
-const LESSONS: Record<LoopDetection["kind"], string> = {
+/** What the team learns each time. `team-rules.ts` knows these sentences. */
+export const LOOP_LESSONS: Record<LoopDetection["kind"], string> = {
   repeated_command_failure:
     "Stop retrying the same command unchanged; inspect the exact root error and fix prerequisites before re-running.",
   file_oscillation:
@@ -351,7 +352,7 @@ export async function handleLoopGuardIntervention(
       ownedPaths: task.ownedPaths ?? [],
       triggerKind: "loop_guard",
       antiPattern: detection.detail,
-      fixPattern: LESSONS[detection.kind],
+      fixPattern: LOOP_LESSONS[detection.kind],
     });
   };
 

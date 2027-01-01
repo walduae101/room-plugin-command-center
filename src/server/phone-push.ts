@@ -1,6 +1,7 @@
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { heldKey } from "../shared/held-action";
 import type { OwnerQueueItem } from "../shared/owner-queue";
+import { localDayKey } from "../shared/local-day";
 import { isBudgetPause, isMergeUnderWay, makeId, type PhonePushSettings } from "../shared/ui-model";
 import { sayInBoardLanguage } from "./board-language";
 import type { ExecutiveCenterDb } from "./db";
@@ -23,9 +24,9 @@ export type PhonePushCategory =
 export type PhonePushSubject = {
   /**
    * The id is the one of the escalation, decision, takeover session or pending interaction, the key of a card,
-   * or for news the one of the merge item, project or night.
+   * or for news the one of the merge item, project, night or day.
    */
-  kind: "question" | "decision" | "takeover" | "approval" | "card" | "merge" | "budget" | "report";
+  kind: "question" | "decision" | "takeover" | "approval" | "card" | "merge" | "budget" | "report" | "day";
   id: string;
 };
 
@@ -103,7 +104,7 @@ function storeHeldAlerts(db: ExecutiveCenterDb, alerts: HeldAlert[]): void {
 const subjectKey = ({ about }: HeldAlert): string => `${about.kind}:${about.id}`;
 
 /** News has no card. It has a place of its own on the first page. */
-const isNews = ({ kind }: PhonePushSubject): boolean => kind === "merge" || kind === "budget" || kind === "report";
+const isNews = ({ kind }: PhonePushSubject): boolean => kind === "merge" || kind === "budget" || kind === "report" || kind === "day";
 
 const CARD_KEYS: Partial<Record<PhonePushSubject["kind"], (id: string) => string>> = {
   question: heldKey.solution,
@@ -133,7 +134,7 @@ export const waitsForOwner = (
 ): boolean => isNews(about) || cardOf(about, waiting) !== undefined;
 
 /** The card or the news that a held alert is about, or null once he need not hear of it. */
-function openSubject(db: ExecutiveCenterDb, alert: HeldAlert, waiting: readonly OwnerQueueItem[]): string | null {
+function openSubject(db: ExecutiveCenterDb, alert: HeldAlert, waiting: readonly OwnerQueueItem[], now: number): string | null {
   const { kind, id } = alert.about;
   if (!isNews(alert.about)) return cardOf(alert.about, waiting)?.key ?? null;
   const open = (projectId: string) => (db.getProject(projectId)?.hidden ? null : subjectKey(alert));
@@ -150,6 +151,8 @@ function openSubject(db: ExecutiveCenterDb, alert: HeldAlert, waiting: readonly 
       const report = db.getMorningHandover();
       return report && !report.readAt && String(report.missionStartedAt) === id ? subjectKey(alert) : null;
     }
+    case "day":
+      return id === localDayKey(now) ? subjectKey(alert) : null;
     default:
       return null;
   }
@@ -187,12 +190,14 @@ export async function sendHeldPhoneAlerts(
     const open = new Map<string, HeldAlert>();
     for (const alert of held) {
       if (!settings.enabled || !wantsAlert(settings, alert.category)) continue;
-      const subject = openSubject(db, alert, waiting);
+      const subject = openSubject(db, alert, waiting, now);
       if (subject) open.set(subject, alert);
     }
     const cards = [...open.values()].filter((alert) => !isNews(alert.about));
     const news = [...open.values()].filter((alert) => isNews(alert.about));
-    const alerts = [...cards, ...news];
+    // His message of the day says itself how much waits for him.
+    const day = news.find((alert) => alert.about.kind === "day");
+    const alerts = day ? [day, ...news.filter((alert) => alert !== day)] : [...cards, ...news];
     const [first] = alerts;
     if (first) {
       const say = sayInBoardLanguage(db);
@@ -207,12 +212,14 @@ export async function sendHeldPhoneAlerts(
               threadId: first.threadId ?? db.getGmThreadId(),
               text: endsWithNumber ? `${first.text} ${number}.` : first.text,
             }
-          : {
-              category: first.category,
-              threadId: db.getGmThreadId() ?? first.threadId,
-              title: cards.length > 0 ? number : say(`أخبار من فرقك: ${total}`, `News from your teams: ${total}`),
-              text: listAlerts(alerts, total),
-            },
+          : day
+            ? { ...day, threadId: day.threadId ?? db.getGmThreadId(), text: [day.text, ...alerts.slice(1).map(({ title }) => title)].join("\n").slice(0, TEXT_MAX) }
+            : {
+                category: first.category,
+                threadId: db.getGmThreadId() ?? first.threadId,
+                title: cards.length > 0 ? number : say(`أخبار من فرقك: ${total}`, `News from your teams: ${total}`),
+                text: listAlerts(alerts, total),
+              },
         now,
       );
       if (!sent) {

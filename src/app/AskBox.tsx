@@ -318,7 +318,7 @@ export function AskBox({
       const nowSure = about.state === "unsure" && found?.arrived === true;
       if (nowSure) setForManager((own) => (own.trim().startsWith(words) ? own.trim().slice(words.length).trimStart() : own));
       if (about.state === "unsure" && (nowSure || last)) setManagerBusy(() => false);
-      const reply = found?.reply ? shortened(found.reply, 160) : about.reply;
+      const reply = found?.reply ? shortened(found.reply, 300) : about.reply;
       const goesOn = !found?.complete && (nowSure || !last);
       if (nowSure || !goesOn || reply !== about.reply) {
         setSent((was) =>

@@ -37,6 +37,8 @@ import { useStopWork } from "./stop-work";
 import { TeamRow } from "./TeamRow";
 import { agoText, countOf, isolated, Onward, shortened, ThinBar, useSettled, OwnDir } from "./ui";
 import { arabic } from "../shared/arabic";
+import { delayText, projectStages, stagesInWords, stagesPct, whatDelays } from "../shared/finish";
+import { upToHim } from "../shared/rests-for-him";
 
 const FIRST = 3;
 
@@ -420,8 +422,11 @@ function Status({
   const button = useRef<HTMLButtonElement>(null);
   const hadQuestion = useRef(false);
   const { verifiedPct, doneTasks, totalTasks } = computeProjectProgress(project.projectId, snapshot.tasks, snapshot.subtasks);
-  const pct = doneTasks < totalTasks ? Math.min(99, verifiedPct) : verifiedPct;
+  const stages = projectStages(snapshot, project.projectId);
+  const pct = stages ? stagesPct(stages) : doneTasks < totalTasks ? Math.min(99, verifiedPct) : verifiedPct;
   const complete = project.status === "completed";
+  const now = Date.now();
+  const delay = whatDelays(snapshot, project, upToHim(snapshot, queue), now);
   /** Nobody makes a plan for it. Whatever the reason was, he can ask for one. */
   const lacksPlan = totalTasks === 0 && !atWork && project.intakeStatus !== "studying" && project.ultimateGoal.trim() !== "";
 
@@ -512,14 +517,20 @@ function Status({
           <span aria-hidden="true">
             <ThinBar pct={pct} label={project.name} />
           </span>
+          {stages ? <p className="cc-project-stage">{stagesInWords(stages, ar)}</p> : null}
           <p className="cc-result-meta">
             <span>
               {ar
                 ? arabic`أُنجز ${doneTasks} من ${countOf(totalTasks, ar, { one: arabic`عمل واحد`, two: arabic`عملين`, few: arabic`أعمال`, many: arabic`عملاً`, hundred: arabic`عمل`, en: ["", ""] })}`
                 : `${doneTasks} of ${totalTasks} tasks finished`}
             </span>
-            <span>{pct}%</span>
+            {stages ? null : <span>{pct}%</span>}
           </p>
+          {delay ? (
+            <p className="cc-owner-card-note">
+              {ar ? arabic`ما يؤخر النهاية` : "What holds up the finish"}: {delayText(delay, now, ar)}.
+            </p>
+          ) : null}
         </div>
       ) : null}
     </div>

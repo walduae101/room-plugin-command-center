@@ -36,7 +36,7 @@ export type TaskReviewState = {
   /** Names the files and commands that the check result in the receipt belongs to. */
   checked: string | null;
   /** Which seat worked on which step with which model, newest first. */
-  workers: Array<Model & { step: number; seatId: string | null; effort: string }>;
+  workers: Array<Model & { step: number; seatId: string | null; effort: string; /** When it began; older entries do not know. */ at?: number }>;
   /** Where it waited before it went to the owner at `at`, only because he approves everything in this project. */
   handedOver: { at: number | null; from: Pick<TaskItem, "reviewLane" | "reviewLaneEnteredAt"> } | null;
   /**
@@ -150,6 +150,7 @@ export function recordChangeRequest(
   author: ChangeRequestAuthor,
   request: { summary: string; details: string },
 ): void {
+  db.recordModelVerdict(taskId, "revised");
   db.addEvidence({
     taskId,
     authorSeatId: CHANGE_REQUEST_SEATS[author],

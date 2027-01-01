@@ -9,6 +9,7 @@ import {
   detectHoldOrIncompleteEvidence,
   humanizeTechnicalText,
 } from "../src/shared/governance-policy";
+import { localDayKey } from "../src/shared/local-day";
 import { ExecutiveCenterDb } from "../src/server/db";
 import { evaluateTaskWithCritic } from "../src/server/critic";
 import {
@@ -650,6 +651,8 @@ describe("Executive Governance & Technical Shield (v5.3)", () => {
       criticSummary: "ما زال HOLD قائمًا مع فشل O، وتجاوز إداري بعد التثبيت.",
     }, "owner");
 
+    // From 8 in the morning the sweep also writes the message of the day, which goes out on the same channel.
+    db.setMeta("day_message_told", localDayKey(now));
     const { room, sent, published } = createTestRoom();
     const sweep = await runWatchdogSweep(room, db, { now });
     expect(sweep.autoResolvedReviews).toContain(passT.id);

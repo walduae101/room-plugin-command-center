@@ -1,14 +1,14 @@
-import { Fragment, useEffect, useId, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Markdown, experimental_Diff as DiffViewer, useRoomNavigate, useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import { toast } from "./toast";
 import type { rpcContract } from "../../server";
 import { cutAtWord } from "../shared/cut-text";
-import { FIELD_LIMITS, SHOWN } from "../shared/field-limits";
-import type { OwnerQueueItem } from "../shared/owner-queue";
+import { SHOWN } from "../shared/field-limits";
 import {
   SUBTASK_STATUS_LABELS_AR,
   SUBTASK_STATUS_LABELS_EN,
   computeTaskProgress,
+  areProjectChecks,
   describeCheckResult,
   humanizeTechnicalText,
   mergeStatusLabel,
@@ -25,16 +25,15 @@ import {
   type TaskItem,
 } from "../shared/ui-model";
 import { isHeldByOwner } from "../shared/governance-policy";
-import { boardAction, holdAct, isHeld, moveStep } from "./board-action";
+import { boardAction, isHeld, moveStep, savingAction } from "./board-action";
 import { SwitchRow } from "./Choice";
-import { isHisRequest } from "./his-wish";
+import { hasHandedOver } from "./his-wish";
 import { InteractiveLinkBoundary } from "./InteractiveThreadChat";
-import { useModelName } from "./model-settings";
-import { CHAT_NOT_OPENED, NOT_DONE, NOT_HANDED_OFF, NOT_SAVED, UNDO_FAILED, type OwnerText } from "./owner-errors";
-import { NamedField } from "./ProjectWindow";
+import { EFFORT, useModelName } from "./model-settings";
+import { CHAT_NOT_OPENED, NOT_DONE, NOT_HANDED_OFF } from "./owner-errors";
 import { startWaitText } from "./StartWait";
-import { applySnapshot } from "./store";
-import { Fold, isolated, useKept } from "./ui";
+import { Ways } from "./TaskOptions";
+import { Fold, ThreeLines, useKept } from "./ui";
 import { stepName } from "./work-steps";
 import { arabic } from "../shared/arabic";
 
@@ -224,7 +223,7 @@ const NOT_CHECKED = { commands: [], harnessPassed: null };
 /** The diary of one piece of work stays readable: the last news of it. */
 const DIARY_LINES = 20;
 
-/** What only a specialist needs about a piece of work. It stands in the one fold at the end of its details. */
+/** What the team wrote for itself, and what only a specialist needs. It stands in the last fold of the details. */
 export function TaskTechnical({
   task,
   project,
@@ -233,13 +232,7 @@ export function TaskTechnical({
   evidence,
   pipeline,
   board,
-  waitsFor,
-  answered,
-  startsAbove,
   locale,
-  onStart,
-  onSay,
-  onOpenChat,
 }: {
   task: TaskItem;
   project: ProjectProfile | null;
@@ -248,24 +241,14 @@ export function TaskTechnical({
   evidence: readonly EvidenceItem[];
   pipeline: PipelineTemplate | null;
   board: BoardSnapshot;
-  /** What he has a card or a question about in this work. */
-  waitsFor: readonly OwnerQueueItem["kind"][];
-  /** His answer to this work is on its way. */
-  answered: boolean;
-  /** The button that starts it stands under the details already. */
-  startsAbove: boolean;
   locale: BoardLocale;
-  onStart: (force: boolean) => void;
-  onSay: (open: "words" | "changes") => void;
-  onOpenChat?: (projectId: string, seatId: string) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useRoomNavigate();
   const ar = locale === "ar";
   const act = boardAction(ar);
+  const save = savingAction(rpc, ar);
   const now = Date.now();
-  const [own, setOwn] = useKept(`evidence for ${task.id}`, "");
-  const ownField = useId();
   const nameOf = useModelName();
   // Both can take minutes, and he may close this part meanwhile.
   const [checking, setChecking] = useKept(`checks for ${task.id}`, false);
@@ -278,169 +261,123 @@ export function TaskTechnical({
   const latestHandoff = task.handoffPackets?.at(-1) ?? null;
   const isAgents = task.ownerKind === "agent";
   const unfinished = task.stage !== "done";
-  /** The team has handed something over. Before that nothing can be approved or go into the project. */
-  const hasResult = !unfinished || task.stage === "review" || evidence.some((e) => !isHisRequest(e));
   const isInProject = !unfinished && (task.mergeStatus === "merged" || task.mergeStatus === "no_changes");
   const diary = board.activity.filter((entry) => entry.taskId === task.id).slice(0, DIARY_LINES);
-  const facts: readonly (readonly [string, string | null | undefined])[] = [
+  /** Whole texts of the team, mostly notes among agents. */
+  const texts: readonly (readonly [string, string | null | undefined])[] = [
     [ar ? arabic`الهدف كما كتبه الفريق` : "The goal as the team wrote it", task.targetOutcome.trim()],
     [ar ? arabic`لماذا لم يبدأ` : "Why it has not started", startWaitText(task, ar)],
-    [ar ? arabic`نتيجة الفحص` : "What the check found", task.criticSummary && humanizeTechnicalText(task.criticSummary, ar).plain],
     [
       ar ? arabic`سبب التوقف كما كتبه المدير` : "Why it stands still, as the manager wrote it",
       task.stage === "blocked" && !isHeldByOwner(task) && task.blockedReason.trim() ? humanizeTechnicalText(task.blockedReason, ar).plain : null,
     ],
+    [ar ? arabic`نتيجة الفحص` : "What the check found", task.criticSummary && humanizeTechnicalText(task.criticSummary, ar).plain],
     [ar ? arabic`آخر مشكلة` : "The last problem", unfinished && task.lastError ? humanizeTechnicalText(task.lastError, ar).plain : null],
+    [ar ? arabic`آخر ما سُلّم` : "Last handed over", latestHandoff && `${latestHandoff.stepName}: ${cutAtWord(latestHandoff.summary, SHOWN.summary)}`],
+  ];
+  const facts: readonly (readonly [string, string | null | undefined])[] = [
     [ar ? arabic`الوكيل` : "Agent", seat && ownName(seat.name, ar)],
     [ar ? arabic`النموذج` : "Model", seat?.model && nameOf({ providerId: seat.providerId ?? "", model: seat.model })],
-    [ar ? arabic`الجهد` : "Effort", seat?.reasoningLevel],
+    [ar ? arabic`الجهد` : "Effort", seat?.reasoningLevel && (EFFORT[seat.reasoningLevel]?.[locale] ?? seat.reasoningLevel)],
     [ar ? arabic`المجلد` : "Folder", project?.sourcePath],
     [ar ? arabic`فرع Git` : "Git branch", task.branchName],
     [ar ? arabic`الملفات المحجوزة له` : "Files kept for it", task.ownedPaths?.join(ar ? arabic`، ` : ", ")],
+    [ar ? arabic`مكانه من المشروع` : "Where it stands", task.mergeStatus && task.mergeStatus !== "none" ? mergeStatusLabel(task.mergeStatus, ar) : null],
   ];
-
-  const runAction = async <T extends { snapshot: BoardSnapshot }>(fn: () => Promise<T>, failed: OwnerText): Promise<T | null> => {
-    const res = await act(fn, { failed });
-    if (res) return res;
-    // After a lost answer the change may be saved all the same: the server's board tells.
-    void rpc
-      .call("getBoardSnapshot", null)
-      .then(({ snapshot }) => applySnapshot(snapshot))
-      .catch(() => undefined);
-    return null;
-  };
+  const hasChecks = (project?.verifyCommands ?? []).length > 0;
+  const receipt = task.lastExecutionReceipt ?? NOT_CHECKED;
   const saveWork = (change: { useSwarm?: boolean; swarmMaxAgents?: number }) =>
-    runAction(() => rpc.call("updateTask", { id: task.id, ...change }), NOT_DONE);
-
-  const asks = (...kinds: OwnerQueueItem["kind"][]) => waitsFor.some((kind) => kinds.includes(kind));
-  const ways: readonly (false | null | undefined | { label: string; disabled?: boolean; busy?: boolean; onClick: () => void })[] = [
-    isAgents && unfinished && hasResult && !answered && !asks("own_step") && {
-      label: asks("review") ? (ar ? arabic`اعتمد مع ملاحظة` : "Approve with a note") : ar ? arabic`اعتمده كما هو الآن` : "Approve it as it is now",
-      onClick: () => onSay("words"),
-    },
-    isAgents && unfinished && !asks("review") && !answered && {
-      label: ar ? arabic`اطلب تعديلاً` : "Ask for changes",
-      onClick: () => onSay("changes"),
-    },
-    isAgents && !startsAbove && task.stage === "blocked" && !asks("escalation", "blocked", "takeover") && {
-      label: ar ? arabic`جرّب مرة أخرى` : "Try again",
-      onClick: () => onStart(true),
-    },
-    isAgents && !startsAbove && task.stage === "backlog" && !asks("put_off") && {
-      label: ar ? arabic`ابدأه متى أمكن` : "Start it as soon as it can",
-      onClick: () => onStart(false),
-    },
-    !isAgents && unfinished && !asks("own_step") && {
-      label: ar ? arabic`سلّمه للفريق` : "Give it to the team",
-      disabled: isHeld(board, "hand_over", task.id),
-      onClick: () => void holdAct(rpc, { kind: "hand_over", id: task.id }, ar, NOT_HANDED_OFF),
-    },
-    !unfinished && task.approvalSource === "auto_critic" && {
-      label: ar ? arabic`تراجع عن الاعتماد الآلي` : "Take back the automatic approval",
-      onClick: () =>
-        void runAction(() => rpc.call("reopenAutoApprovedTask", { taskId: task.id }), UNDO_FAILED),
-    },
-    task.activeThreadId !== null && {
-      label: ar ? arabic`افتح محادثة هذا العمل` : "Open the chat of this work",
-      onClick: () => navigate.toThread(task.activeThreadId!, { split: true }),
-    },
-    seat && onOpenChat && {
-      label: ar ? arabic`تحدّث مع ${isolated(ownName(seat.name, ar))}` : `Talk to ${isolated(seat.name)}`,
-      onClick: () => onOpenChat(task.projectId, seat.id),
-    },
-    task.activeThreadId !== null && {
-      label: ar ? arabic`أرِني متصفّح هذا العمل` : "Show me the browser of this work",
-      onClick: () =>
-        void act(() => rpc.call("revealOrReleaseTaskBrowser", { taskId: task.id }), { failed: CHAT_NOT_OPENED }).then((res) => {
-          if (res?.threadId) navigate.toThread(res.threadId, { split: true });
-        }),
-    },
-    task.activeThreadId !== null && {
-      label:
-        task.threadVisibility === "hidden"
-          ? ar ? arabic`أظهر محادثته في القائمة` : "Show its chat in the sidebar"
-          : ar ? arabic`أخفِ محادثته من القائمة` : "Hide its chat from the sidebar",
-      onClick: () =>
-        void runAction(
-          () =>
-            rpc.call("toggleTaskThreadVisibility", {
-              taskId: task.id,
-              visibility: task.threadVisibility === "hidden" ? "visible" : "hidden",
-            }),
-          NOT_DONE,
-        ),
-    },
-    hasResult && !isInProject && Boolean(task.branchName || task.environmentId) && {
-      label: adding ? (ar ? arabic`يُضاف إلى المشروع…` : "Going into the project…") : ar ? arabic`أضفه إلى المشروع الآن` : "Add it to the project now",
-      busy: adding,
-      onClick: () => {
-        setAdding(() => true);
-        void act(() => rpc.call("triggerTaskMergeNow", { taskId: task.id })).then((res) => {
-          setAdding(() => false);
-          if (res?.status === "skipped") {
-            toast.warning(ar ? arabic`ليس لهذا العمل نسخة منفصلة لتُضاف.` : "This work has no copy of its own to add.");
-          }
-        });
-      },
-    },
-    {
-      label: checking ? (ar ? arabic`تعمل الفحوص…` : "The checks are running…") : ar ? arabic`شغّل فحوص المشروع الآن` : "Run the project's checks now",
-      busy: checking,
-      onClick: () => {
-        setChecking(() => true);
-        void act(() => rpc.call("runTaskVerificationNow", { taskId: task.id })).then(() => setChecking(() => false));
-      },
-    },
-  ];
+    save(() => rpc.call("updateTask", { id: task.id, ...change }), NOT_DONE);
 
   return (
     <>
       <p className="cc-item-notes">
-        {ar ? arabic`التقدم` : "Progress"} <span className="cc-ltr-num">{prog.activePct}%</span>
-        {currentStep ? (
-          <>
-            {ar ? arabic`، الخطوة ` : ", step "}
-            <span className="cc-ltr-num">
-              {task.currentStepIndex + 1}/{pipeline?.steps.length ?? 1}
-            </span>{" "}
-            {isGmReview && currentStep.gate === "owner" ? (ar ? arabic`مراجعة المدير` : "The manager reviews it") : stepName(currentStep, ar)}
-          </>
-        ) : null}
+        {ar ? arabic`كتب الفريق هذا الجزء لنفسه، ولا تحتاج إليه لتتابع العمل.` : "The team wrote this part for itself. You do not need it to follow the work."}
       </p>
-      {facts.map(([label, value]) =>
-        value ? (
-          <Line key={label} label={label}>
-            {value}
-          </Line>
+      {texts.map(([label, text]) =>
+        text ? (
+          <section key={label} className="cc-ev-block" aria-label={label}>
+            <span className="cc-form-label">{label}</span>
+            <ThreeLines text={text} locale={locale} />
+          </section>
         ) : null,
       )}
-      {latestHandoff ? (
+      <section className="cc-ev-block" aria-label={ar ? arabic`من يعمل عليه وأين` : "Who works on it and where"}>
+        <span className="cc-form-label">{ar ? arabic`من يعمل عليه وأين` : "Who works on it and where"}</span>
         <p className="cc-item-notes">
-          {ar ? arabic`آخر ما سُلّم` : "Last handed over"} (<bdi>{latestHandoff.stepName}</bdi>): <bdi>{cutAtWord(latestHandoff.summary, SHOWN.summary)}</bdi>
+          {ar ? arabic`التقدم` : "Progress"} <span className="cc-ltr-num">{prog.activePct}%</span>
+          {currentStep ? (
+            <>
+              {ar ? arabic`، الخطوة ` : ", step "}
+              <span className="cc-ltr-num">
+                {task.currentStepIndex + 1}/{pipeline?.steps.length ?? 1}
+              </span>{" "}
+              {currentStep.gate !== "owner" || (task.stage === "review" && !isGmReview)
+                ? stepName(currentStep, ar)
+                : isGmReview
+                  ? ar ? arabic`مراجعة المدير` : "The manager reviews it"
+                  : ar ? arabic`الاعتماد` : "The approval"}
+            </>
+          ) : null}
         </p>
-      ) : null}
-      <p className="cc-item-notes" role="status">
-        {describeCheckResult(task.lastExecutionReceipt ?? NOT_CHECKED, (project?.verifyCommands ?? []).length > 0, ar)}
-      </p>
-      {task.mergeStatus && task.mergeStatus !== "none" ? (
-        <Line label={ar ? arabic`مكانه من المشروع` : "Where it stands"}>{mergeStatusLabel(task.mergeStatus, ar)}</Line>
-      ) : null}
-      <div className="cc-other-ways">
-        {ways.map((way, i) =>
-          way ? (
-            <button
-              key={i}
-              type="button"
-              className="cc-other-btn"
-              disabled={way.disabled}
-              aria-busy={way.busy}
-              onClick={() => way.busy || way.onClick()}
-            >
-              {way.label}
-            </button>
+        {facts.map(([label, value]) =>
+          value ? (
+            <Line key={label} label={label}>
+              {value}
+            </Line>
           ) : null,
         )}
-      </div>
+        <p className="cc-item-notes" role="status">
+          {describeCheckResult(receipt, areProjectChecks(receipt, project?.verifyCommands ?? []), ar)}
+        </p>
+      </section>
+      <Ways
+        ways={[
+          task.activeThreadId !== null && {
+            label: ar ? arabic`أرِني متصفّح هذا العمل` : "Show me the browser of this work",
+            onClick: () =>
+              void act(() => rpc.call("revealOrReleaseTaskBrowser", { taskId: task.id }), { failed: CHAT_NOT_OPENED }).then((res) => {
+                if (res?.threadId) navigate.toThread(res.threadId, { split: true });
+              }),
+          },
+          task.activeThreadId !== null && {
+            label:
+              task.threadVisibility === "hidden"
+                ? ar ? arabic`أظهر محادثته في القائمة` : "Show its chat in the sidebar"
+                : ar ? arabic`أخفِ محادثته من القائمة` : "Hide its chat from the sidebar",
+            onClick: () =>
+              void save(
+                () =>
+                  rpc.call("toggleTaskThreadVisibility", {
+                    taskId: task.id,
+                    visibility: task.threadVisibility === "hidden" ? "visible" : "hidden",
+                  }),
+                NOT_DONE,
+              ),
+          },
+          hasHandedOver(task, evidence) && !isInProject && Boolean(task.branchName || task.environmentId) && {
+            label: adding ? (ar ? arabic`يُضاف إلى المشروع…` : "Going into the project…") : ar ? arabic`أضفه إلى المشروع الآن` : "Add it to the project now",
+            busy: adding,
+            onClick: () => {
+              setAdding(() => true);
+              void act(() => rpc.call("triggerTaskMergeNow", { taskId: task.id })).then((res) => {
+                setAdding(() => false);
+                if (res?.status === "skipped") {
+                  toast.warning(ar ? arabic`ليس لهذا العمل نسخة منفصلة لتُضاف.` : "This work has no copy of its own to add.");
+                }
+              });
+            },
+          },
+          hasChecks && {
+            label: checking ? (ar ? arabic`تعمل الفحوص…` : "The checks are running…") : ar ? arabic`شغّل فحوص المشروع الآن` : "Run the project's checks now",
+            busy: checking,
+            onClick: () => {
+              setChecking(() => true);
+              void act(() => rpc.call("runTaskVerificationNow", { taskId: task.id })).then(() => setChecking(() => false));
+            },
+          },
+        ]}
+      />
       {isAgents && unfinished ? (
         <div className="cc-answers">
           <SwitchRow
@@ -497,7 +434,7 @@ export function TaskTechnical({
                     type="button"
                     className="cc-other-btn"
                     aria-label={ar ? arabic`سلّم للفريق: ${sub.title}` : `Give to the team: ${sub.title}`}
-                    onClick={() => void runAction(() => rpc.call("handoffSubtaskToAgent", { subtaskId: sub.id }), NOT_HANDED_OFF)}
+                    onClick={() => void save(() => rpc.call("handoffSubtaskToAgent", { subtaskId: sub.id }), NOT_HANDED_OFF)}
                   >
                     {ar ? arabic`سلّم للفريق` : "Give to the team"}
                   </button>
@@ -507,31 +444,6 @@ export function TaskTechnical({
           </div>
         </section>
       ) : null}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          const summary = own.trim();
-          if (!summary) return;
-          void runAction(() => rpc.call("submitEvidence", { taskId: task.id, summary }), NOT_SAVED).then((saved) => {
-            if (saved) setOwn(() => "");
-          });
-        }}
-      >
-        <NamedField
-          id={ownField}
-          label={ar ? arabic`أضف ما رأيته بنفسك` : "Add what you found yourself"}
-          placeholder={ar ? arabic`مثلاً: جرّبته ويعمل` : "Like: it works"}
-          max={FIELD_LIMITS.evidenceSummary}
-          value={own}
-          locale={locale}
-          onChange={(text) => setOwn(() => text)}
-          beside={
-            <button type="submit" className="cc-other-btn">
-              {ar ? arabic`أضف` : "Add"}
-            </button>
-          }
-        />
-      </form>
       {evidence.length > 0 ? (
         <Fold label={ar ? arabic`كل ما كُتب عن هذا العمل (${evidence.length})` : `Everything written about this work (${evidence.length})`}>
           {evidence.map((ev) => (

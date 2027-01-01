@@ -200,6 +200,7 @@ it("handing a task to an agent does not claim that the agent has started", async
   applySnapshot({ ...snapshot, tasks: [his] });
   const { pressed, rpc } = holding();
   const view = panel(his, "en", rpc);
+  fireEvent.click(view.getByRole("button", { name: "More options" }));
   fireEvent.click(view.getByRole("button", { name: "Give it to the team" }));
   await settle();
   expect(pressed).toEqual([{ kind: "hand_over", id: task.id }]);

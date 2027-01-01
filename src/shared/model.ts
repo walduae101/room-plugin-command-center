@@ -31,6 +31,7 @@ import {
   EVIDENCE_KINDS,
   HAT_KINDS,
   INTAKE_STATUSES,
+  LESSON_RULE_KINDS,
   LESSON_TRIGGER_KINDS,
   MERGE_POLICIES,
   MERGE_QUEUE_STATUSES,
@@ -119,6 +120,7 @@ import {
 } from "./generative-ui-model";
 import { PRESSED_SETTINGS } from "./common-choice";
 import { wholeEntries } from "./cut-text";
+import { answerRule } from "./plain-answer";
 import { AGENT_LIMITS, FIELD_LIMITS } from "./field-limits";
 import { HELD_ACTION_KINDS, HELD_ACTION_STATES } from "./held-action";
 import { MOST_ORDER_WORK } from "./owner-order";
@@ -694,6 +696,7 @@ export const smartHarnessPolicySchema = z
     allowSmartRerankWithinPlan: z
       .boolean()
       .default(DEFAULT_SMART_HARNESS_POLICY.allowSmartRerankWithinPlan),
+    lighterEasyWork: z.boolean().default(DEFAULT_SMART_HARNESS_POLICY.lighterEasyWork),
     modelOrder: z.enum(MODEL_ORDERS).default(DEFAULT_SMART_HARNESS_POLICY.modelOrder),
     ownOrder: z.array(z.string().max(MODEL_KEY_MAX)).max(60).default([]),
     uncensoredModelPlan: z
@@ -1035,6 +1038,7 @@ export const projectLessonSchema = z
     projectId: z.string().min(1).max(160),
     scopePaths: z.array(z.string().max(300)).max(20).default([]),
     triggerKind: z.enum(LESSON_TRIGGER_KINDS).default("manual"),
+    rule: z.enum(LESSON_RULE_KINDS).optional(),
     antiPattern: z.string().min(1).max(320),
     fixPattern: z.string().min(1).max(320),
     hitCount: z.number().int().min(1).default(1),
@@ -1118,6 +1122,8 @@ export const taskItemSchema = z
     milestoneId: z.string().max(120).nullable().default(null),
     title: z.string().min(1).max(200),
     ownerTitle: z.string().max(120).optional(),
+    ownerAbout: z.string().max(300).optional(),
+    ownerWait: z.string().max(200).optional(),
     targetOutcome: z.string().max(FIELD_LIMITS.taskTarget).default(""),
     description: z.string().max(4000).default(""),
     assignedSeatId: z.string().max(120).nullable().default(null),
@@ -1357,6 +1363,14 @@ export const projectMemorySchema = z
     usedAi: z.boolean(),
     safetyStore: z.enum(SAFETY_STORES).optional(),
     safetyProblem: z.enum(SAFETY_PROBLEMS).optional(),
+    safetyGaps: z
+      .object({
+        folders: z.array(z.string().max(1000)).max(100),
+        noRoom: z.number().int().min(0),
+        tooLarge: z.number().int().min(0),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -1765,6 +1779,11 @@ export const boardSnapshotSchema = z
     morningHandover: morningHandoverReportSchema.nullable().optional(),
     costSummary: costSummarySchema.optional(),
     costSummaryByProject: z.record(z.string(), costSummarySchema).optional(),
+    qualityDays: z
+      .array(z.object({ day: z.string().max(10), done: z.number().int().min(0), firstAttempt: z.number().int().min(0), questions: z.number().int().min(0) }).strict())
+      .max(31)
+      .optional(),
+    boardCopyAt: z.number().int().min(0).optional(),
     tasteProfile: z.array(tastePreferenceSchema).default([]),
     providerHealth: z.array(providerHealthSchema).default([]),
     smartHarnessPolicy: smartHarnessPolicySchema.optional(),
@@ -1860,7 +1879,7 @@ export const PACE_RULE =
 
 /** Projects bring rules from earlier ways of work along. One made 16 of 21 agent steps go into rows of its registers. */
 export const BOARD_RECORD_RULE =
-  "Executive Center, called Command Center before, is the record of who works on what: chats, seats, file paths, messages, reports and decisions. Where the project's own files ask each chat to register itself, read status boards, reserve locks, names or voices, or log into inbox files, skip that and never wait for such a line. Their rules on code, design, safety and the owner's decisions stay in force.";
+  "Executive Center, called Command Center before, is the record of who works on what. Where the project's own files ask a chat to register, read status boards, reserve locks, names or voices, or log into inbox files, skip that and never wait for it. Their rules on code, design, safety and the owner's decisions stay in force.";
 
 /** The owner's rules and preferences, always whole, for texts without a length limit. */
 export function formatOwnerRulesForPrompt(memory: ProjectMemory | null | undefined): string {
@@ -2060,7 +2079,8 @@ export function formatGmInstructions(
     capabilityDigest?.trim() ? capabilityDigest.trim() : "",
     scopedProjectId
       ? ""
-      : "Portfolio coaching mandate: Cover ALL projects (active, completed 100%, paused, goalless), never one alone. Encourage the owner, suggest practical next goals (hq_read_project_history / hq_portfolio_overview show a repo), and help imagine what each project and the portfolio could become next (V2, synergies, focus/merge/archive). Answer warmly in plain Arabic (or owner's locale) with Western digits 0-9. New work you recommend to him goes into hq_propose_orders, not into a list of choices.",
+      : "Portfolio coaching mandate: Cover ALL projects (active, completed 100%, paused, goalless), never one alone. Encourage him and suggest practical next goals (hq_read_project_history / hq_portfolio_overview show a repo): V2, synergies, focus, merge, archive. Answer warmly, with Western digits 0-9. New work you recommend to him goes into hq_propose_orders, not into a list of choices.",
+    answerRule(snapshot.locale === "ar"),
     WHO_DECIDES_RULE,
     PACE_RULE,
     "Brownfield rule: NEVER overwrite achieved features or contradict the owner's earlier wishes. Call hq_read_project_history for deeper context.",
@@ -2102,16 +2122,15 @@ function formatLatestHandoffCompact(
   return text;
 }
 
-function formatLessonsCompact(
-  lessons: readonly ProjectLesson[] | undefined,
-  maxChars = 540,
-): string {
-  if (!lessons || lessons.length === 0) return "";
-  const lines = lessons.slice(0, 5).map(
-    (l) => `- Avoid: ${cleanLine(l.antiPattern, 90)} -> Do: ${cleanLine(l.fixPattern, 110)}`,
-  );
-  const text = `Project Playbook:\n${lines.join("\n")}`;
-  return text.length > maxChars ? `${text.slice(0, maxChars - 3)}...` : text;
+/** The first of the lessons, as many as have room whole: half a rule can say the opposite. */
+export function formatLessons(title: string, lessons: readonly ProjectLesson[] | undefined, maxChars: number): string {
+  let text = title;
+  for (const l of (lessons ?? []).slice(0, 5)) {
+    const line = l.rule ? `\n- ${l.fixPattern}` : `\n- Avoid: ${cleanLine(l.antiPattern, 90)} -> Do: ${cleanLine(l.fixPattern, 110)}`;
+    if (text.length + line.length > maxChars) break;
+    text += line;
+  }
+  return text === title ? "" : text;
 }
 
 export function formatWorkerInstructions(
@@ -2126,7 +2145,7 @@ export function formatWorkerInstructions(
   const memory = (snapshot.projectMemories ?? []).find((m) => m.projectId === task.projectId) ?? null;
   const memoryLine = formatProjectMemoryCompact(memory, 900);
   const handoffLine = formatLatestHandoffCompact(task.handoffPackets, 420);
-  const playbookLine = formatLessonsCompact(lessons, 480);
+  const playbookLine = formatLessons("Project Playbook:", lessons, 480);
   const subs = snapshot.subtasks
     .filter((s) => s.taskId === task.id)
     .sort((a, b) => a.orderIndex - b.orderIndex)
@@ -2180,11 +2199,12 @@ export function formatProjectGmInstructions(
   const rules = [
     `You are the L1 Project GM${project ? ` for "${cleanLine(project.name, 50)}" (${project.projectId})` : ""} in Cloudroom Executive Center.`,
     capabilityDigest?.trim() ? capabilityDigest.trim() : "",
-    `${WHO_DECIDES_RULE} He is no specialist and has not followed the work: ask in everyday words what he gets or risks, without names of tasks, files, tests or tools, and put the background into \`details\`. Never set ownerKind='human' for AI-doable steps. New work you recommend to him in this chat goes into hq_propose_orders, not into a list of choices.`,
+    answerRule(snapshot.locale === "ar"),
+    `${WHO_DECIDES_RULE} Ask in the same words what he gets or risks; background goes into \`details\`. Never set ownerKind='human' for AI-doable steps. New work you recommend to him goes into hq_propose_orders, not into a list.`,
     PACE_RULE,
-    "Brownfield rule: NEVER rewrite, delete, or overwrite already-achieved features or contradict prior chat preferences. Call hq_read_project_history when deeper context is needed.",
+    "Brownfield rule: NEVER rewrite, delete, or overwrite achieved features or contradict his earlier wishes. hq_read_project_history tells more.",
     OWNER_AUTHORITY_RULE,
-    "Solve the obstacles of your agents yourself (hq_resolve_escalation: steer, redispatch or defer_backlog). What you tried and could not solve goes to the Executive GM (hq_escalate_to_executive), never straight to the owner.",
+    "Solve your agents' obstacles yourself (hq_resolve_escalation: steer, redispatch or defer_backlog). What you tried and could not solve goes to the Executive GM (hq_escalate_to_executive), never straight to the owner.",
     "Your folder is only for reading: changes go to an agent as a task.",
     BOARD_RECORD_RULE,
     ownerDirectivesDigest?.trim() ? ownerDirectivesDigest.trim() : "",

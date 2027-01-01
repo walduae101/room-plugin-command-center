@@ -56,3 +56,12 @@ export function isFullEffort(effort: string, supportedEfforts: readonly string[]
   // The list of a provider can be behind: what he has set above it is not lowered.
   return full === null || EFFORT_ORDER.indexOf(effort) >= EFFORT_ORDER.indexOf(full) || effort in EFFORT_STAND_IN;
 }
+
+/** False when one of them is no effort with a known strength, such as "auto". */
+export function isWeakerEffort(a: string | null | undefined, b: string | null | undefined): boolean {
+  const strength = (effort: string | null | undefined) => {
+    const name = (effort ?? "").toLowerCase().trim();
+    return EFFORT_ORDER.indexOf(EFFORT_STAND_IN[name] ?? name);
+  };
+  return strength(a) !== -1 && strength(b) !== -1 && strength(a) < strength(b);
+}

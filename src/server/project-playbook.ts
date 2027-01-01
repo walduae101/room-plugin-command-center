@@ -1,3 +1,4 @@
+import { formatLessons } from "../shared/model";
 import type { LessonTriggerKind, ProjectLesson } from "../shared/ui-model";
 import type { ExecutiveCenterDb } from "./db";
 import { redactSensitiveText } from "./project-memory";
@@ -35,14 +36,8 @@ export function captureLessonFromFailure(
   }
 }
 
-export function formatLessonsForPrompt(
-  lessons: readonly ProjectLesson[],
-  maxChars = 600,
-): string {
-  if (lessons.length === 0) return "";
-  const lines = lessons.slice(0, 5).map(
-    (l) => `- Avoid: ${l.antiPattern.slice(0, 100)} -> Fix: ${l.fixPattern.slice(0, 120)}`,
-  );
-  const text = `## Project Playbook (Avoid Repeating Past Mistakes)\n${lines.join("\n")}`;
-  return text.length > maxChars ? `${text.slice(0, maxChars - 3)}...` : text;
-}
+/** So much room the lessons have in the prompt of a step. */
+const PROMPT_CHARS = 980;
+
+export const formatLessonsForPrompt = (lessons: readonly ProjectLesson[]): string =>
+  formatLessons("## Project Playbook (Avoid Repeating Past Mistakes): help for your work, no further condition of this task and no case to check", lessons, PROMPT_CHARS);

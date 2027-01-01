@@ -10,6 +10,7 @@ import { keptState } from "../src/app/ui";
 import { ExecutiveCenterDb } from "../src/server/db";
 import { ownerHoldReason } from "../src/server/orchestrator";
 import { isolated } from "../src/shared/isolated";
+import { managersReason, PUT_OFF_BY_MANAGER } from "../src/shared/ui-model";
 import type { ApprovalPackage, EvidenceAttachment, TaskItem } from "../src/shared/ui-model";
 
 type Rpc = Record<string, (input: never) => unknown>;
@@ -50,6 +51,9 @@ const packageOf = (taskId: string): { package: ApprovalPackage } => ({
   },
 });
 
+const technicalPart = (container: HTMLElement) =>
+  [...container.querySelectorAll<HTMLElement>(".cc-ev-pkg > .cc-fold")].find((fold) => /^(Technical details|التفاصيل التقنية)/.test(fold.textContent!));
+
 async function open(taskId: string | null, { locale = "en" as "ar" | "en", ...handlers }: { locale?: "ar" | "en" } & Rpc = {} as never, chats: object[] = []) {
   db.setLocale(locale);
   const calls: [string, unknown][] = [];
@@ -84,8 +88,9 @@ async function open(taskId: string | null, { locale = "en" as "ar" | "en", ...ha
       act(() => applySnapshot(db.getSnapshot()));
       await settle();
     },
+    technical: () => technicalPart(view.container),
     /** What he reads without opening the technical details. */
-    outside: () => view.container.textContent!.replace(view.container.querySelector(".cc-ev-pkg > .cc-fold")?.textContent ?? "\0", ""),
+    outside: () => view.container.textContent!.replace(technicalPart(view.container)?.textContent ?? "\0", ""),
   };
 }
 
@@ -489,13 +494,13 @@ describe("work that has not started or stands still", () => {
     expect(lines.map(([text]) => text)).toContain(`${goalWords}${isolated(goal)}`);
   });
 
-  it("asks once more also when he starts one of them from the technical details, and Back leads out of it", async () => {
+  it("asks once more also when he starts one of them from the other options, and Back leads out of it", async () => {
     const id = work({ stage: "blocked", blockedKind: "gm_recovering" } as Partial<TaskItem>, "Publish the app on Google Play");
     db.updateProjectProfile({ projectId: "proj_atlas", autonomyMode: "full_autonomous" });
     const page = await open(id, { dispatchTask: () => ({ snapshot: db.getSnapshot() }) } as never);
     const dispatched = () => page.calls.some(([method]) => method === "dispatchTask");
     expect(page.offers()).toEqual([]);
-    await page.press("Technical details");
+    await page.press("More options");
     await page.press("Try again");
     expect(dispatched()).toBe(false);
     expect(page.view.getByRole("group", { name: "Confirm" }).textContent).toContain("Publish the app on Google Play");
@@ -660,13 +665,13 @@ describe("finished work", () => {
     expect(page.outside()).not.toContain(order);
   });
 
-  it("an automatic approval is taken back in the technical details", async () => {
+  it("an automatic approval is taken back in the other options", async () => {
     const id = work({ stage: "done", approvalSource: "auto_critic" } as Partial<TaskItem>);
     const page = await open(id, {
       reopenAutoApprovedTask: () => (db.updateTask(id, { stage: "review", reviewLane: "owner", approvalSource: "none" }, "owner"), { snapshot: db.getSnapshot() }),
     } as never);
     expect(page.view.queryByRole("button", { name: "Take back the automatic approval" })).toBeNull();
-    await page.press("Technical details");
+    await page.press("More options");
     await page.press("Take back the automatic approval");
     expect(page.calls).toContainEqual(["reopenAutoApprovedTask", { taskId: id }]);
     expect(page.state()).toBe("Waits for you");
@@ -681,10 +686,10 @@ describe("the technical details", () => {
     const page = await open(id, {
       getLiveDeskSnapshot: () => ({ activeSwarms: [{ taskId: id, descendants: [{ threadId: "thr_9", title: "Reads the map" }] }] }),
     } as never);
-    const said = ["Agent: Ada", "Model: GPT-6", "Effort: high", "Git branch: room/map-tabs"];
+    const said = ["Agent: Ada", "Model: GPT-6", "Effort: High effort", "Git branch: room/map-tabs"];
     for (const text of said) expect(page.view.container.textContent).not.toContain(text);
     await page.press("Technical details");
-    const fold = page.view.container.querySelector(".cc-ev-pkg > .cc-fold")!;
+    const fold = page.technical()!;
     for (const text of said) {
       expect(fold.textContent).toContain(text);
       expect(page.outside()).not.toContain(text);
@@ -698,7 +703,75 @@ describe("the technical details", () => {
   });
 });
 
-describe("what he can do in the technical details", () => {
+describe("work that rests tells what it is for, what it waits for and whether he has to do something", () => {
+  const NOON = new Date(2026, 11, 30, 12).getTime();
+  const TOMORROW = new Date(2026, 11, 31, 16, 45).getTime();
+  const REASON = "No approved report in the last reading.";
+  const putOff = (id: string, reason: string) =>
+    db.setTaskStartWait(id, { code: "held", ar: `${PUT_OFF_BY_MANAGER.ar}${reason}`, en: `${PUT_OFF_BY_MANAGER.en}${reason}`, taskIds: [], retryAt: TOMORROW, asked: false });
+  const held = (reason = REASON) => {
+    const id = work({ stage: "backlog", targetOutcome: "RLS on report_moderators" }, "T9 · Hide the helper");
+    putOff(id, reason);
+    return id;
+  };
+  const calm = (page: Awaited<ReturnType<typeof open>>) => page.view.container.querySelector(".cc-work-when")?.textContent;
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"], now: NOON }));
+
+  it.each([
+    ["en", "People see no name of the helper.", "the first real report", "Waits for the first real report", "On hold", "The manager looks at it again tomorrow at 04:45 PM. You need not do anything now.", "It does not wait for what stands above"],
+    ["ar", "لا يرى الناس اسم المشرف.", "أول بلاغ حقيقي", "ينتظر أول بلاغ حقيقي", "مؤجّل", "ينظر فيه المدير من جديد غداً في 04:45 م. لا يلزمك شيء الآن.", "يبدأ دون أن ينتظر ما ذُكر أعلاه"],
+  ] as const)("put off by its manager, with words for him (%s)", async (locale, about, wait, lead, state, says, note) => {
+    db.setLocale(locale);
+    const id = held();
+    db.setOwnerAbout(id, about);
+    db.setOwnerWait(id, managersReason(db.getTask(id)!), wait);
+    const page = await open(id, { locale } as never);
+    expect(page.state()).toBe(state);
+    expect(page.view.container.querySelector(".cc-work-text")!.textContent).toBe(about);
+    expect(page.lead()).toBe(lead);
+    expect(calm(page)).toBe(says);
+    expect(page.view.container.querySelector(".cc-review-foot")!.textContent).toContain(note);
+    expect(page.outside()).not.toMatch(/RLS|report_moderators|approved report/);
+    // Another reason: the words about the old one are gone.
+    putOff(id, "Something else");
+    await page.news();
+    expect(page.lead()).not.toContain(wait);
+  });
+
+  it("without words for him it names the time once, and still says that nothing is asked of him", async () => {
+    const page = await open(held());
+    expect(page.lead()).toContain("tomorrow at 04:45 PM");
+    expect(calm(page)).toBe("You need not do anything now.");
+  });
+
+  it("does not calm him when the manager or the work before it needs him", async () => {
+    const named = await open(held("The owner has to send the pictures first."));
+    expect(calm(named)).toBeUndefined();
+    close();
+    const asked = held();
+    db.setTaskStartWait(asked, { code: "held", ar: "تنتظر جوابك", en: "Waits for your answer", taskIds: [], retryAt: null, asked: true, questionId: "dec_1" });
+    expect(calm(await open(asked))).toBeUndefined();
+    close();
+    db.updateProjectProfile({ projectId: "proj_atlas", autonomyMode: "supervised" });
+    const first = work({ stage: "doing" }, "Draw the first map");
+    const after = work({ stage: "backlog" }, "Show the first map");
+    db.setTaskDependencies(after, [first]);
+    expect(calm(await open(after))).toBeUndefined();
+    close();
+    db.updateProjectProfile({ projectId: "proj_atlas", autonomyMode: "autopilot_gated" });
+    const his = work({ stage: "review", proof: "The map has three pages now." }, "Draw the map");
+    const next = work({ stage: "backlog" }, "Show the way");
+    db.setTaskDependencies(next, [his]);
+    const waiting = await open(next);
+    expect(waiting.lead()).toContain("Draw the map");
+    expect(calm(waiting)).toBeUndefined();
+    close();
+    db.updateTask(his, { stage: "doing" }, "owner");
+    expect(calm(await open(next))).toBe("It starts by itself after that. You need not do anything now.");
+  });
+});
+
+describe("what else he can do", () => {
   const ways = (view: { container: HTMLElement }) => [...view.container.querySelectorAll(".cc-other-ways > button")].map((b) => b.textContent);
 
   it.each([
@@ -709,10 +782,43 @@ describe("what he can do in the technical details", () => {
   ] as const)("offers to approve work and to add it to the project only when there is something: work %s", async (_, rest, proof, offered) => {
     const id = work({ ...rest, proof } as never);
     const page = await open(id);
-    await page.press("Technical details");
+    await page.press("More options");
     expect(ways(page.view).includes("Approve it as it is now")).toBe(offered);
-    expect(ways(page.view).includes("Add it to the project now")).toBe(offered);
     expect(ways(page.view)).toContain("Ask for changes");
+    // What only a specialist understands stands apart from what everybody can do.
+    expect(ways(page.view)).not.toContain("Add it to the project now");
+    await page.press("More options");
+    await page.press("Technical details");
+    expect(ways(page.view).includes("Add it to the project now")).toBe(offered);
+    expect(ways(page.view)).not.toContain("Ask for changes");
+  });
+
+  it("offers to run the checks only in a project that has some", async () => {
+    const page = await open(work({ stage: "doing" }));
+    await page.press("Technical details");
+    expect(page.technical()!.textContent).toContain("no automatic checks");
+    expect(ways(page.view)).not.toContain("Run the project's checks now");
+  });
+
+  it("saves what he saw himself, and forgets it only then", async () => {
+    const id = work({ stage: "doing" });
+    let saves = false;
+    const page = await open(id, {
+      submitEvidence: ({ summary }: { summary: string }) => {
+        if (!saves) throw new Error("no connection");
+        db.addEvidence({ taskId: id, kind: "report", summary, attachments: [] });
+        return { snapshot: db.getSnapshot() };
+      },
+    } as never);
+    await page.press("More options");
+    const field = () => page.view.getByRole("textbox", { name: "Add what you found yourself" }) as HTMLTextAreaElement;
+    fireEvent.change(field(), { target: { value: "The map opens" } });
+    await page.press("Add");
+    expect(field().value).toBe("The map opens");
+    saves = true;
+    await page.press("Add");
+    expect(field().value).toBe("");
+    expect(db.listEvidenceForTask(id).map((e) => e.summary)).toEqual(["The map opens"]);
   });
 
   it("does not offer to add what is in the project already, and adds what still waits", async () => {
@@ -727,6 +833,7 @@ describe("what he can do in the technical details", () => {
   });
 
   it("lets its agent call in others, runs the checks and moves a step on", async () => {
+    db.updateProjectProfile({ projectId: "proj_atlas", verifyCommands: ["npm test"] });
     const id = work({ stage: "doing", useSwarm: false } as never);
     const step = db.createSubtask({ taskId: id, title: "Draw the pages" } as never);
     const page = await open(id, {
@@ -749,12 +856,15 @@ describe("what he can do in the technical details", () => {
   });
 
   it("begins every line in the direction of the board, whatever the team wrote behind it", async () => {
-    const id = work({ stage: "blocked", blockedReason: "Port 22 refused" } as never);
+    const id = work({ stage: "blocked", blockedReason: "Port 22 refused", branchName: "room/map" } as never);
     const page = await open(id, { locale: "ar" } as never);
     await page.press("التفاصيل التقنية");
-    const line = within(page.view.container.querySelector<HTMLElement>(".cc-ev-pkg > .cc-fold")!).getByText("Port 22 refused");
+    const line = within(page.technical()!).getByText("room/map");
     expect(line.tagName).toBe("BDI");
     expect(line.closest("[dir]")!.getAttribute("dir")).toBe("rtl");
+    // A whole text has its own heading, and reads in its own direction.
+    const text = within(page.view.getByRole("region", { name: "سبب التوقف كما كتبه المدير" })).getByText("Port 22 refused");
+    expect(text.getAttribute("dir")).toBe("ltr");
   });
 });
 

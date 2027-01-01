@@ -354,6 +354,7 @@ describe("the panel shows the thing that was clicked", () => {
     expect(says()).toContain("Agent: Ben");
     expect(says()).not.toContain("Ada");
     // His chat is one press away.
+    await act(async () => view.getByRole("button", { name: "More options" }).click());
     await act(async () => view.getByRole("button", { name: /^Talk to .Ben.$/ }).click());
     expect(view.inspection.experimental_fixedTabOpenCalls.at(-1)).toMatchObject({ tabId: "gm-chat" });
   });

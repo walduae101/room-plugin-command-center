@@ -9,9 +9,11 @@ import {
   type BoardSnapshot,
   type ProjectMemory,
   type SafetyPoint,
+  type SafetyProblem,
+  type SourceGaps,
 } from "../shared/ui-model";
 import { applySnapshot } from "./store";
-import { FirstFew, Fold, useSettled } from "./ui";
+import { countOf, FirstFew, Fold, useSettled } from "./ui";
 import { arabic } from "../shared/arabic";
 
 type SafetyProps = {
@@ -27,13 +29,14 @@ function useSafetyActions(projectId: string, ar: boolean) {
   const [busy, setBusy] = useState<"save" | "git" | "restore" | null>(null);
   const run = async (
     what: "save" | "git" | "restore",
-    call: () => Promise<{ ok: boolean; message: string; snapshot: BoardSnapshot }>,
+    call: () => Promise<{ ok: boolean; message: string; snapshot: BoardSnapshot; problem?: SafetyProblem }>,
   ) => {
     setBusy(what);
     try {
       const res = await call();
       applySnapshot(res.snapshot);
       if (res.ok) toast.success(res.message);
+      else if (res.problem === "still_saving") toast.info(res.message);
       else toast.error(res.message);
     } catch {
       // Cloudroom gives up on a slow request while the work goes on, so this must not sound like a failure.
@@ -69,7 +72,7 @@ export function SafetyNotice({ projectId, memory, locale }: SafetyProps) {
   const actions = useSafetyActions(projectId, ar);
   const problem = memory?.safetyProblem;
   if (!problem) return null;
-  const mayUseGit = memory.safetyStore !== "git" && problem !== "git_missing";
+  const mayUseGit = memory.safetyStore !== "git" && problem !== "git_missing" && !memory.safetyGaps;
   const hasOlder = memory.checkpointCreatedAt !== null;
   return (
     <Fold label={ar ? arabic`لا توجد نسخة احتياطية${hasOlder ? arabic` حديثة` : ""}` : `No ${hasOlder ? "current " : ""}backup`}>
@@ -88,6 +91,43 @@ export function SafetyNotice({ projectId, memory, locale }: SafetyProps) {
         </button>
       </div>
     </Fold>
+  );
+}
+
+const MOST_FOLDERS = 5;
+
+/** Of a folder that is too large for a whole copy: what a copy of it holds, and by name what it does not. */
+function NotInCopy({ gaps: { folders, noRoom, tooLarge }, ar }: { gaps: SourceGaps; ar: boolean }) {
+  const files = (n: number) => countOf(n, ar, { one: arabic`ملف واحد`, two: arabic`ملفان`, few: arabic`ملفات`, many: arabic`ملفاً`, hundred: arabic`ملف`, en: ["file", "files"] });
+  const without = [
+    tooLarge > 0 && (ar ? arabic`${files(tooLarge)} فوق 100 MB` : `${files(tooLarge)} over 100 MB`),
+    noRoom > 0 && (ar ? arabic`${files(noRoom)} من الصور والأصوات والمقاطع الكبيرة لم يبقَ لها مكان` : `${files(noRoom)} of large pictures, sounds and videos that had no room left`),
+  ].filter(Boolean);
+  return (
+    <div className="cc-setting">
+      <p className="cc-owner-card-note">
+        {ar
+          ? arabic`هذا المجلد كبير، فتُحفظ منه نسخة كل يوم فيها الشيفرة والنصوص والإعدادات والصور والأصوات. ملفات الأسرار ليست فيها.`
+          : "This folder is large, so a copy is saved every day with its code, texts, settings, pictures and sounds. Secret files are not in it."}
+        {without.length > 0 ? ` ${ar ? arabic`خارجها أيضاً: ${without.join(arabic`، و`)}.` : `Also left out: ${without.join(", and ")}.`}` : null}
+      </p>
+      {folders.length > 0 ? (
+        <>
+          <p className="cc-owner-card-note">{ar ? arabic`مجلدات نتائج ونسخ جاهزة لا تُنسخ صورها وملفاتها الكبيرة:` : "Folders of results and finished builds, whose pictures and large files are not copied:"}</p>
+          <FirstFew items={folders} most={MOST_FOLDERS} ar={ar}>
+            {(some) => (
+              <ul className="cc-names">
+                {some.map((folder) => (
+                  <li key={folder}>
+                    <bdi dir="ltr">{folder}</bdi>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </FirstFew>
+        </>
+      ) : null}
+    </div>
   );
 }
 
@@ -195,7 +235,8 @@ export function SafetyPoints({ projectId, memory, locale, agentWorking }: Safety
       <button type="button" className="cc-answer-btn" disabled={actions.busy !== null} onClick={() => void actions.save()}>
         {actions.busy === "save" ? (ar ? arabic`جارٍ الحفظ…` : "Saving…") : ar ? arabic`احفظ نقطة أمان` : "Save a safety point"}
       </button>
-      {memory?.safetyStore === "private" && memory.safetyProblem !== "git_missing" ? (
+      {memory?.safetyGaps ? <NotInCopy gaps={memory.safetyGaps} ar={ar} /> : null}
+      {memory?.safetyStore === "private" && memory.safetyProblem !== "git_missing" && !memory.safetyGaps ? (
         <div className="cc-setting">
           <p className="cc-owner-card-note">{WHAT_GIT_DOES[locale]}</p>
           <button type="button" className="cc-answer-btn" disabled={actions.busy !== null} onClick={() => void actions.makeRepository()}>

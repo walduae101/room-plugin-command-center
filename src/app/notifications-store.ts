@@ -19,7 +19,7 @@ export type AwarenessNotificationItem = {
   /** Of its card on his page. Null for news that has none. */
   key: string | null;
   /** Where a click leads when it is neither a task nor a project. */
-  opens?: "morning_report";
+  opens?: "morning_report" | "home";
 };
 
 type AwarenessState = {
@@ -135,11 +135,11 @@ export function pushAwarenessEvent(
     reason,
     createdAt: now,
     key: payload.key ?? null,
-    ...(payload.opens === "morning_report" ? { opens: payload.opens } : {}),
+    ...(payload.opens === "morning_report" || payload.opens === "home" ? { opens: payload.opens } : {}),
   };
 
   // The report has a card of its own, which stays until it is read.
-  if (!quiet && !item.opens) {
+  if (!quiet && item.opens !== "morning_report") {
     state = { ...state, bannerItem: item };
     emit();
   }

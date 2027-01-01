@@ -60,6 +60,20 @@ describe("the reply to his message in the chat of the manager", () => {
     expect(await found(amid, 0)).toEqual({ arrived: true, reply: "Yes, Nova is finished.", complete: true });
   });
 
+  it("is only the part for him, and the whole answer where it has no part for the team", async () => {
+    const reply = async (text: string) => {
+      const chat = managerChats();
+      chat.hears(HIS);
+      chat.says(text);
+      return (await found(chat, 0)).reply;
+    };
+    const his = "نعم، «نوفا» جاهزة. لا يلزمك شيء.";
+    for (const line of ["للفريق:", "**للفريق:**", "**للفريق**:", "## للفريق", "- للفريق: أُغلقت A3.1.", "For the team:"])
+      expect(await reply(`${his}\n\n${line}\n- نجح 48/48، والإصدار HOLD.`)).toBe(his);
+    expect(await reply("التقرير وصل للفريق: اقرأه غدًا.")).toBe("التقرير وصل للفريق: اقرأه غدًا.");
+    expect(await reply("للفريق:\nأُغلقت المهمة.")).toBe("للفريق: أُغلقت المهمة.");
+  });
+
   it("is found for a message whose secret the server has hidden, and only for his own message", async () => {
     const chat = managerChats();
     chat.hears("The key is [REDACTED],\n use it for Nova");

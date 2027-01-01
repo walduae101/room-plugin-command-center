@@ -377,7 +377,7 @@ describe("the small panels", () => {
       { pluginId: "executive-center", rpc: board.client as never },
     );
     const proof = () => panel.getByRole("textbox", { name: "Add what you found yourself" }) as HTMLInputElement;
-    fireEvent.click(panel.getByRole("button", { name: "Technical details" }));
+    fireEvent.click(panel.getByRole("button", { name: "More options" }));
     const error = vi.spyOn(toast, "error");
     board.lost.add("submitEvidence");
     fireEvent.change(proof(), { target: { value: "It is blue now" } });
@@ -409,7 +409,7 @@ describe("the small panels", () => {
     const words = () => panel.getByRole("textbox", { name: /Write a word|What should change/ }) as HTMLTextAreaElement;
     const proof = () => panel.getByRole("textbox", { name: "Add what you found yourself" }) as HTMLInputElement;
     const type = (field: HTMLElement) => fireEvent.change(field, { target: { value: "The door is dry" } });
-    press("Technical details");
+    press("More options");
     press("Approve the work");
     type(words());
     press("Back");

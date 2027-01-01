@@ -191,7 +191,7 @@ describe("Executive Center v2 frontend & compliance", () => {
 
   it.each([
     ["the owner's button", "owner", ["Approve the work"]],
-    ["the exception in the technical details", "executive_review", ["Technical details", "Approve it as it is now", "Approve it anyway"]],
+    ["the exception in the other options", "executive_review", ["More options", "Approve it as it is now", "Approve it anyway"]],
   ] as const)("while the approval by %s is still on its way, the sheet does not say it is missing", async (_way, reviewLane, buttons) => {
     const snap = { ...emptyBoardSnapshot(100), locale: "en" as const };
     snap.projects.push({ projectId: "proj_1", name: "Atlas" } as (typeof snap.projects)[number]);
@@ -226,7 +226,7 @@ describe("Executive Center v2 frontend & compliance", () => {
     }
     await waitFor(() => expect(container.querySelector(".cc-state")!.textContent).toBe("You approved it"));
     expect(container.querySelector(".cc-work-when")).toBeNull();
-    for (const name of buttons.filter((name) => name !== "Technical details")) expect(drawer.queryByRole("button", { name })).toBeNull();
+    for (const name of buttons.filter((name) => name !== "More options")) expect(drawer.queryByRole("button", { name })).toBeNull();
 
     const done = { ...reviewTask, reviewLane, stage: "done", progressPct: 100, approvalSource: "local_call" } as TaskItem;
     act(() => applySnapshot({ ...snap, updatedAt: 102, tasks: [done] }));

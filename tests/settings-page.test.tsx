@@ -209,6 +209,28 @@ describe("all settings on one page", () => {
   });
 });
 
+describe("lighter for easy work", () => {
+  const list = (reasoningEffort: string) => (db: ExecutiveCenterDb) =>
+    db.setSmartHarnessPolicy({ autoModelPlanMode: "strict_allowlist", autoModelPlan: [{ providerId: "codex", model: "gpt-6.3-astra", reasoningEffort, enabled: true }] });
+
+  it("is one switch below the efforts of his models, off until he presses it, and can be taken back", async () => {
+    const page = await open({ at: "easy", before: list("ultra") });
+    expect(page.on(/^السهل أخف/)).toBe(false);
+    await page.press(/^السهل أخف/, "switch");
+    expect(page.sent("updateSmartHarnessPolicy")).toEqual([{ policy: { lighterEasyWork: true } }]);
+    expect(page.db.getSmartHarnessPolicy()).toMatchObject({ lighterEasyWork: true, autoModelPlanMode: "strict_allowlist" });
+    expect(page.on(/^السهل أخف/)).toBe(true);
+    await page.undo();
+    expect(page.db.getSmartHarnessPolicy().lighterEasyWork).toBe(false);
+  });
+
+  it("says why there is nothing to choose when the effort already fits the work", async () => {
+    const page = await open({ locale: "en", at: "easy", before: list("auto") });
+    expect(page.queryByRole("switch", { name: /^Lighter/ })).toBeNull();
+    expect(page.text()).toContain("The effort already fits how hard the work is.");
+  });
+});
+
 describe("agents and projects", () => {
   const differ = (db: ExecutiveCenterDb) => {
     db.syncProjects([{ id: "p_Gamma", name: "Gamma", kind: "standard" }] as never);

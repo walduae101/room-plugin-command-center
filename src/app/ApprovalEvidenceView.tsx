@@ -56,6 +56,8 @@ type ApprovalEvidenceViewProps = {
   /** What the drawer says under the picture, or in its place. */
   words?: (withMedia: boolean) => ReactNode;
   locale: "ar" | "en";
+  /** What stands above "Technical details" in the drawer. */
+  options?: ReactNode;
   /** What else stands under "Technical details" in the drawer. */
   children?: ReactNode;
 };
@@ -241,6 +243,7 @@ export function ApprovalEvidenceView({
   onRetry,
   words,
   locale,
+  options,
   children,
 }: ApprovalEvidenceViewProps) {
   const rpc = useRpc<typeof rpcContract>();
@@ -1022,6 +1025,7 @@ export function ApprovalEvidenceView({
             ) : null}
           </div>
         ) : null}
+        {options}
         <Fold label={ar ? arabic`التفاصيل التقنية` : "Technical details"} open={technical} onToggle={() => setTechnical((was) => !was)}>
           {children}
           {highlights}

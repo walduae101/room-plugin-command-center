@@ -6,6 +6,7 @@ import { answerInWords, type HisPress } from "../shared/owner-meaning";
 import { cutAtWord } from "../shared/cut-text";
 import { AGENT_LIMITS, FIELD_LIMITS, SHOWN } from "../shared/field-limits";
 import { isolated } from "../shared/isolated";
+import { NO_ACCEPTANCE, type TaskAcceptance } from "./acceptance";
 import { sayInBoardLanguage } from "./board-language";
 import { cleanFreeText, redactSensitiveText } from "./redaction";
 import { heldKey, HOLD_MS, type HeldAction, type HeldActionKind, type PostponedMatter } from "../shared/held-action";
@@ -13,6 +14,7 @@ import { PRESSED_SETTINGS, type PressedSetting, type PressedValue } from "../sha
 import { keptOrders, orderCards, type OwnerOrder } from "../shared/owner-order";
 import { localDayKey, nextLocalMidnight } from "../shared/local-day";
 import { ownerQueue } from "../shared/owner-queue";
+import { managersReason } from "../shared/ui-model";
 import {
   CHANGE_REQUEST_SEATS,
   NEW_REVIEW_STATE,
@@ -36,7 +38,11 @@ import {
   getModelListsVersion,
   listNoLongerOffered,
 } from "./provider-telemetry";
+import { BOARD_COPY_AT } from "./board-backup";
+import { LessonStore } from "./lesson-store";
+import { QualityLog } from "./quality-log";
 import { allAtFullEffort } from "./model-order";
+import { ModelResults, modelOfKey, type ModelResult } from "./model-results";
 import { quotaExhaustedUntilMs } from "./unified-model-controller";
 import { IMAGE_EXTENSIONS, extractFileExtension, isSafeAbsoluteLocalPath, isSensitiveLocalFile } from "./evidence-media";
 import {
@@ -148,6 +154,7 @@ import {
   type RiskLevel,
   type SafetyProblem,
   type SafetyStore,
+  type SourceGaps,
   type SeatHirer,
   type SeatLifecycleStatus,
   type SeatScope,
@@ -365,6 +372,9 @@ const PERMISSION_TOLD_MS = 3 * 24 * 60 * 60_000;
 
 export class ExecutiveCenterDb {
   private readonly db: Database.Database;
+  readonly lessons: LessonStore;
+  readonly quality: QualityLog;
+  private readonly modelResults: ModelResults;
   private lastSnapshotUpdatedAt = 0;
   private registeredPathsVersion = 0;
   private registeredPathsCache: { version: number; paths: string[]; imagePaths: string[] } | null = null;
@@ -376,6 +386,9 @@ export class ExecutiveCenterDb {
 
   constructor(database: Database.Database) {
     this.db = database;
+    this.lessons = new LessonStore(database);
+    this.quality = new QualityLog(database);
+    this.modelResults = new ModelResults(database);
     this.init();
   }
 
@@ -785,6 +798,7 @@ export class ExecutiveCenterDb {
 
     this.ensureColumn("project_memory", "safety_store", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("project_memory", "safety_problem", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("project_memory", "safety_gaps_json", "TEXT");
 
     this.ensureColumn("project_reference_images", "kind", "TEXT NOT NULL DEFAULT 'image'");
     this.ensureColumn("project_reference_images", "url", "TEXT");
@@ -929,6 +943,9 @@ export class ExecutiveCenterDb {
     this.ensureColumn("tasks", "start_state_json", "TEXT");
     this.ensureColumn("tasks", "review_state_json", "TEXT");
     this.ensureColumn("tasks", "owner_title", "TEXT");
+    this.ensureColumn("tasks", "owner_about", "TEXT");
+    this.ensureColumn("tasks", "owner_wait_json", "TEXT");
+    this.ensureColumn("tasks", "acceptance_criteria_json", "TEXT");
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS task_dependencies (
@@ -1018,6 +1035,9 @@ export class ExecutiveCenterDb {
       );
       CREATE INDEX IF NOT EXISTS idx_model_outcomes_proj ON model_outcomes(project_id, model_key);
     `);
+    // A rule has a kind; a note that a rule was made of names that rule.
+    this.ensureColumn("project_lessons", "rule_kind", "TEXT");
+    this.ensureColumn("project_lessons", "digested_into", "TEXT");
 
     // Non-destructive Smart AI Harness telemetry columns on provider_health.
     this.ensureColumn("provider_health", "windows_json", "TEXT NOT NULL DEFAULT '[]'");
@@ -1086,6 +1106,7 @@ export class ExecutiveCenterDb {
       }
     }
 
+    this.quality.init();
     if (this.getMeta("schema_version") === null) {
       this.setMeta("schema_version", "2");
     }
@@ -2563,16 +2584,19 @@ export class ExecutiveCenterDb {
     projectId: string,
     store: SafetyStore | null,
     problem: SafetyProblem | null,
+    gaps: SourceGaps | null = null,
   ): boolean {
     const before = this.getProjectMemory(projectId);
     if (!before) this.updateProjectMemoryPinnedRules(projectId, "");
     this.db
       .prepare(
         `UPDATE project_memory
-         SET safety_store = COALESCE(?, safety_store), safety_problem = ?
+         SET safety_store = COALESCE(?, safety_store), safety_problem = ?,
+             safety_gaps_json = CASE WHEN ? = '' THEN ? ELSE safety_gaps_json END
          WHERE project_id = ?`,
       )
-      .run(store, problem ?? "", projectId);
+      // What the last good copy does not hold stays true while a newer one fails.
+      .run(store, problem ?? "", problem ?? "", gaps ? JSON.stringify(gaps) : null, projectId);
     return (before?.safetyProblem ?? null) !== problem;
   }
 
@@ -4170,211 +4194,59 @@ export class ExecutiveCenterDb {
 
   /* ── Project Playbook Lessons (Pillar 6) ────────────────────────────────── */
 
-  recordProjectLesson(input: {
-    projectId: string;
-    scopePaths?: string[];
-    triggerKind: LessonTriggerKind;
-    antiPattern: string;
-    fixPattern: string;
-    pinned?: boolean;
-  }): ProjectLesson {
-    input = cleanFreeText(input);
-    const anti = input.antiPattern.replace(/\s+/g, " ").trim().slice(0, 320);
-    const fix = input.fixPattern.replace(/\s+/g, " ").trim().slice(0, 320);
-    if (!anti || !fix) {
-      throw new Error("Lesson antiPattern and fixPattern are required.");
-    }
-    const now = Date.now();
-    const normAnti = anti.toLowerCase();
-    const existingRows = this.db
-      .prepare("SELECT * FROM project_lessons WHERE project_id = ?")
-      .all(input.projectId) as Record<string, unknown>[];
-    const match = existingRows.find(
-      (r) => String(r.anti_pattern ?? "").replace(/\s+/g, " ").trim().toLowerCase() === normAnti,
-    );
-    const nextScopes = [
-      ...new Set((input.scopePaths ?? []).map((p) => p.trim().slice(0, 300)).filter(Boolean)),
-    ].slice(0, 20);
-
-    if (match) {
-      const id = String(match.id);
-      const mergedScopes = [
-        ...new Set([...parseStrArray(match.scope_paths_json), ...nextScopes]),
-      ].slice(0, 20);
-      this.db
-        .prepare(
-          `UPDATE project_lessons
-           SET scope_paths_json = ?, fix_pattern = ?, hit_count = hit_count + 1,
-               pinned = ?, last_used_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          JSON.stringify(mergedScopes),
-          fix,
-          input.pinned !== undefined ? (input.pinned ? 1 : 0) : Number(match.pinned ?? 0),
-          now,
-          id,
-        );
-      return mapProjectLesson(
-        this.db.prepare("SELECT * FROM project_lessons WHERE id = ?").get(id) as Record<string, unknown>,
-      );
-    }
-
-    const id = makeId("lsn");
-    this.db
-      .prepare(
-        `INSERT INTO project_lessons
-         (id, project_id, scope_paths_json, trigger_kind, anti_pattern, fix_pattern, hit_count, pinned, last_used_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.projectId,
-        JSON.stringify(nextScopes),
-        input.triggerKind,
-        anti,
-        fix,
-        input.pinned ? 1 : 0,
-        now,
-        now,
-      );
-    return mapProjectLesson(
-      this.db.prepare("SELECT * FROM project_lessons WHERE id = ?").get(id) as Record<string, unknown>,
-    );
+  recordProjectLesson(input: Parameters<LessonStore["record"]>[0]): ProjectLesson {
+    return this.lessons.record(input);
   }
 
   listProjectLessons(projectId?: string | null): ProjectLesson[] {
-    const rows = (
-      projectId
-        ? this.db
-            .prepare(
-              "SELECT * FROM project_lessons WHERE project_id = ? ORDER BY pinned DESC, hit_count DESC, last_used_at DESC LIMIT 80",
-            )
-            .all(projectId)
-        : this.db
-            .prepare(
-              `SELECT * FROM (
-                 SELECT *, ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY pinned DESC, hit_count DESC, last_used_at DESC) AS place FROM project_lessons
-               ) WHERE place <= 80 ORDER BY pinned DESC, hit_count DESC, last_used_at DESC`,
-            )
-            .all()
-    ) as Record<string, unknown>[];
-    return rows.map(mapProjectLesson);
+    return this.lessons.list(projectId);
   }
 
-  selectRelevantLessons(
-    projectId: string,
-    ownedPaths: readonly string[],
-    limit = 5,
-  ): ProjectLesson[] {
-    const all = this.listProjectLessons(projectId);
-    if (all.length === 0) return [];
-    const scored = all.map((lesson) => {
-      let score = lesson.pinned ? 100 : 0;
-      score += Math.min(20, lesson.hitCount * 3);
-      if (lesson.scopePaths.length === 0) {
-        score += 5;
-      } else if (ownedPaths.length > 0 && doOwnedPathsOverlap(lesson.scopePaths, ownedPaths)) {
-        score += 40;
-      }
-      return { lesson, score };
-    });
-    scored.sort((a, b) =>
-      b.score !== a.score ? b.score - a.score : b.lesson.lastUsedAt - a.lesson.lastUsedAt,
-    );
-    return scored.slice(0, limit).map((s) => s.lesson);
+  selectRelevantLessons(projectId: string, ownedPaths: readonly string[], limit = 5): ProjectLesson[] {
+    return this.lessons.relevant(projectId, ownedPaths, limit);
   }
 
   toggleProjectLessonPin(id: string, pinned: boolean): ProjectLesson | null {
-    this.db.prepare("UPDATE project_lessons SET pinned = ? WHERE id = ?").run(pinned ? 1 : 0, id);
-    const row = this.db
-      .prepare("SELECT * FROM project_lessons WHERE id = ?")
-      .get(id) as Record<string, unknown> | undefined;
-    return row ? mapProjectLesson(row) : null;
+    return this.lessons.setPinned(id, pinned);
   }
 
   deleteProjectLesson(id: string): void {
-    this.db.prepare("DELETE FROM project_lessons WHERE id = ?").run(id);
+    this.lessons.remove(id);
   }
 
   /* ── Model Outcome Telemetry (Pillar 7) ─────────────────────────────────── */
 
-  recordModelOutcome(input: {
-    projectId: string;
-    taskId: string;
-    seatId?: string | null;
-    modelKey: string;
-    outcome: "passed" | "revised" | "failed";
-    durationMs?: number | null;
-  }): void {
-    const key = input.modelKey.trim().slice(0, 180);
-    if (!key) return;
-    this.db
-      .prepare(
-        `INSERT INTO model_outcomes (id, project_id, task_id, seat_id, model_key, outcome, duration_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        makeId("mout"),
-        input.projectId,
-        input.taskId,
-        input.seatId ?? null,
-        key,
-        input.outcome,
-        input.durationMs ?? null,
-        Date.now(),
-      );
+  recordModelOutcome(input: Parameters<ModelResults["record"]>[0]): void {
+    this.modelResults.record(input);
+  }
+
+  /** The work that is handed in now was accepted, or is sent back. Without a report nobody has worked on it. */
+  recordModelVerdict(taskId: string, outcome: "passed" | "revised"): void {
+    const task = this.getTask(taskId);
+    const handedIn = this.getSubmission(taskId).reports[0];
+    if (task && handedIn) {
+      this.modelResults.recordVerdict(task, outcome, this.getTaskReviewState(taskId).workers, handedIn.createdAt);
+    }
   }
 
   listModelOutcomeStats(projectId?: string | null): ModelOutcomeStat[] {
-    const rows = (
-      projectId
-        ? this.db
-            .prepare(
-              `SELECT model_key,
-                      COUNT(*) as total,
-                      SUM(CASE WHEN outcome = 'passed' THEN 1 ELSE 0 END) as passed,
-                      SUM(CASE WHEN outcome = 'revised' THEN 1 ELSE 0 END) as revised,
-                      SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) as failed
-               FROM model_outcomes
-               WHERE project_id = ?
-               GROUP BY model_key
-               ORDER BY total DESC
-               LIMIT 16`,
-            )
-            .all(projectId)
-        : this.db
-            .prepare(
-              `SELECT model_key,
-                      COUNT(*) as total,
-                      SUM(CASE WHEN outcome = 'passed' THEN 1 ELSE 0 END) as passed,
-                      SUM(CASE WHEN outcome = 'revised' THEN 1 ELSE 0 END) as revised,
-                      SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) as failed
-               FROM model_outcomes
-               GROUP BY model_key
-               ORDER BY total DESC
-               LIMIT 16`,
-            )
-            .all()
-    ) as Array<{
-      model_key: string;
-      total: number;
-      passed: number;
-      revised: number;
-      failed: number;
-    }>;
-    return rows.map((r) => ({
-      modelKey: String(r.model_key),
-      total: Number(r.total ?? 0),
-      passed: Number(r.passed ?? 0),
-      revised: Number(r.revised ?? 0),
-      failed: Number(r.failed ?? 0),
-    }));
+    return this.modelResults.list(projectId);
   }
 
   /** The name the owner reads. A new title of the task takes it away. */
   setOwnerTitle(id: string, title: string): void {
     this.db.prepare("UPDATE tasks SET owner_title = ? WHERE id = ?").run(cleanFreeText(title).trim().slice(0, 120) || null, id);
+  }
+
+  /** What the owner reads about the task under its name. A new title takes it away as well. */
+  setOwnerAbout(id: string, about: string): void {
+    this.db.prepare("UPDATE tasks SET owner_about = ? WHERE id = ?").run(cleanFreeText(about).trim().slice(0, 300) || null, id);
+  }
+
+  /** What the task waits for, in his words. It counts as long as the manager's `reason` for it stays the same. */
+  setOwnerWait(id: string, reason: string, text: string): void {
+    const json = JSON.stringify({ reason, text: cleanFreeText(text).trim().slice(0, 200) });
+    this.db.prepare("UPDATE tasks SET owner_wait_json = ? WHERE id = ?").run(json, id);
   }
 
   /**
@@ -4505,7 +4377,8 @@ export class ExecutiveCenterDb {
     this.db
       .prepare(
         `UPDATE tasks
-         SET milestone_id = ?, title = ?, owner_title = CASE WHEN title = ? THEN owner_title END, target_outcome = ?, description = ?,
+         SET milestone_id = ?, title = ?, owner_title = CASE WHEN title = ? THEN owner_title END,
+             owner_about = CASE WHEN title = ? THEN owner_about END, target_outcome = ?, description = ?,
              assigned_seat_id = ?, owner_kind = ?, stage = ?, priority = ?,
              progress_pct = ?, pipeline_template_id = ?, current_step_index = ?,
              active_thread_id = ?, environment_id = ?, branch_name = ?,
@@ -4524,6 +4397,7 @@ export class ExecutiveCenterDb {
       )
       .run(
         patch.milestoneId !== undefined ? patch.milestoneId : current.milestoneId,
+        nextTitle,
         nextTitle,
         nextTitle,
         (patch.targetOutcome ?? current.targetOutcome).slice(0, FIELD_LIMITS.taskTarget),
@@ -4607,6 +4481,7 @@ export class ExecutiveCenterDb {
       });
     }
     if (nextStage === "done" && current.stage !== "done") {
+      this.recordModelVerdict(id, "passed");
       this.closeOpenTakeovers(id);
       this.db
         .prepare(
@@ -4698,6 +4573,19 @@ export class ExecutiveCenterDb {
     this.db
       .prepare("UPDATE tasks SET review_state_json = ? WHERE id = ?")
       .run(JSON.stringify({ ...this.getTaskReviewState(taskId), ...patch }), taskId);
+  }
+
+  getTaskAcceptance(taskId: string): TaskAcceptance {
+    const row = this.db.prepare("SELECT acceptance_criteria_json FROM tasks WHERE id = ?").get(taskId) as
+      | { acceptance_criteria_json?: unknown }
+      | undefined;
+    return { ...NO_ACCEPTANCE, ...parseJsonObject<Partial<TaskAcceptance>>(row?.acceptance_criteria_json) };
+  }
+
+  setTaskAcceptance(taskId: string, acceptance: TaskAcceptance): void {
+    this.db
+      .prepare("UPDATE tasks SET acceptance_criteria_json = ? WHERE id = ?")
+      .run(JSON.stringify(acceptance), taskId);
   }
 
   getSubmission(taskId: string): Submission {
@@ -5091,42 +4979,8 @@ export class ExecutiveCenterDb {
     };
   }
 
-  getModelOutcomeStatsMap(
-    seatId?: string | null,
-    windowDays = 14,
-  ): Map<string, { passed: number; failed: number; rate: number }> {
-    const since = Date.now() - Math.max(1, windowDays) * 86_400_000;
-    const rows = (
-      seatId
-        ? this.db
-            .prepare(
-              `SELECT model_key, outcome
-               FROM model_outcomes
-               WHERE seat_id = ? AND created_at >= ?
-               ORDER BY created_at DESC LIMIT 100`,
-            )
-            .all(seatId, since)
-        : this.db
-            .prepare(
-              `SELECT model_key, outcome
-               FROM model_outcomes
-               WHERE created_at >= ?
-               ORDER BY created_at DESC LIMIT 100`,
-            )
-            .all(since)
-    ) as Array<{ model_key: string; outcome: string }>;
-    const map = new Map<string, { passed: number; failed: number; rate: number }>();
-    for (const r of rows) {
-      // Stored keys carry the effort or a note ("codex/x (high) [project override]"): one model.
-      const key = modelOfKey(String(r.model_key));
-      const cur = map.get(key) ?? { passed: 0, failed: 0, rate: 0.5 };
-      if (r.outcome === "passed") cur.passed += 1;
-      else if (r.outcome === "failed") cur.failed += 1;
-      const total = cur.passed + cur.failed;
-      cur.rate = total > 0 ? cur.passed / total : 0.5;
-      map.set(key, cur);
-    }
-    return map;
+  getModelOutcomeStatsMap(...args: Parameters<ModelResults["byModel"]>): Map<string, ModelResult> {
+    return this.modelResults.byModel(...args);
   }
 
   upsertProviderHealth(input: {
@@ -7227,6 +7081,7 @@ export class ExecutiveCenterDb {
 
     const gmThreadId = this.getGmThreadId();
     const executiveOpsThreadId = this.getExecutiveOpsThreadId();
+    const boardCopyAt = Number(this.getMeta(BOARD_COPY_AT));
 
     return {
       schemaVersion: 2,
@@ -7261,6 +7116,8 @@ export class ExecutiveCenterDb {
       morningHandover: this.getMorningHandover(),
       costSummary: this.getCostSummary(null),
       costSummaryByProject: this.getCostSummaryByProject(),
+      qualityDays: this.quality.days(),
+      ...(boardCopyAt > 0 ? { boardCopyAt } : {}),
       orchestrationScorecard,
       tasteProfile,
       providerHealth,
@@ -8347,6 +8204,7 @@ function mapProjectMemory(r: Record<string, unknown>): ProjectMemory {
     // Absent, not undefined: Cloudroom refuses an answer that holds an undefined value.
     ...(store ? { safetyStore: store } : {}),
     ...(problem ? { safetyProblem: problem } : {}),
+    ...(r.safety_gaps_json ? { safetyGaps: JSON.parse(String(r.safety_gaps_json)) as SourceGaps } : {}),
   };
 }
 
@@ -8405,9 +8263,6 @@ function readOwnModels(raw: unknown): { ownModels?: ProjectModels } {
   const own = parseJsonObject<ProjectModels>(raw);
   return own ? { ownModels: { on: own.on === true, pool: sanitizeModelPool(own.pool) } } : {};
 }
-
-/** `codex/gpt-6.3-astra (high)` without its effort and other notes. */
-const modelOfKey = (key: string): string => key.replace(/(?:\s+(?:\([^()]*\)|\[[^[\]]*\]))+$/, "");
 
 function mapProject(r: Record<string, unknown>): ProjectProfile {
   return {
@@ -8588,12 +8443,20 @@ function mapPipeline(r: Record<string, unknown>): PipelineTemplate {
 }
 
 function mapTask(r: Record<string, unknown>): TaskItem {
+  const task = readTask(r);
+  const wait = parseJsonObject<{ reason?: unknown; text?: unknown }>(r.owner_wait_json);
+  // Said about another reason than the one of today it would be wrong.
+  return wait?.text && wait.reason === managersReason(task) ? { ...task, ownerWait: String(wait.text) } : task;
+}
+
+function readTask(r: Record<string, unknown>): TaskItem {
   return {
     id: String(r.id),
     projectId: String(r.project_id),
     milestoneId: r.milestone_id ? String(r.milestone_id) : null,
     title: String(r.title),
     ...(r.owner_title ? { ownerTitle: String(r.owner_title) } : {}),
+    ...(r.owner_about ? { ownerAbout: String(r.owner_about) } : {}),
     targetOutcome: String(r.target_outcome ?? ""),
     description: String(r.description ?? ""),
     assignedSeatId: r.assigned_seat_id ? String(r.assigned_seat_id) : null,
@@ -8993,30 +8856,6 @@ function mapMergeQueueItem(r: Record<string, unknown>): MergeQueueItem {
     lastError: String(r.last_error ?? ""),
     createdAt: Number(r.created_at ?? 0),
     updatedAt: Number(r.updated_at ?? 0),
-  };
-}
-
-function mapProjectLesson(r: Record<string, unknown>): ProjectLesson {
-  const rawTrig = String(r.trigger_kind ?? "manual");
-  const triggerKind: LessonTriggerKind =
-    rawTrig === "critic_revise" ||
-    rawTrig === "owner_revision" ||
-    rawTrig === "escalation" ||
-    rawTrig === "loop_guard" ||
-    rawTrig === "harness_fail"
-      ? rawTrig
-      : "manual";
-  return {
-    id: String(r.id),
-    projectId: String(r.project_id),
-    scopePaths: parseStrArray(r.scope_paths_json).slice(0, 20),
-    triggerKind,
-    antiPattern: String(r.anti_pattern ?? ""),
-    fixPattern: String(r.fix_pattern ?? ""),
-    hitCount: Math.max(1, Number(r.hit_count ?? 1) || 1),
-    pinned: Number(r.pinned ?? 0) !== 0,
-    lastUsedAt: Number(r.last_used_at ?? 0),
-    createdAt: Number(r.created_at ?? 0),
   };
 }
 

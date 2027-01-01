@@ -18,6 +18,10 @@ const readsLikeHim = (words: string): boolean => {
 export const isHisRequest = (e: Pick<EvidenceItem, "authorSeatId" | "summary">): boolean =>
   e.authorSeatId === null && HIS_REQUEST.test(e.summary);
 
+/** The team has handed something over. Before that nothing can be approved or go into the project. */
+export const hasHandedOver = (task: Pick<TaskItem, "stage">, evidence: readonly EvidenceItem[]): boolean =>
+  task.stage === "done" || task.stage === "review" || evidence.some((e) => !isHisRequest(e));
+
 /** From here on the board cuts the title of a report. */
 const WHOLE_TITLE = 120;
 

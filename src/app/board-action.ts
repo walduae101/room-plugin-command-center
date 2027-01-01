@@ -53,6 +53,21 @@ export function boardAction(ar: boolean) {
 
 export type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 
+/** Like `boardAction`, for a change that may be saved although its answer was lost: then the server's board tells. */
+export function savingAction(rpc: Rpc, ar: boolean) {
+  const act = boardAction(ar);
+  return async <T extends { snapshot: BoardSnapshot }>(call: () => Promise<T>, failed: OwnerText): Promise<T | null> => {
+    const res = await act(call, { failed });
+    if (res === null) {
+      void rpc
+        .call("getBoardSnapshot", null)
+        .then(({ snapshot }) => applySnapshot(snapshot))
+        .catch(() => undefined);
+    }
+    return res;
+  };
+}
+
 /** What he presses about one piece of work or one order, with the matter it settles. */
 const MATTER_OF = {
   approve: heldKey.review,

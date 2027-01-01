@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode } from "react";
+import { lengthOfTime } from "../shared/count-of";
 import { cutAtWord } from "../shared/cut-text";
 import { shownTextDir } from "../shared/text-dir";
 import { resolveTextDir, type BoardLocale } from "../shared/ui-model";
@@ -49,19 +50,7 @@ export function useSettled(shown: string): (e: MouseEvent) => void {
   };
 }
 
-/** A number with its noun. Arabic has a form of its own for one, two, a few, many, and a full hundred. */
-export function countOf(
-  n: number,
-  ar: boolean,
-  words: { one: string; two: string; few: string; many: string; hundred?: string; en: [one: string, many: string] },
-): string {
-  if (!ar) return `${n} ${words.en[n === 1 ? 0 : 1]}`;
-  if (n === 1) return words.one;
-  if (n === 2) return words.two;
-  const rest = n % 100;
-  return `${n} ${rest < 3 ? words.hundred ?? words.many : rest <= 10 ? words.few : words.many}`;
-}
-
+export { countOf } from "../shared/count-of";
 export { isolated } from "../shared/isolated";
 
 /** A title or a sentence inside a line of ours: an Arabic one runs from the right, also when it begins with an English name. */
@@ -72,15 +61,8 @@ export const afterComma = (text: string, ar: boolean): string => (ar ? arabic`،
 
 /** How long ago something was, in whole words. */
 export function agoText(at: number, now: number, ar: boolean): string {
-  const minutes = Math.max(0, Math.floor((now - at) / 60_000));
-  if (minutes < 1) return ar ? arabic`الآن` : "just now";
-  const hours = Math.floor(minutes / 60);
-  const ago =
-    minutes < 60
-      ? countOf(minutes, ar, { one: arabic`دقيقة`, two: arabic`دقيقتين`, few: arabic`دقائق`, many: arabic`دقيقة`, en: ["minute", "minutes"] })
-      : hours < 24
-        ? countOf(hours, ar, { one: arabic`ساعة`, two: arabic`ساعتين`, few: arabic`ساعات`, many: arabic`ساعة`, en: ["hour", "hours"] })
-        : countOf(Math.floor(hours / 24), ar, { one: arabic`يوم`, two: arabic`يومين`, few: arabic`أيام`, many: arabic`يوماً`, hundred: arabic`يوم`, en: ["day", "days"] });
+  if (now - at < 60_000) return ar ? arabic`الآن` : "just now";
+  const ago = lengthOfTime(now - at, ar);
   return ar ? arabic`قبل ${ago}` : `${ago} ago`;
 }
 
@@ -125,6 +107,36 @@ export function MoreText({ text, locale, className }: { text: string; locale: Bo
           {open ? (ar ? arabic`أقل` : "Less") : ar ? arabic`اقرأ الباقي` : "Read the rest"}
         </button>
       )}
+    </div>
+  );
+}
+
+/** Three lines and no more, whatever the size of his letters. The rest is one press away. */
+export function ThreeLines({ text, locale }: { text: string; locale: BoardLocale }) {
+  const ar = locale === "ar";
+  const [open, setOpen] = useState(false);
+  const [cut, setCut] = useState(false);
+  const words = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    const el = words.current;
+    if (!el || open) return;
+    const look = () => setCut(el.scrollHeight > el.clientHeight + 1);
+    look();
+    if (typeof ResizeObserver === "undefined") return;
+    const watch = new ResizeObserver(look);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [text, open]);
+  return (
+    <div className="cc-more-text">
+      <p ref={words} className={open ? "cc-work-text" : "cc-work-text cc-three-lines"} dir={resolveTextDir(text, locale)}>
+        {text}
+      </p>
+      {cut || open ? (
+        <button type="button" className="cc-quiet-btn" aria-expanded={open} onClick={() => setOpen((was) => !was)}>
+          {open ? (ar ? arabic`أقل` : "Less") : ar ? arabic`اقرأ الباقي` : "Read the rest"}
+        </button>
+      ) : null}
     </div>
   );
 }

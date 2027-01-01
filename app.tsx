@@ -613,6 +613,7 @@ function ExecutiveCenterBoard({ subPath }: { subPath: string }) {
     const matter = matterOf(pressed, ownerQueue(getUiState().snapshot));
     if (matter) showCard(matter.key);
     else if (pressed.opens === "morning_report") setNight("report");
+    else if (pressed.opens === "home") focusProject(null, "focus");
     else if (pressed.taskId) openWork(pressed.taskId);
     else if (pressed.projectId) focusProject(pressed.projectId, "plan");
     else openSettings();

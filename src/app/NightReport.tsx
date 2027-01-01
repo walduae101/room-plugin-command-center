@@ -22,6 +22,7 @@ import { Sheet } from "./Sheet";
 import { applySnapshot } from "./store";
 import { countOf, Fold, isolated, useSettled, OwnDir } from "./ui";
 import { arabic } from "../shared/arabic";
+import { projectStages, stagesInShort } from "../shared/finish";
 
 /** What the team finished in this night, or in the last one, the newest first. */
 export function finishedTonight(board: BoardSnapshot): Finished[] {
@@ -309,8 +310,9 @@ function ProjectOfNight({
   // As far as the first page says it is.
   const now = computeProjectProgress(id, snapshot.tasks, snapshot.subtasks);
   const pct = now.doneTasks < now.totalTasks ? Math.min(99, now.verifiedPct) : now.verifiedPct;
+  const stages = projectStages(snapshot, id);
   const check = checkText(summary, locale);
-  const far = [done > 0 ? worksText(done, ar) : null, totalTasks > 0 ? `${pct}%` : null].filter(Boolean).join(ar ? arabic`، ` : ", ");
+  const far = [done > 0 ? worksText(done, ar) : null, totalTasks > 0 ? (stages ? stagesInShort(stages, ar) : `${pct}%`) : null].filter(Boolean).join(ar ? arabic`، ` : ", ");
   return (
     <li>
       <Fold

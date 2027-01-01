@@ -13,9 +13,9 @@ import {
 const INFRA_ERRORS = [
   'HTTP 502: The "project-checkout" environment provider for proj_x did not decide within 10000ms',
   "TypeError: fetch failed",
-  "DESKTOP-GB9AUR7 is not connected (its daemon disconnected 1 s ago) (step: thread create)",
+  "DESKTOP-EXAMPLE is not connected (its daemon disconnected 1 s ago) (step: thread create)",
   "RoomRequestTimeoutError: Cloudroom request timed out after 75 seconds",
-  "Host DESKTOP-GB9AUR7 is not connected",
+  "Host DESKTOP-EXAMPLE is not connected",
   // T11: lost session / stuck turn/start -> fresh session on the same model, no failover.
   "No conversation found with session ID: 3f1c2a9e-7b1d-4c55-9a0e-2d6f1e8b4c10",
   "JSON-RPC request timed out: turn/start",

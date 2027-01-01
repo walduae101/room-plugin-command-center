@@ -536,4 +536,19 @@ describe("an owner click reaches the GMs exactly once", () => {
       expect(everything).toContain(`Agent message ${i} ${"x".repeat(1400)}`);
     }
   });
+
+  it("tells a manager whole lines about his latest acts, as many as the room takes", () => {
+    const db = createTestDb();
+    for (const what of ["Start the shop", "Wait with the phones", "You decide; do not ask me.", "Go on with the shop"])
+      db.recordOwnerDirective({ projectId: null, sourceKind: "decision", actionKind: "give_order", summary: what });
+    const text = (maxChars?: number) => formatOwnerDirectivesForPrompt(db, { maxChars });
+    const whole = text(10_000).split("\n");
+    expect(whole).toHaveLength(5);
+    // The newest one has its place in any case. Half a line would take the room of the owner's rules.
+    for (let room = whole.slice(0, 2).join("\n").length; room < whole.join("\n").length; room += 7) {
+      const lines = text(room).split("\n");
+      expect(lines).toEqual(whole.slice(0, lines.length));
+      expect(lines.join("\n").length).toBeLessThanOrEqual(room);
+    }
+  });
 });

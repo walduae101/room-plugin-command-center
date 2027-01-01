@@ -23,6 +23,7 @@ import {
   type ProjectProfile,
 } from "../src/shared/model";
 import { formatOwnerGateRule, WHO_DECIDES_RULE } from "../src/shared/owner-gates";
+import { answerRule } from "../src/shared/plain-answer";
 import { InteractiveLinkBoundary } from "../src/app/InteractiveThreadChat";
 import { setLocalLocale } from "../src/app/store";
 
@@ -120,8 +121,22 @@ describe("what the Executive GM knows, and his chat inside Cloudroom", () => {
     const asSent = joinInstructions([formatOwnerGateRule("hq_ask_owner_decision"), text], "\n\n");
     expect(asSent).toContain("Project Memory");
     expect(asSent.length).toBeLessThanOrEqual(INSTRUCTIONS_LIMIT);
-    for (const rule of [WHO_DECIDES_RULE, PACE_RULE, BOARD_RECORD_RULE, "He is no specialist and has not followed the work", "Owner Authority Rule", "never straight to the owner", "Your folder is only for reading"]) {
+    for (const rule of [WHO_DECIDES_RULE, PACE_RULE, BOARD_RECORD_RULE, answerRule(snap.locale === "ar"), "Owner Authority Rule", "never straight to the owner", "Your folder is only for reading"]) {
       expect(asSent).toContain(rule);
+    }
+  });
+
+  // He got "48/48 and 200 fingerprints, still on HOLD" as an answer.
+  it("has both kinds of managers begin every answer with plain words in the language of the page", () => {
+    const db = makePortfolioDb();
+    for (const [locale, words] of [["ar", "standard Arabic, never dialect: what he has now"], ["en", "everyday words: what he has now"]] as const) {
+      db.setLocale(locale);
+      const snap = db.getSnapshot();
+      const long = "x".repeat(900);
+      for (const instructions of [formatGmInstructions(snap, null, long, "", long), formatProjectGmInstructions(snap, snap.projects[0]!, long, "", long)]) {
+        expect(instructions).toContain(answerRule(locale === "ar"));
+        expect(instructions).toContain(words);
+      }
     }
   });
 

@@ -116,7 +116,7 @@ export function ReviewFoot({
   /** The work, when it waits for his answer. */
   item: ReviewItem | null;
   /** He may start this work, and nothing above offers it already. With `onBack` he has pressed that elsewhere. */
-  start?: { label: string; force: boolean; onBack?: () => void } | null;
+  start?: { label: string; force: boolean; note?: string; onBack?: () => void } | null;
   board: BoardSnapshot;
   locale: BoardLocale;
   /** Brings the result in front of him again. */
@@ -333,7 +333,7 @@ export function ReviewFoot({
   const askStop: FootButton = { label: ar ? arabic`أوقفه` : "Stop it", quiet: true, onPress: () => setAsking("stop") };
   const startIt: FootButton = {
     label: start?.label ?? "",
-    note: startMatters.length === 0 ? undefined : onceMore,
+    note: startMatters.length === 0 ? start?.note : onceMore,
     bright: start?.force,
     onPress: begin,
   };

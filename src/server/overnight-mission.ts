@@ -162,10 +162,10 @@ async function startNight(
   };
   const snap = db.getSnapshot();
   const wakeAt = findWakeUp(now, wakeUpHour);
-  // A folder that is empty or not here has nothing to lose.
+  // A folder that is empty or not here has nothing to lose, and the copy of a very large one goes on by itself.
   const uncopied = projects.filter(({ projectId }) => {
     const { ok, problem } = points.get(projectId)!;
-    return !ok && problem !== "no_folder" && problem !== "empty_folder";
+    return !ok && problem !== "no_folder" && problem !== "empty_folder" && problem !== "still_saving";
   });
   const more = uncopied.length > 6 ? uncopied.length - 6 : "";
   const mission: OvernightMissionState = {

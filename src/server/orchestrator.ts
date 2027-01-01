@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { criteriaOfHandoff, formatCriteriaForWorker, lockCriteria } from "./acceptance";
+import { formatCheckScope } from "./review-scope";
 import type {
   PluginProviderPermissionMode,
   PluginProviderReasoningLevel,
@@ -69,10 +71,11 @@ import {
   taskName,
 } from "../shared/governance-policy";
 import { findOwnerGate, formatOwnerGateRule, SIGNING_RULE, TEST_DEVICE_RULE, WHO_DECIDES_RULE } from "../shared/owner-gates";
-import { ownerTime } from "../shared/ui-model";
+import { ownerTime, PUT_OFF_BY_MANAGER } from "../shared/ui-model";
 import { OwnerError, putOffByManager, sayInBoardLanguage, stoodStill, workNews, type Say } from "./board-language";
 import type { ExecutiveCenterDb } from "./db";
 import { applyDesignChoice } from "./design-choice";
+import { easyWorkMode, withEasyEffort } from "./easy-work";
 import { agreedBefore, earlierAnswers, forgetAgreement, hasLostAgreement, howToApprove, isStillTalking, isAgreementUnread, isLeftToHim, readForAgreement } from "./earlier-answers";
 import { BoundedMap } from "./bounded-map";
 import { buildAnswerWhenRead } from "./live-board";
@@ -179,7 +182,7 @@ import {
   captureLessonFromFailure,
   formatLessonsForPrompt,
 } from "./project-playbook";
-import { buildTaskExecutionReceipt } from "./verification-harness";
+import { buildTaskExecutionReceipt, listOwnChecks } from "./verification-harness";
 import {
   endsTurnWaitingForAnswer,
   ensureOperationalProjectGmThread,
@@ -3112,6 +3115,11 @@ export async function switchAgentModelMidWork(
         providerId: target.providerId,
         model: target.model,
       });
+      const [now, ...before] = db.getTaskReviewState(task.id).workers;
+      if (now) {
+        const workers = [{ ...now, providerId: target.providerId, model: target.model }, ...before];
+        db.updateTaskReviewState(task.id, { workers });
+      }
     }
     db.logActivity({
       projectId: effectiveProjectId,
@@ -4067,10 +4075,7 @@ function buildStepPrompt(
   const refs = db.listProjectReferenceImages(task.projectId);
   const refBlock = formatProjectReferencesForPrompt(refs);
   const memoryBlock = formatProjectMemoryForPrompt(db.getProjectMemory(task.projectId));
-  const lessonsBlock = formatLessonsForPrompt(
-    db.selectRelevantLessons(task.projectId, task.ownedPaths ?? [], 5),
-    600,
-  );
+  const lessonsBlock = formatLessonsForPrompt(db.selectRelevantLessons(task.projectId, task.ownedPaths ?? [], 5));
   const capabilityPolicy = project
     ? (project.capabilityPolicy ?? defaultCapabilityPolicyForMode(project.autonomyMode))
     : null;
@@ -4081,13 +4086,14 @@ function buildStepPrompt(
     "agent",
     goesOnWithoutComputer(project),
   );
+  const acceptance = db.getTaskAcceptance(task.id);
   const latestHandoff = task.handoffPackets?.[task.handoffPackets.length - 1] ?? null;
   // All of it: no tool of the agent shows a packet, so what is missing here it never learns.
   const handedOver = latestHandoff
     ? [
         ...latestHandoff.risks.map((risk) => `- Risk: ${risk}`),
         latestHandoff.summary ? `- Summary: ${latestHandoff.summary}` : "",
-        ...latestHandoff.acceptanceCriteria.map((criterion) => `- Acceptance criterion: ${criterion}`),
+        ...criteriaOfHandoff(acceptance, latestHandoff).map((criterion) => `- ${acceptance.criteria.length > 0 ? "What it says about the acceptance criteria" : "Acceptance criterion"}: ${criterion}`),
         ...latestHandoff.verifyCommands.map((command) => `- Verify: ${command}`),
         ...latestHandoff.targetFiles.map((file) => `- Target file: ${file}`),
       ].filter(Boolean)
@@ -4185,6 +4191,8 @@ function buildStepPrompt(
     refBlock ? `## Project References\n${refBlock}` : "",
     task.targetOutcome ? `Target Outcome: ${task.targetOutcome}` : "",
     task.description ? `Details:\n${task.description}` : "",
+    step && pipeline ? formatCriteriaForWorker(acceptance, { stepIndex: step.index, steps: pipeline.steps }) : "",
+    step && pipeline && step.index > implementStepIndex(pipeline.steps) ? formatCheckScope(db.listChangeRequests(task.id)) : "",
     step
       ? `\n## Pipeline Step ${step.index + 1}: ${step.name} (${seat?.name ?? step.roleHint})\n${step.promptTemplate}`
       : "",
@@ -4600,8 +4608,8 @@ export async function deferTask(
   const reason = (ar: boolean) => humanizeTechnicalText(until.reason, ar).plain.slice(0, 300);
   const wait = waitReason(
     "held",
-    until.says?.ar ?? `أجّلها مدير المشروع: ${reason(true)}`,
-    until.says?.en ?? `Put off by the project manager: ${reason(false)}`,
+    until.says?.ar ?? `${PUT_OFF_BY_MANAGER.ar}${reason(true)}`,
+    until.says?.en ?? `${PUT_OFF_BY_MANAGER.en}${reason(false)}`,
     { retryAt: until.at, ...(until.questionId ? { questionId: until.questionId } : {}) },
   );
   db.setTaskDependencies(task.id, until.dependsOn);
@@ -4965,7 +4973,8 @@ async function spawnStepAgent(
   ]);
   const prompt = buildStepPrompt(db, task, step, seat, feedback);
   const subtaskCount = db.listSubtasksForTask(task.id).length;
-  const { uncensoredEscalationEnabled, allowCloudCreditsForUncensored } = db.getSmartHarnessPolicy();
+  const policy = db.getSmartHarnessPolicy();
+  const { uncensoredEscalationEnabled, allowCloudCreditsForUncensored } = policy;
   if (
     refusalsByTask.get(task.id)?.next === "uncensored" &&
     !(uncensoredEscalationEnabled && allowCloudCreditsForUncensored)
@@ -4977,12 +4986,19 @@ async function spawnStepAgent(
   const requireUncensored = refusals?.next === "uncensored";
   const refusedBy: ReadonlySet<string> = refusals?.next ? refusals.providerIds : new Set<string>();
   const excludeList = [...refusedBy, ...(opts.excludeProviderId ? [opts.excludeProviderId] : [])];
+  const attempt = opts.attemptOverride ?? task.autoRevisionCount ?? 0;
+  const easyMode = easyWorkMode(policy, {
+    riskLevel: task.riskLevel,
+    subtaskCount,
+    // Another model after an outage is no work that came back.
+    cameBack: (task.autoRevisionCount ?? 0) > 0 || db.listChangeRequests(task.id).length > 0,
+  });
   const execSpec = seat
     ? selectAdaptiveModelCandidates(db, {
         seatId: seat.id,
         projectId: task.projectId,
         riskLevel: task.riskLevel,
-        attemptIndex: opts.attemptOverride ?? task.autoRevisionCount ?? 0,
+        attemptIndex: attempt,
         excludeProviderIds: excludeList,
         stageName: step?.name ?? "",
         subtaskCount,
@@ -5008,12 +5024,14 @@ async function spawnStepAgent(
     execSpec.candidates = [
       ...orderModelsForRepair(
         execSpec.candidates.slice(0, own).filter(mayTakeOver),
-        opts.attemptOverride ?? task.autoRevisionCount,
+        // Easy work that came back goes to the first model of the list, whichever did it with less effort.
+        easyMode === "full" && attempt <= 1 ? 0 : attempt,
         db.getTaskReviewState(task.id).workers.filter((w) => w.step === stepIndex),
         excludeList,
       ),
       ...execSpec.candidates.slice(own).filter(mayTakeOver),
     ];
+    if (easyMode) execSpec.candidates = withEasyEffort(execSpec.candidates, easyMode);
     if (refusedBy.size > 0 && execSpec.candidates.length === 0 && !opts.preferredModel) {
       // Only models that refused the task are free: it waits for one of the others.
       throw new NoModelAvailableError(
@@ -5043,6 +5061,7 @@ async function spawnStepAgent(
     (execSpec.degradedForSavings ? " [conserve]" : "") +
     (execSpec.promotedReasoning ? " [promoted]" : "") +
     (execSpec.quotaRouted ? " [quota-routed]" : "") +
+    (easyMode === "light" && !requireUncensored ? " [easy work]" : "") +
     (execSpec.ignoredChoices.length > 0
       ? ` [${describeIgnoredChoices(execSpec.ignoredChoices)}]`
       : "");
@@ -5182,12 +5201,14 @@ function recordAgentStart(
     },
     "owner",
   );
+  lockCriteria(db, taskId, db.getPipeline(task.pipelineTemplateId)?.steps ?? [], start.stepIndex);
   const worker = {
     step: start.stepIndex,
     seatId: task.assignedSeatId,
     providerId: start.model?.providerId ?? "",
     model: start.model?.model ?? "",
     effort: start.model?.reasoningLevel ?? "",
+    at: start.startedAt,
   };
   db.updateTaskReviewState(taskId, {
     workers: [worker, ...db.getTaskReviewState(taskId).workers].slice(0, 20),
@@ -6720,7 +6741,8 @@ async function processThreadEvent(
           const receipt = await buildTaskExecutionReceipt(room, db, attempt, { runHarness: true });
           result = {
             environmentId: place.environmentId,
-            status: receipt.harnessPassed === false ? "failed" : "passed",
+            // Checks that the owner did not choose only tell the two attempts apart.
+            status: receipt.harnessPassed === false && listOwnChecks(db, tTask.projectId).length > 0 ? "failed" : "passed",
             receiptPassed: receipt.harnessPassed,
             diffLines: receipt.changedFiles.length,
             summary: receipt.harnessSummary.slice(0, 200),
@@ -7051,13 +7073,16 @@ async function processThreadEvent(
       return true;
     };
     if (keptForOwner()) return;
-    if (modelMeta && !isHostFault) {
+    // A used-up quota or a sign-in says nothing about the model.
+    if (modelMeta && !isHostFault && !pauseKind) {
+      const startedAt = db.getTaskStartState(task.id).started?.at;
       db.recordModelOutcome({
         projectId: task.projectId,
         taskId: task.id,
         seatId: task.assignedSeatId,
         modelKey: modelMeta.modelKey,
         outcome: "failed",
+        durationMs: startedAt ? Date.now() - startedAt : null,
       });
     }
     if (task.threadVisibility === "hidden") {
@@ -7667,8 +7692,12 @@ function describeSubmission(db: ExecutiveCenterDb, task: TaskItem, maxLen = 2_40
     open.length > 0 ? `Open or not checked, as the reports say:\n${shown.text}` : "",
     cutAtWord(reports.filter(Boolean).join("\n"), maxLen),
   ];
+  const { criteria } = db.getTaskAcceptance(task.id);
   return [
     task.lastExecutionReceipt ? `Project checks: ${task.lastExecutionReceipt.harnessSummary}` : "",
+    criteria.length > 0
+      ? `What it has to fulfil:\n${wrapUntrustedData("acceptance_criteria", criteria.map((c) => `- ${c}`).join("\n"), Infinity)}`
+      : "",
     task.criticVerdict === "pass" && !db.getTaskReviewState(task.id).approvable
       ? "The reviewer's pass is not enough here: it was not sure, has not seen all of it, or nothing but the report speaks for the work. Look at the work itself before you decide."
       : "",
@@ -7692,7 +7721,7 @@ function describeRepairsForReview(db: ExecutiveCenterDb, task: TaskItem): string
 }
 
 const REVIEW_DECISIONS =
-  "approve_technical (verified internal work ONLY; never real spend/live deploy/hardware/his accounts/legal/HOLD failure), request_revision (to fix HOLD/gaps), defer_waiting (it waits for other tasks: dependsOn, or for a time: recheckInMinutes), or escalate_owner_decision (ONLY for genuine owner categories in plain non-technical Arabic with 3 clear choices; without ownerChoices he gets the finished work itself to approve)";
+  "approve_technical (verified internal work ONLY; never real spend/live deploy/hardware/his accounts/legal/HOLD failure), request_revision (to fix HOLD/gaps), defer_waiting (it waits for other tasks: dependsOn, or for a time: recheckInMinutes), or escalate_owner_decision (ONLY for genuine owner categories in plain non-technical Arabic with 3 clear choices; without ownerChoices he gets the finished work itself to approve). A caveat that begins with 'Suggestion:' is no reason for request_revision: approve the work, and make a task of its own only from one that a user would meet";
 
 type WaitingReview = { task: TaskItem; reason: string };
 
@@ -8047,16 +8076,6 @@ async function reviewSubmission(
     (!gated || isRiskWithinAutoCap(latestTask.riskLevel, project.autoApproveMaxRisk));
 
   if (mayApproveItself && !verdict.unproven) {
-    const modelMeta = lastModelKeyByTask.get(latestTask.id);
-    if (modelMeta) {
-      db.recordModelOutcome({
-        projectId: latestTask.projectId,
-        taskId: latestTask.id,
-        seatId: latestTask.assignedSeatId,
-        modelKey: modelMeta.modelKey,
-        outcome: "passed",
-      });
-    }
     db.updateTask(
       latestTask.id,
       {
@@ -8101,16 +8120,6 @@ async function reviewSubmission(
     latestTask.autoRevisionCount < effectiveMaxRevisions
   ) {
     const nextRev = latestTask.autoRevisionCount + 1;
-    const modelMeta = lastModelKeyByTask.get(latestTask.id);
-    if (modelMeta) {
-      db.recordModelOutcome({
-        projectId: latestTask.projectId,
-        taskId: latestTask.id,
-        seatId: latestTask.assignedSeatId,
-        modelKey: modelMeta.modelKey,
-        outcome: "revised",
-      });
-    }
     captureLessonFromFailure(db, {
       projectId: latestTask.projectId,
       ownedPaths: latestTask.ownedPaths ?? [],

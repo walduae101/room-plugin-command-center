@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
+import { CRITERIA_RULE, proposeCriteria } from "./acceptance";
 import {
   classifyTaskRisk,
   type ProjectReferenceImage,
@@ -82,8 +83,12 @@ const BOOTSTRAP_PLAN_SCHEMA = {
                   type: "array",
                   items: { type: "string" },
                 },
+                acceptanceCriteria: {
+                  type: "array",
+                  items: { type: "string" },
+                },
               },
-              required: ["title", "targetOutcome", "riskLevel", "subtasks"],
+              required: ["title", "targetOutcome", "riskLevel", "subtasks", "acceptanceCriteria"],
             },
           },
         },
@@ -266,6 +271,7 @@ type PlannedTaskDraft = {
   dependsOnTitles?: string[];
   ownedPaths?: string[];
   subtasks: string[];
+  acceptanceCriteria?: string[];
 };
 
 type PlannedMilestoneDraft = {
@@ -414,6 +420,7 @@ export async function bootstrapGoalPlan(
       "- Do NOT duplicate any already completed, active, or in-review task listed below.",
       "- Do NOT propose rebuilding or overwriting features listed under Already Achieved in Project Memory; respect all User Preferences and Do Not Break constraints; only plan incremental remaining work.",
       "- A title says what the owner gets, in everyday words, up to 60 characters. Codes, file names, tools and versions belong into the outcome, which can be measured.",
+      `- Each task has ${CRITERIA_RULE}`,
       visibleRule,
       `Project: ${project.name}`,
       `Goal:\n${cleanGoal}`,
@@ -431,7 +438,8 @@ export async function bootstrapGoalPlan(
         prompt,
         outputSchema: BOOTSTRAP_PLAN_SCHEMA as unknown as Record<string, never>,
         reasoningEffort: "medium",
-        timeoutMs: 35_000,
+        // A plan of 8 tasks with their criteria took 30 to 49 seconds.
+        timeoutMs: 90_000,
         logLabel: "Goal breakdown",
       });
       const obj = (raw ?? {}) as { milestones?: unknown };
@@ -479,6 +487,7 @@ export async function bootstrapGoalPlan(
                             .slice(0, 12)
                         : undefined,
                       subtasks,
+                      acceptanceCriteria: Array.isArray(to.acceptanceCriteria) ? to.acceptanceCriteria.map((c) => String(c ?? "")) : undefined,
                     };
                   })
                   .filter((x): x is PlannedTaskDraft => x !== null)
@@ -580,6 +589,7 @@ export async function bootstrapGoalPlan(
         riskLevel: tDraft.riskLevel,
         ownedPaths: tDraft.ownedPaths,
       });
+      proposeCriteria(db, task.id, tDraft.acceptanceCriteria, "planner");
       existingTaskTitles.add(tKey);
       createdTaskIdByTitle.set(tKey, task.id);
       if (tDraft.dependsOnTitles && tDraft.dependsOnTitles.length > 0) {

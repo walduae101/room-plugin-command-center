@@ -13,6 +13,7 @@ import {
 import { getCachedCapabilities } from "./capability-registry";
 import type { ExecutiveCenterDb } from "./db";
 import { clampEffortToSupported } from "./efforts";
+import { followClearResults } from "./model-results";
 import { redactSensitiveText } from "./redaction";
 import {
   classifyModelTier,
@@ -370,7 +371,7 @@ export function buildSmartHarnessCandidates(
   const now = Date.now();
   const policy = db.getSmartHarnessPolicy();
   const healthMap = new Map(db.listProviderHealth().map((h) => [h.providerId, h]));
-  const outcomeStats = db.getModelOutcomeStatsMap(args.seatId ?? null, 14);
+  const results = db.getModelOutcomeStatsMap(args.seatId ?? null, 14, args.riskLevel);
   const excludeSet = new Set((args.excludeProviderIds ?? []).filter(Boolean));
   // Effort rises first: the first repairs count as the same work, so its model stays the right one.
   const repairs = Math.max(args.attemptIndex, args.criticRevisionCount ?? 0);
@@ -550,10 +551,6 @@ export function buildSmartHarnessCandidates(
           score -= 80;
         }
         score += Math.round((health.remainingPct / 100) * 30);
-        const stat = outcomeStats.get(`${pid}/${item.model}`);
-        if (stat && stat.passed + stat.failed >= 2) {
-          score += Math.max(-15, Math.min(15, Math.round((stat.rate - 0.5) * 30)));
-        }
       }
 
       planScored.push({
@@ -575,7 +572,8 @@ export function buildSmartHarnessCandidates(
     });
 
     planScored.sort((a, b) => b.score - a.score);
-    const healthyNonExcluded = planScored.filter((s) => !s.blocked && !s.excluded);
+    const inOrder = planScored.filter((s) => !s.blocked && !s.excluded);
+    const healthyNonExcluded = policy.enabled && allowRerank ? followClearResults(inOrder, results) : inOrder;
     const healthyExcluded = planScored.filter((s) => !s.blocked && s.excluded);
     const usable = [...healthyNonExcluded, ...healthyExcluded];
     const ordered = usable.length > 0 ? usable : soonestBackFirst(planScored);
@@ -770,13 +768,6 @@ export function buildSmartHarnessCandidates(
     }
     if (!picked) continue;
 
-    // Apply outcome history adjustment (+/- 10 pts, never flips 100-pt priority slots)
-    const key = `${pid}/${picked.model}`;
-    const stat = outcomeStats.get(key);
-    if (stat && stat.passed + stat.failed >= 2) {
-      score += Math.max(-10, Math.min(10, Math.round((stat.rate - 0.5) * 20)));
-    }
-
     const safeEffort = clampEffortToSupported(
       desiredEffort || picked.defaultReasoningEffort,
       picked.supportedEfforts,
@@ -804,7 +795,8 @@ export function buildSmartHarnessCandidates(
   scored.sort((a, b) => b.score - a.score);
 
   // A blocked slot is offered only when nothing else is left, and excluded ones come last.
-  const healthyNonExcluded = scored.filter((s) => !s.blocked && !s.excluded);
+  const inOrder = scored.filter((s) => !s.blocked && !s.excluded);
+  const healthyNonExcluded = policy.enabled ? followClearResults(inOrder, results) : inOrder;
   const usable = [...healthyNonExcluded, ...scored.filter((s) => !s.blocked && s.excluded)];
   const ordered = usable.length > 0 ? usable : soonestBackFirst(scored);
   const top = ordered[0];

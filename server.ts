@@ -126,6 +126,7 @@ import {
 } from "./src/server/interaction-bridge";
 import { clearPhonePushCooldowns } from "./src/server/phone-push";
 import { sendScreenNotice } from "./src/server/screen-notice";
+import { missingStageNote, refusedStage } from "./src/server/stage-links";
 import { changeDailyLimit, clearCostGovernorState, endBudgetPause, isDailyBudgetUsedUp, stopForBudget } from "./src/server/cost-governor";
 import { chooseChecks, parseSafeVerifyCommand } from "./src/server/verification-harness";
 import {
@@ -141,6 +142,10 @@ import {
   windowsInUse,
   withWindowsInUse,
 } from "./src/server/provider-telemetry";
+import { refusedAddition } from "./src/server/review-scope";
+import { changeCriteria, CRITERIA_RULE, CRITERION_CHARS, MOST_CRITERIA, proposeCriteria } from "./src/server/acceptance";
+import { removeLeftTemp } from "./src/server/check-temp";
+import { takeBackLentPackages } from "./src/server/lent-packages";
 import { selectAdaptiveModelCandidates } from "./src/server/adaptive-router";
 import {
   explainNoModel,
@@ -243,6 +248,9 @@ import {
 } from "./src/server/orchestrator";
 import { asHeMeant, decisionAnswerIntent } from "./src/server/owner-answers";
 import { nameTasksForOwner } from "./src/server/task-names";
+import { makeTeamRules } from "./src/server/team-rules";
+import { createDailyCopies } from "./src/server/daily-copies";
+import { BOARD_COPY_AT, createBoardBackup, openWithCopy } from "./src/server/board-backup";
 import { findOpenDuplicate } from "./src/server/task-duplicates";
 import { findTaskHold, keepFeedback, ownerSessionWait, waitReason } from "./src/server/task-start";
 import {
@@ -926,6 +934,14 @@ const TITLE_PARAMETER = {
     "What the owner gets from it, in everyday words of his language, up to 60 characters: he reads it on his first page. Codes, file names, tools and versions belong into the description.",
 };
 
+const CRITERIA_PARAMETER = {
+  type: "array",
+  items: { type: "string" },
+  maxItems: MOST_CRITERIA,
+  description: CRITERIA_RULE,
+};
+const criteriaField = z.array(z.string().trim().min(1).max(CRITERION_CHARS)).max(MOST_CRITERIA);
+
 const OWNER_GATE_PARAMETER = {
   type: "string",
   enum: [...OWNER_GATE_CATEGORIES],
@@ -994,11 +1010,13 @@ export default async function plugin(room: RoomPluginApi) {
     void takeOver(room, database, oldBoard);
     return;
   }
-  const db = new ExecutiveCenterDb(database);
+  const db = openWithCopy(database, () => new ExecutiveCenterDb(database), (text) => room.log.warn(text));
   const cameFromOldId = rememberTakeOver(room, db);
   await db.migrateLegacyKvIfNeeded(room.storage.kv);
 
   let disposed = false;
+  takeBackLentPackages(db, (text) => room.log.warn(text));
+  void removeLeftTemp(db);
   const projectSync = createProjectSync(room, db, {
     isDisposed: () => disposed,
     onFolderChanged: (projectId) => iconCache.invalidate(projectId),
@@ -1822,6 +1840,7 @@ export default async function plugin(room: RoomPluginApi) {
               dependsOn: { type: "array", items: { type: "string" } },
               ownedPaths: { type: "array", items: { type: "string" } },
               subtasks: { type: "array", items: { type: "string" } },
+              acceptanceCriteria: CRITERIA_PARAMETER,
               allowDuplicate: { type: "boolean" },
             },
             required: ["title"],
@@ -1835,6 +1854,7 @@ export default async function plugin(room: RoomPluginApi) {
             properties: {
               taskId: { type: "string" },
               title: TITLE_PARAMETER,
+              milestoneId: { type: "string", description: "The stage it belongs to." },
               targetOutcome: { type: "string" },
               priority: { type: "integer", minimum: 1, maximum: 3 },
               dependsOn: {
@@ -1844,6 +1864,10 @@ export default async function plugin(room: RoomPluginApi) {
               },
               addSubtasks: { type: "array", items: { type: "string" } },
               removeSubtaskIds: { type: "array", items: { type: "string" } },
+              acceptanceCriteria: {
+                ...CRITERIA_PARAMETER,
+                description: "The whole new list. Only when the old one is wrong or what is wanted has changed, not to let unfinished work pass. Your reason is kept with it.",
+              },
             },
             required: ["taskId"],
           },
@@ -1872,6 +1896,7 @@ export default async function plugin(room: RoomPluginApi) {
                   dependsOn: z.array(z.string().max(120)).max(30).optional(),
                   ownedPaths: z.array(z.string().max(300)).max(30).optional(),
                   subtasks: z.array(z.string().trim().min(1).max(FIELD_LIMITS.subtaskTitle)).max(8).optional(),
+                  acceptanceCriteria: criteriaField.optional(),
                   allowDuplicate: z.boolean().optional(),
                 })
                 .strict(),
@@ -1884,11 +1909,13 @@ export default async function plugin(room: RoomPluginApi) {
                 .object({
                   taskId: z.string().min(1).max(120),
                   title: z.string().trim().min(1).max(200).optional(),
+                  milestoneId: z.string().min(1).max(120).optional(),
                   targetOutcome: z.string().max(FIELD_LIMITS.taskTarget).optional(),
                   priority: z.number().int().min(1).max(3).optional(),
                   dependsOn: z.array(z.string().max(120)).max(30).optional(),
                   addSubtasks: z.array(z.string().trim().min(1).max(FIELD_LIMITS.subtaskTitle)).max(8).optional(),
                   removeSubtaskIds: z.array(z.string().min(1).max(120)).max(8).optional(),
+                  acceptanceCriteria: criteriaField.min(1).optional(),
                 })
                 .strict(),
             )
@@ -1939,6 +1966,7 @@ export default async function plugin(room: RoomPluginApi) {
           dependsOn: t.dependsOn,
           ownedPaths: t.ownedPaths,
         });
+        proposeCriteria(db, created.id, t.acceptanceCriteria, "manager");
         for (const subTitle of t.subtasks ?? []) {
           db.createSubtask({
             taskId: created.id,
@@ -1960,6 +1988,17 @@ export default async function plugin(room: RoomPluginApi) {
         }
         if (existing.stage === "done") {
           rejectedIds.push({ id: u.taskId, reason: "Completed (done) tasks cannot be modified" });
+          continue;
+        }
+        // The stage says only where it stands in the plan, so it may change while the task waits for him.
+        if (u.milestoneId) {
+          const refused = refusedStage(db, d.projectId, u.milestoneId);
+          if (refused) rejectedIds.push({ id: existing.id, reason: refused });
+          else db.updateTask(existing.id, { milestoneId: u.milestoneId }, "gm");
+        }
+        const { taskId: _task, milestoneId, ...others } = u;
+        if (milestoneId && Object.keys(others).length === 0) {
+          updatedTaskIds.push(existing.id);
           continue;
         }
         const waitsForHim = isHeldByOwner(existing) ? null : ownerHoldRefusal(db, existing.id);
@@ -1996,7 +2035,10 @@ export default async function plugin(room: RoomPluginApi) {
             }
           }
         }
-        for (const subTitle of u.addSubtasks ?? []) {
+        if (u.acceptanceCriteria) changeCriteria(db, existing, u.acceptanceCriteria, d.reason);
+        const noMore = u.addSubtasks?.length ? refusedAddition(db, existing) : null;
+        if (noMore) rejectedIds.push({ id: existing.id, reason: noMore });
+        for (const subTitle of noMore ? [] : (u.addSubtasks ?? [])) {
           db.createSubtask({
             taskId: existing.id,
             title: subTitle,
@@ -2053,6 +2095,7 @@ export default async function plugin(room: RoomPluginApi) {
         removedTaskIds,
         rejectedIds,
         ...(refusedDependsOn.length > 0 ? { refusedDependsOn, note: REFUSED_DEPENDENCIES_NOTE } : {}),
+        ...missingStageNote(db, d.projectId, addedTaskIds),
       });
     },
   });
@@ -2084,6 +2127,7 @@ export default async function plugin(room: RoomPluginApi) {
         humanOnlyJustification: { type: "string" },
         dependsOn: { type: "array", items: { type: "string" } },
         ownedPaths: { type: "array", items: { type: "string" } },
+        acceptanceCriteria: CRITERIA_PARAMETER,
         allowDuplicate: { type: "boolean" },
         productChange: {
           type: "string",
@@ -2111,13 +2155,14 @@ export default async function plugin(room: RoomPluginApi) {
           humanOnlyJustification: z.string().max(400).optional(),
           dependsOn: z.array(z.string().max(120)).max(30).optional(),
           ownedPaths: z.array(z.string().max(300)).max(30).optional(),
+          acceptanceCriteria: criteriaField.optional(),
           allowDuplicate: z.boolean().optional(),
           productChange: z.string().max(400).optional(),
         })
         .strict()
         .safeParse(params);
       if (!parsed.success) return invalidCall(parsed.error);
-      const { allowDuplicate, productChange, ...wanted } = parsed.data;
+      const { allowDuplicate, productChange, acceptanceCriteria, ...wanted } = parsed.data;
       const scope = assertCallerProjectScope(context, {
         targetProjectId: wanted.projectId,
         allowedRoles: ["gm", "project_gm"],
@@ -2158,6 +2203,7 @@ export default async function plugin(room: RoomPluginApi) {
         parsed.data.description,
       );
       const task = db.createTask({ ...wanted, riskLevel: normalizedRisk });
+      proposeCriteria(db, task.id, acceptanceCriteria, "manager");
       const refusedDependsOn = findRefusedDependencies(task, wanted.dependsOn);
       publishSnapshot(room, db);
       const proj = db.getProject(task.projectId);
@@ -2172,6 +2218,7 @@ export default async function plugin(room: RoomPluginApi) {
         ok: true,
         ...(refusedDependsOn.length > 0 ? { refusedDependsOn, note: REFUSED_DEPENDENCIES_NOTE } : {}),
         ...(gameNote ? { gameNote } : {}),
+        ...missingStageNote(db, task.projectId, [task.id]),
         task,
       });
     },
@@ -2234,6 +2281,9 @@ export default async function plugin(room: RoomPluginApi) {
         }
         if (d.action === "add") {
           if (!d.taskId || !d.title) return toolError("taskId and title required.");
+          const extended = db.getTask(d.taskId);
+          const noMore = extended && d.ownerKind !== "human" ? refusedAddition(db, extended) : null;
+          if (noMore) return toolError(noMore);
           if (d.ownerKind === "human") {
             const evalRes = evaluateHumanOnlyClaim({
               title: d.title,
@@ -4428,6 +4478,7 @@ export default async function plugin(room: RoomPluginApi) {
             summary: hp.summary ?? summary,
             createdAt: Date.now(),
           });
+          proposeCriteria(db, currentTask.id, hp.acceptanceCriteria, "worker");
         }
         // Bind the receipt to the submitting thread before the pipeline advances.
         if (context?.threadId) {
@@ -4971,6 +5022,7 @@ export default async function plugin(room: RoomPluginApi) {
             autoModelPlanMode: policy.autoModelPlanMode,
             autoModelPlan: policy.autoModelPlan,
             allowSmartRerankWithinPlan: policy.allowSmartRerankWithinPlan,
+            lighterEasyWork: policy.lighterEasyWork,
             uncensoredModelPlan: policy.uncensoredModelPlan,
             allowCloudCreditsForStandardTasks: policy.allowCloudCreditsForStandardTasks,
             allowCloudCreditsForUncensored: policy.allowCloudCreditsForUncensored,
@@ -5233,6 +5285,10 @@ export default async function plugin(room: RoomPluginApi) {
   });
 
   const selfUpdater = createSelfUpdater(room);
+  const dailyCopies = createDailyCopies(room, db, () => disposed);
+  const boardBackup = createBoardBackup(room, database, (at) => {
+    if (!disposed) db.setMeta(BOARD_COPY_AT, String(at));
+  });
   const machineLimiter = new MachineLimiter({
     readPercent: () => normalizeMachineLimit(db.getMeta(MACHINE_LIMIT_META) ?? undefined),
     log: room.log,
@@ -6948,9 +7004,12 @@ export default async function plugin(room: RoomPluginApi) {
       if (disposed) return;
       void machineLimiter.check();
       projectSync.syncIfDue();
+      void boardBackup.tick();
+      void dailyCopies.tick();
       // Not awaited: it can take minutes, and the watchdog has to look after the agents meanwhile.
       void workspaceCare.tick();
       nameTasksForOwner(room, db).catch(() => undefined);
+      makeTeamRules(room, db).then((made) => made > 0 && publishSnapshot(room, db), () => undefined);
       heldActions.sweep().catch((err) => {
         if (!disposed) room.log.warn(`Could not look after what the owner pressed: ${redactError(err)}`);
       });
@@ -6960,6 +7019,7 @@ export default async function plugin(room: RoomPluginApi) {
       if (sweepInFlight) return;
       try {
         await sweepOnce();
+        if (!disposed) db.quality.write();
         if (!disposed) await signIns.look();
         if (!disposed) await selfUpdater.maybeCheck();
       } catch (err) {

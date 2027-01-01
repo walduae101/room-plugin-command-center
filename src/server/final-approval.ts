@@ -7,6 +7,7 @@ import { saidNo } from "../shared/owner-meaning";
 import { latestResults } from "../shared/latest-results";
 import { isOpenDeviceCheck } from "../shared/owner-gates";
 import {
+  areProjectChecks,
   describeCheckResult,
   isMergeStuck,
   isMergeUnderWay,
@@ -122,7 +123,7 @@ function buildFinalApprovalUiSpec(db: ExecutiveCenterDb, projectId: string): Int
       title: ar ? "الفحوص التي شُغّلت فعلًا" : "Checks that really ran",
       steps: order.slice(0, 8).map((t) => ({
         actor: clip(taskName(t), 80),
-        summary: clip(describeCheckResult(t.lastExecutionReceipt!, true, ar), 260),
+        summary: clip(describeCheckResult(t.lastExecutionReceipt!, areProjectChecks(t.lastExecutionReceipt!, project?.verifyCommands ?? []), ar), 260),
         outcome: t.lastExecutionReceipt!.harnessPassed === true ? "passed" : t.lastExecutionReceipt!.harnessPassed === false ? "failed" : "tried",
       })),
     });

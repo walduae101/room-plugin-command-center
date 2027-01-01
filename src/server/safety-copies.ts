@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
 import fs, { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +18,19 @@ import { inOrder } from "./in-order";
 // These two files import each other: nothing here may use it while the files are being loaded.
 import { publishSnapshot } from "./orchestrator";
 import { redactSensitiveText } from "./redaction";
+import {
+  SafetyStop,
+  addFiles,
+  copyIndex,
+  joinZ,
+  openGit,
+  openPrivate,
+  splitZ,
+  type FolderState,
+  type Git,
+  type Place,
+} from "./safety-git";
+import { SOURCE_LIMITS, forSource, holdsSource, readSource, sourceBytes, storeBytes } from "./source-copy";
 import { OLD_ID } from "./workspaces";
 
 const MB = 1024 * 1024;
@@ -33,6 +45,7 @@ export const SAFETY_LIMITS = {
   /** Points somebody asked for or that mark a big step, and points made before single starts. */
   chosenPoints: 10,
   automaticPoints: 20,
+  dailyPoints: 7,
   /** Single starts wait this long before they try a folder again that was too big, or that took too long. */
   retryTooLargeMs: 6 * 3_600_000,
   /** Shorter, because a busy computer is enough to make a save slow. */
@@ -43,96 +56,16 @@ export const HEAD_REFS = "refs/executive-center/checkpoints/";
 const WORK_REFS = "refs/executive-center/dirty-checkpoints/";
 /** Points of older versions have no milliseconds and no reason in their name. */
 const POINT_ID_RE = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)(?:-(\d{3})-([a-z0-9_]{1,40}))?$/;
-const AUTOMATIC_REASONS = new Set([
-  "",
-  "pre_dispatch",
-  "worktree_fallback",
-  "pre_merge_train",
-]);
+/** Folders that are too large for a copy before every start get one a day. */
+export const DAILY = "daily";
+const START_REASONS = new Set(["", "pre_dispatch", "worktree_fallback", "pre_merge_train"]);
+const AUTOMATIC_REASONS = new Set([...START_REASONS, DAILY]);
 
 const PLUGIN_IDENTITY = {
   GIT_AUTHOR_NAME: "Executive Center",
   GIT_AUTHOR_EMAIL: "executive-center@localhost",
   GIT_COMMITTER_NAME: "Executive Center",
   GIT_COMMITTER_EMAIL: "executive-center@localhost",
-};
-
-/** The save cannot go on; `problem` is what the owner reads, the message is for the log. */
-class SafetyStop extends Error {
-  constructor(
-    readonly problem: SafetyProblem,
-    detail: string = problem,
-  ) {
-    super(detail);
-  }
-}
-
-type GitCall = { input?: string; env?: Record<string, string>; soft?: boolean };
-/** Rejects when Git fails, unless the call is `soft`. */
-type Git = (args: string[], call?: GitCall) => Promise<{ ok: boolean; out: string }>;
-
-/** No hooks, no file watcher, no index parts next to the owner's: Git only does what is asked here. */
-const QUIET_GIT = [
-  "core.hooksPath=/dev/null",
-  "core.fsmonitor=false",
-  "core.splitIndex=false",
-  "core.safecrlf=false",
-  "core.longpaths=true",
-  // No cleaning up in the background after a commit.
-  "gc.auto=0",
-  "maintenance.auto=false",
-];
-
-function openGit(cwd: string, deadline: number, location: string[] = [], config: string[] = []): Git {
-  const flags = [...location, ...[...QUIET_GIT, ...config].flatMap((entry) => ["-c", entry])];
-  const base: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
-  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"]) {
-    delete base[name];
-  }
-  return (args, call = {}) =>
-    new Promise((resolve, reject) => {
-      const left = deadline - Date.now();
-      if (left <= 0) return reject(new SafetyStop("timeout"));
-      const child = execFile(
-        "git",
-        [...flags, ...args],
-        {
-          cwd,
-          env: { ...base, ...call.env },
-          timeout: left,
-          killSignal: "SIGKILL",
-          windowsHide: true,
-          maxBuffer: 64 * MB,
-        },
-        (err, stdout, stderr) => {
-          if (!err) return resolve({ ok: true, out: stdout });
-          const code: unknown = err.code;
-          if (code === "ENOENT") return reject(new SafetyStop("git_missing"));
-          if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return reject(new SafetyStop("too_large"));
-          if (err.killed) return reject(new SafetyStop("timeout"));
-          if (call.soft) return resolve({ ok: false, out: stdout });
-          reject(new SafetyStop("failed", `git ${args[0]}: ${stderr.trim()}`));
-        },
-      );
-      // Git may stop reading early; its exit code tells why.
-      child.stdin?.on("error", () => undefined);
-      child.stdin?.end(call.input ?? "");
-    });
-}
-
-const splitZ = (out: string) => out.split("\0").filter(Boolean);
-const joinZ = (paths: string[]) => paths.map((p) => `${p}\0`).join("");
-
-/** Where a project's points live and how Git reaches them. All paths are relative to `top`. */
-type Place = {
-  store: SafetyStore;
-  top: string;
-  /** The project folder inside `top`, "" or "apps/shop/". */
-  prefix: string;
-  gitDir: string;
-  /** The commit the owner's repository is at; null without one and in a private store. */
-  head: string | null;
-  git: Git;
 };
 
 /** The repository the project folder belongs to, or null when it has none of its own. */
@@ -182,14 +115,6 @@ async function privateRepository(
   return { store: "private", top: folder, prefix: "", gitDir, head: null, git };
 }
 
-const openPrivate = (gitDir: string, workTree: string, deadline: number) =>
-  openGit(
-    workTree,
-    deadline,
-    [`--git-dir=${gitDir}`, `--work-tree=${workTree}`],
-    ["core.autocrlf=false", "core.compression=1"],
-  );
-
 /** Build results, under names that people also use for work of their own. */
 const BUILD_OUTPUT = ["dist", "build", "out", "target", "coverage"];
 
@@ -215,42 +140,6 @@ const SOURCE_FILE_RE =
   /\.(?:[cm]?[jt]sx?|vue|svelte|py|rb|php|go|rs|java|kt|swift|dart|cs|c|cc|cpp|h|hpp|html?|s?css|sql|md)$/i;
 const isSecret = (file: string, tracked: boolean) =>
   isSensitiveLocalFile(file) && !(tracked && SOURCE_FILE_RE.test(file));
-
-/** A copy that Git trusts no more than the original: files changed in the same second are read again. */
-async function copyIndex(from: string, to: string): Promise<void> {
-  const st = await fsp.stat(from).catch(() => null);
-  if (!st) return;
-  await fsp.copyFile(from, to);
-  await fsp.utimes(to, st.atime, new Date(st.mtimeMs - 2000));
-}
-
-/** Puts files into the index and returns those Git cannot read: a locked file must not cost all others. */
-async function addFiles(git: Git, env: Record<string, string>, paths: string[]): Promise<string[]> {
-  const refused: string[] = [];
-  const add = async (part: string[]): Promise<void> => {
-    if (part.length === 0) return;
-    // When file after file is refused, the reason is not the files: then the whole save fails.
-    const soft = part.length > 1 || refused.length < 50;
-    const args = ["update-index", "--add", "--remove", "--replace", "-z", "--stdin"];
-    if ((await git(args, { env, input: joinZ(part), soft })).ok) return;
-    if (part.length === 1) {
-      refused.push(...part);
-      return;
-    }
-    const half = part.length >> 1;
-    await add(part.slice(0, half));
-    await add(part.slice(half));
-  };
-  await add(paths);
-  return refused;
-}
-
-type FolderState = {
-  tree: string;
-  /** Private copy: files in it. Git project: changed, new and deleted files beyond the last commit. */
-  count: number;
-  leftOut: string[];
-};
 
 /**
  * Ends a save that can only fail. Git lists the whole folder before anybody learns how many files it holds,
@@ -313,7 +202,8 @@ async function readFolder(
   }
 
   const paths = [...new Set([...changed, ...others])];
-  if (paths.length > times * SAFETY_LIMITS.files) throw new SafetyStop("too_large", `${paths.length} files`);
+  // A private copy has been counted above. Here its list also has what the last copy held and is gone since.
+  if (own && paths.length > times * SAFETY_LIMITS.files) throw new SafetyStop("too_large", `${paths.length} files`);
   const files: Array<{ path: string; size: number; gone: boolean }> = [];
   const replaced: string[] = [];
   const check = async (p: string) => {
@@ -421,10 +311,15 @@ const deleteRefs = (git: Git, points: Point[]) =>
 async function dropOldPoints(place: Place, points: Point[], keep: string[]): Promise<void> {
   let chosen = 0;
   let automatic = 0;
-  const isOld = (point: Point, position: number) => {
-    const over = AUTOMATIC_REASONS.has(point.reason)
+  let daily = 0;
+  const isOver = ({ reason }: Point) => {
+    if (reason === DAILY) return ++daily > SAFETY_LIMITS.dailyPoints;
+    return AUTOMATIC_REASONS.has(reason)
       ? ++automatic > SAFETY_LIMITS.automaticPoints
       : ++chosen > SAFETY_LIMITS.chosenPoints;
+  };
+  const isOld = (point: Point, position: number) => {
+    const over = isOver(point);
     return over && position > 0 && !refsOf(point).some((ref) => keep.includes(ref));
   };
   const old = new Set(points.filter(isOld));
@@ -432,17 +327,18 @@ async function dropOldPoints(place: Place, points: Point[], keep: string[]): Pro
   if (place.store !== "private") return;
 
   const { git } = place;
-  const look = async () => {
-    const { out } = await git(["count-objects", "-v"]);
-    const value = (name: string) => Number(new RegExp(`^${name}: (\\d+)`, "m").exec(out)?.[1] ?? 0);
-    const bytes = (value("size") + value("size-pack")) * 1024;
-    return { tooBig: bytes > SAFETY_LIMITS.privateStoreBytes, untidy: value("count") > 5000 || value("packs") > 20 };
-  };
-  const now = await look();
-  if (!now.tooBig && !now.untidy) return;
-  await git(["gc", "-q", "--prune=now"]);
+  const ofSource = await holdsSource(place);
+  const most = ofSource ? 2 * (await sourceBytes(place)) : SAFETY_LIMITS.privateStoreBytes;
+  const isTooBig = async () => (await storeBytes(place)) > most;
+  const { out } = await git(["count-objects", "-v"]);
+  const value = (name: string) => Number(new RegExp(`^${name}: (\\d+)`, "m").exec(out)?.[1] ?? 0);
+  const tooBig = await isTooBig();
+  if (!tooBig && value("count") <= 5000 && value("packs") <= (ofSource ? 100 : 20)) return;
+  // Tens of gigabytes are not written anew only to put small things together.
+  const keepLarge = ofSource && !tooBig ? ["-c", "gc.bigPackThreshold=256m"] : [];
+  await git([...keepLarge, "gc", "-q", "--prune=now"]);
   let left = points.filter((point) => !old.has(point));
-  while (left.length > 1 && (await look()).tooBig) {
+  while (left.length > 1 && (await isTooBig())) {
     const half = left.length >> 1;
     await deleteRefs(git, left.slice(-half));
     left = left.slice(0, -half);
@@ -460,6 +356,7 @@ async function savePoint(
   reason: string,
   deadline: number,
   keep: string[] = [],
+  ofSource: { isStopped: () => boolean } | null = null,
 ): Promise<SavedPoint> {
   const { git, head } = place;
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "cc-safety-"));
@@ -467,7 +364,10 @@ async function savePoint(
     const index = path.join(tmp, "index");
     const env = { GIT_INDEX_FILE: index };
     await copyIndex(path.join(place.gitDir, "index"), index);
-    const state = await readFolder(place, env, foldersToSkip(db, place), deadline);
+    const skip = foldersToSkip(db, place);
+    const state = ofSource
+      ? await readSource(place, index, skip, SAFETY_LIMITS.fileBytes, (p) => isSecret(p, false), deadline, ofSource.isStopped)
+      : await readFolder(place, env, skip, deadline);
     if (!head && state.count === 0) {
       throw new SafetyStop(state.leftOut.length > 0 ? "nothing_saved" : "empty_folder");
     }
@@ -541,6 +441,36 @@ export type SafetyCheckpointResult = {
   error?: string;
 };
 
+/** What is under way for folders that are too large for a whole copy. It takes minutes, so nobody has to wait for it. */
+const largeCopies = new Map<string, Promise<SafetyCheckpointResult>>();
+
+/** The copy that is being made, or word that it goes on when it takes longer than the one who asked can wait. */
+async function answerBy(copy: Promise<SafetyCheckpointResult>, deadline: number, ar: boolean): Promise<SafetyCheckpointResult> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<SafetyCheckpointResult>((resolve) => {
+    timer = setTimeout(() => resolve(notSaved("still_saving", ar)), Math.max(0, deadline - Date.now()));
+  });
+  try {
+    return await Promise.race([copy, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function notSaved(problem: SafetyProblem, ar: boolean): SafetyCheckpointResult {
+  const error = safetyProblemText(problem, ar);
+  return {
+    ok: false,
+    checkpointRef: null,
+    checkpointSha: null,
+    dirtyCheckpointRef: null,
+    dirtyFileCount: 0,
+    problem,
+    message: error,
+    error,
+  };
+}
+
 /** By folder: a project that moves to another folder starts afresh. */
 const pausedStarts = new Map<string, { until: number; problem: SafetyProblem }>();
 
@@ -554,7 +484,7 @@ function projectFolder(db: ExecutiveCenterDb, projectId: string): string {
 }
 
 function savedText(place: Place, saved: SavedPoint, reason: string, ar: boolean): string {
-  const { count, leftOut } = saved.state;
+  const { count, leftOut, gaps } = saved.state;
   const why = safetyReasonText(reason, ar);
   const nested = place.store === "git" ? (ar ? "، أو مجلدات لها Git خاص بها" : ", or folders with their own Git") : "";
   const out =
@@ -563,6 +493,11 @@ function savedText(place: Place, saved: SavedPoint, reason: string, ar: boolean)
       : ar
         ? ` خارجها: ${leftOut.length} (ملفات أسرار أو كبيرة جدًا أو مقفلة${nested}).`
         : ` Left out: ${leftOut.length} (secret, very large or locked files${nested}).`;
+  if (gaps) {
+    return ar
+      ? `حُفظت نسخة أمان من المشروع في مجلد Executive Center (${why}). الملفات فيها: ${count}. ما ليس فيها مذكور في «نقاط الأمان».`
+      : `Safety copy of the project saved in Executive Center's own folder (${why}). Files in it: ${count}. What is not in it is listed under "Safety points".`;
+  }
   if (place.store === "private") {
     return ar
       ? `حُفظت نسخة أمان في مجلد Executive Center (${why}). الملفات فيها: ${count}.${out} لا تشمل الملفات المؤقتة وما يستطيع المشروع أن يُنشئه من جديد.`
@@ -614,42 +549,49 @@ export async function createSafetyCheckpoints(
   return results;
 }
 
+/** A folder that is too large for a whole copy, whose source has been copied. Git needs no such copy. */
+function isCopiedDaily(db: ExecutiveCenterDb, projectId: string): boolean {
+  const memory = db.getProjectMemory(projectId);
+  if (memory?.safetyStore !== "private" || !memory.safetyGaps) return false;
+  const folder = db.getProject(projectId)?.sourcePath;
+  return !folder || !fs.existsSync(path.join(folder, ".git"));
+}
+
 async function saveAndReport(
   room: RoomPluginApi,
   db: ExecutiveCenterDb,
   projectId: string,
   reason: string,
   sharedDeadline?: number,
+  isStopped: () => boolean = () => false,
 ): Promise<SafetyCheckpointResult> {
   const ar = db.getLocale() === "ar";
-  const automatic = AUTOMATIC_REASONS.has(reason);
-  const report = (kind: string, summary: string) => {
+  const isStart = START_REASONS.has(reason);
+  const answerAt = sharedDeadline ?? Date.now() + SAFETY_LIMITS.timeoutMs;
+  const underWay = largeCopies.get(projectId);
+  if (underWay && !isStart) return answerBy(underWay, answerAt, ar);
+  // The copy of the day is what there is. A start makes no other one, and that is no news to anybody.
+  if (underWay || (isStart && isCopiedDaily(db, projectId))) return notSaved("too_large", ar);
+
+  const tell = (kind: string, summary: string) => {
     db.logActivity({ projectId, taskId: null, actorSeatId: "seat_gm", kind, summary });
     publishSnapshot(room, db);
   };
   let store: SafetyStore | null = null;
   let folder = "";
   let tried = false;
-  try {
-    folder = projectFolder(db, projectId);
-    const paused = automatic ? pausedStarts.get(folder) : undefined;
-    if (paused && paused.until > Date.now()) throw new SafetyStop(paused.problem, "not tried again yet");
-    tried = true;
-    const deadline = sharedDeadline ?? Date.now() + SAFETY_LIMITS.timeoutMs;
-    const own = await ownRepository(folder, deadline);
-    store = own ? "git" : "private";
-    const place = own ?? (await privateRepository(db, projectId, folder, deadline));
-    const saved = await savePoint(db, projectId, place, reason, deadline);
-    const { point, state, unchanged } = saved;
+
+  const saved = (place: Place, result: SavedPoint): SafetyCheckpointResult => {
+    const { point, state, unchanged } = result;
     pausedStarts.delete(folder);
-    db.setProjectSafetyState(projectId, store, null);
+    db.setProjectSafetyState(projectId, store, null, state.gaps);
     const checkpointRef = HEAD_REFS + point.id;
     const checkpointSha = store === "git" ? point.head!.sha : null;
     let message = ar ? "لم يتغيّر شيء منذ آخر نقطة أمان." : "Nothing has changed since the newest safety point.";
     if (!unchanged) {
-      message = savedText(place, saved, reason, ar);
+      message = savedText(place, result, reason, ar);
       db.updateProjectMemoryCheckpoint(projectId, { ref: checkpointRef, sha: checkpointSha, createdAt: Date.now() });
-      report("git_safety_checkpoint", message);
+      tell("git_safety_checkpoint", message);
     }
     return {
       ok: true,
@@ -657,46 +599,81 @@ async function saveAndReport(
       checkpointSha,
       dirtyCheckpointRef: point.work ? WORK_REFS + point.id : null,
       dirtyFileCount: state.count,
-      store,
+      store: place.store,
       leftOutFileCount: state.leftOut.length,
       unchanged,
       message,
     };
-  } catch (err) {
+  };
+
+  const failed = (err: unknown): SafetyCheckpointResult => {
     const problem = err instanceof SafetyStop ? err.problem : "failed";
-    const error = safetyProblemText(problem, ar);
-    if (problem !== "no_folder" && problem !== "empty_folder") {
-      // Out of a time that several projects shared says nothing about this folder.
-      if (tried && (problem === "too_large" || (problem === "timeout" && sharedDeadline === undefined))) {
-        const wait = problem === "timeout" ? SAFETY_LIMITS.retrySlowMs : SAFETY_LIMITS.retryTooLargeMs;
-        pausedStarts.set(folder, { until: Date.now() + wait, problem });
-      }
-      // While nothing new was tried, the line in the log from the first time says it all.
-      if (tried) {
-        room.log.warn(
-          `No safety point for ${projectId} (${reason}): ${problem}: ${redactSensitiveText(String(err)).slice(0, 300)}`,
-        );
-      }
-      if (db.setProjectSafetyState(projectId, store, problem)) {
-        report(
-          "safety_copy_missing",
-          ar
-            ? `تعذّر حفظ نسخة أمان لهذا المشروع. ${error} يستمر العمل دونها.`
-            : `No safety copy of this project could be saved. ${error} Work goes on without it.`,
-        );
-      }
+    // The plugin that starts now makes the copy again.
+    if (isStopped() || problem === "no_folder" || problem === "empty_folder") return notSaved(problem, ar);
+    // Out of a time that several projects shared says nothing about this folder.
+    if (tried && (problem === "too_large" || (problem === "timeout" && sharedDeadline === undefined))) {
+      const wait = problem === "timeout" ? SAFETY_LIMITS.retrySlowMs : SAFETY_LIMITS.retryTooLargeMs;
+      pausedStarts.set(folder, { until: Date.now() + wait, problem });
     }
-    return {
-      ok: false,
-      checkpointRef: null,
-      checkpointSha: null,
-      dirtyCheckpointRef: null,
-      dirtyFileCount: 0,
-      problem,
-      message: error,
-      error,
-    };
+    // While nothing new was tried, the line in the log from the first time says it all.
+    if (tried) {
+      room.log.warn(
+        `No safety point for ${projectId} (${reason}): ${problem}: ${redactSensitiveText(String(err)).slice(0, 300)}`,
+      );
+    }
+    if (db.setProjectSafetyState(projectId, store, problem)) {
+      const error = safetyProblemText(problem, ar);
+      tell(
+        "safety_copy_missing",
+        ar
+          ? `تعذّر حفظ نسخة أمان لهذا المشروع. ${error} يستمر العمل دونها.`
+          : `No safety copy of this project could be saved. ${error} Work goes on without it.`,
+      );
+    }
+    return notSaved(problem, ar);
+  };
+
+  /** Until `largeCopies` lets go of it, nothing else reads or writes the store of this project. */
+  const saveSource = async (whole: SafetyStop): Promise<SafetyCheckpointResult> => {
+    try {
+      const deadline = Date.now() + SOURCE_LIMITS.timeoutMs;
+      const place = forSource(await privateRepository(db, projectId, folder, deadline), deadline);
+      return saved(place, await savePoint(db, projectId, place, reason, deadline, [], { isStopped }));
+    } catch (err) {
+      return failed(err instanceof SafetyStop && err.problem === "too_large" ? whole : err);
+    } finally {
+      largeCopies.delete(projectId);
+    }
+  };
+
+  try {
+    folder = projectFolder(db, projectId);
+    const paused = isStart ? pausedStarts.get(folder) : undefined;
+    if (paused && paused.until > Date.now()) throw new SafetyStop(paused.problem, "not tried again yet");
+    tried = true;
+    const own = await ownRepository(folder, answerAt);
+    store = own ? "git" : "private";
+    const place = own ?? (await privateRepository(db, projectId, folder, answerAt));
+    return saved(place, await savePoint(db, projectId, place, reason, answerAt));
+  } catch (err) {
+    if (isStart || store !== "private" || !(err instanceof SafetyStop) || err.problem !== "too_large") return failed(err);
+    const copy = Promise.resolve().then(() => saveSource(err));
+    largeCopies.set(projectId, copy);
+    // Nobody may be waiting for it any more when the plugin stops under it.
+    copy.catch(() => undefined);
+    return answerBy(copy, answerAt, ar);
   }
+}
+
+/** Makes the copy of the day and waits for its end, however long that takes. */
+export async function saveCopyOfTheDay(
+  room: RoomPluginApi,
+  db: ExecutiveCenterDb,
+  projectId: string,
+  isStopped: () => boolean,
+): Promise<void> {
+  await inOrder(projectId, () => saveAndReport(room, db, projectId, DAILY, undefined, isStopped));
+  await largeCopies.get(projectId);
 }
 
 /**
@@ -714,8 +691,17 @@ export async function safetyCopyBeforeStart(
     const folder = db.getProject(projectId)?.sourcePath;
     if (!folder || fs.existsSync(path.join(folder, ".git"))) return "";
   }
-  const res = await createProjectSafetyCheckpoint(room, db, projectId, reason);
-  if (res.ok || res.problem === "no_folder" || res.problem === "empty_folder") return "";
+  if (isCopiedDaily(db, projectId)) {
+    return (
+      "\n\nSAFETY: this project folder is copied once a day, not before every start. " +
+      "Before you overwrite or delete a file that was there before you, keep a copy of it."
+    );
+  }
+  // While the first copy of a large folder is being made, somebody may wait in the line for it. A start does not.
+  if (!largeCopies.has(projectId)) {
+    const res = await createProjectSafetyCheckpoint(room, db, projectId, reason);
+    if (res.ok || res.problem === "no_folder" || res.problem === "empty_folder") return "";
+  }
   return (
     "\n\nSAFETY: there is no safety copy of this project folder. " +
     "Before you overwrite or delete a file that was there before you, keep a copy of it."
@@ -837,6 +823,7 @@ export function restoreProjectSafetyPoint(
   pointId: string,
 ): Promise<SafetyRestoreResult> {
   return inOrder(projectId, async () => {
+    await largeCopies.get(projectId);
     const res = await restorePoint(room, db, projectId, store, pointId);
     if (res.ok && res.restoredFileCount === 0) return res;
     // Cloudroom may have given up on a slow request, so the outcome is written down either way.
@@ -899,9 +886,21 @@ async function restorePoint(
       );
     }
 
+    const isLarge = await holdsSource(place);
+    const savePresent = async (): Promise<SavedPoint> => {
+      const reason = "before_restore";
+      try {
+        return await savePoint(db, projectId, place, reason, deadline, refsOf(point));
+      } catch (err) {
+        if (!isLarge || !(err instanceof SafetyStop) || err.problem !== "too_large") throw err;
+        const until = Date.now() + SOURCE_LIMITS.timeoutMs;
+        const source = forSource(await privateRepository(db, projectId, folder, until), until);
+        return savePoint(db, projectId, source, reason, until, refsOf(point), { isStopped: () => false });
+      }
+    };
     let present = "";
     try {
-      present = (await savePoint(db, projectId, place, "before_restore", deadline, refsOf(point))).state.tree;
+      present = (await savePresent()).state.tree;
     } catch (err) {
       const problem = err instanceof SafetyStop ? err.problem : "failed";
       if (problem !== "empty_folder" && problem !== "nothing_saved") {
@@ -911,7 +910,9 @@ async function restorePoint(
     }
 
     // From here on files change, so this part gets its own, longer limit: it must not end halfway.
-    const { own: project, place: writer } = await locate(Date.now() + 3 * SAFETY_LIMITS.timeoutMs);
+    const { own: project, place: writer } = await locate(
+      Date.now() + (isLarge ? SOURCE_LIMITS.timeoutMs : 3 * SAFETY_LIMITS.timeoutMs),
+    );
     const from = present || (await writer.git(["mktree"])).out.trim();
     const raw = splitZ((await writer.git(["diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", from, target.tree])).out);
     const wantedFiles: PointFile[] = [];
@@ -1125,4 +1126,7 @@ export function createProjectRepository(
 
 /** For a project that the owner has deleted for good. */
 export const removePrivateSafetyCopies = (db: ExecutiveCenterDb, projectId: string): Promise<void> =>
-  inOrder(projectId, () => fsp.rm(privateStorePath(db, projectId), { recursive: true, force: true, maxRetries: 3 }));
+  inOrder(projectId, async () => {
+    await largeCopies.get(projectId);
+    await fsp.rm(privateStorePath(db, projectId), { recursive: true, force: true, maxRetries: 3 });
+  });

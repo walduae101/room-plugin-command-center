@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import type { rpcContract } from "../../server";
-import { computeOrchestrationScorecard, isMergeStuck, mergeStatusLabel, resolveTextDir, taskName, type BoardLocale } from "../shared/ui-model";
+import { computeOrchestrationScorecard, isMergeStuck, mergeStatusLabel, resolveTextDir, safetyPointTime, taskName, type BoardLocale } from "../shared/ui-model";
 import { useModelLists, useModelName } from "./model-settings";
+import { QualityDays } from "./QualityDays";
 import type { OwnerText } from "./owner-errors";
 import { Setting, useSavedSetting } from "./saved-setting";
 import { applySnapshot, useBoardUi } from "./store";
@@ -83,6 +84,7 @@ export function UsageAndQuality({ locale }: { locale: BoardLocale }) {
           {score.doomLoopsCaught > 0 ? (ar ? arabic` أوقفنا ${countOf(score.doomLoopsCaught, ar, { one: arabic`مرة واحدة`, two: arabic`مرتين`, few: arabic`مرات`, many: arabic`مرة`, en: ["", ""] })} وكيلاً كان يكرر نفسه.` : ` Agents that repeated themselves were stopped ${score.doomLoopsCaught} ${score.doomLoopsCaught === 1 ? "time" : "times"}.`) : null}
         </p>
       ) : null}
+      <QualityDays locale={locale} />
       {models.size > 0 ? (
         <ul className="cc-names">
           {most.map(([model, tokens]) => (
@@ -96,6 +98,11 @@ export function UsageAndQuality({ locale }: { locale: BoardLocale }) {
       ) : null}
       <StuckWork locale={locale} />
       <LeftOverWork locale={locale} />
+      {snapshot.boardCopyAt ? (
+        <p className="cc-owner-card-note">
+          {ar ? arabic`تُحفظ نسخة من بيانات اللوحة كل يوم. الأحدث: ${safetyPointTime(snapshot.boardCopyAt, ar)}.` : `The board's data is copied every day. Newest copy: ${safetyPointTime(snapshot.boardCopyAt, ar)}.`}
+        </p>
+      ) : null}
     </>
   );
 }

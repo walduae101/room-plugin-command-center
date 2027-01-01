@@ -133,7 +133,7 @@ describe("The details of a task", () => {
 
   it("sends a note only with the task it was written for, and keeps it until he comes back", async () => {
     const panel = await openPanel();
-    await panel.press("Technical details");
+    await panel.press("More options");
     await panel.press("Approve with a note");
     panel.type(panel.words(), "Only for the map");
     await panel.press("Back");
@@ -145,12 +145,12 @@ describe("The details of a task", () => {
     expect(panel.words()).toBeNull();
     await panel.press("Approve the work");
     expect(panel.sent).toEqual([{ kind: "approve", id: panel.list }]);
-    await panel.press("Technical details");
+    await panel.press("More options");
     expect(panel.evidence().value).toBe("");
 
     await panel.show(panel.map);
     expect(panel.words()?.value).toBe("The map needs a third tab");
-    await panel.press("Technical details");
+    await panel.press("More options");
     expect(panel.evidence().value).toBe("I tried the map");
     await panel.press("Back");
     // What he wrote and did not send stands in front of him before it goes out.
@@ -163,14 +163,14 @@ describe("The details of a task", () => {
 
   it("does not send the note of another task when he approves work that the manager has not checked", async () => {
     const panel = await openPanel();
-    await panel.press("Technical details");
+    await panel.press("More options");
     await panel.press("Approve with a note");
     panel.type(panel.words(), "Only for the map");
 
     panel.db.updateTask(panel.list, { reviewLane: "gm_review" }, "owner");
     await panel.show(panel.list);
     expect(panel.offers("Approve the work")).toBeNull();
-    await panel.press("Technical details");
+    await panel.press("More options");
     await panel.press("Approve it as it is now");
     expect(panel.words()?.value).toBe("");
     expect(panel.words()?.labels?.[0]?.textContent).toContain("The manager has not checked this work yet.");
@@ -242,7 +242,7 @@ describe("The details of a task", () => {
   ])("keeps %s through a failure, a closed panel and an undo, until it is carried out", async (_, opens, sends) => {
     const panel = await openPanel();
     const typed = "Three long sentences.";
-    await panel.press("Technical details");
+    await panel.press("More options");
     await panel.press(opens);
     panel.type(panel.words(), typed);
 
@@ -265,7 +265,7 @@ describe("The details of a task", () => {
     panel.db.updateTask(panel.map, { stage: "review", reviewLane: "owner" }, "owner");
     await panel.show();
     expect(panel.words()).toBeNull();
-    if (!panel.offers(opens)) await panel.press("Technical details");
+    if (!panel.offers(opens)) await panel.press("More options");
     await panel.press(opens);
     expect(panel.words()?.value).toBe("");
   });
@@ -282,7 +282,7 @@ describe("The details of a task", () => {
       fireEvent.submit(panel.evidence().form!);
       await settle();
     };
-    await panel.press("Technical details");
+    await panel.press("More options");
     panel.type(panel.evidence(), "It works on my phone.");
 
     await attach();
@@ -348,7 +348,7 @@ describe("The details of a task", () => {
     const words = `${"Keep the old name in the store. ".repeat(10)}Write to me before anything else changes.`;
     panel.db.updateTask(panel.map, { targetOutcome: goal }, "owner");
     await panel.show();
-    await panel.press("Technical details");
+    await panel.press("More options");
     await panel.press("Approve with a note");
     panel.type(panel.words(), words);
     await panel.press("Approve it");
@@ -362,7 +362,7 @@ describe("The details of a task", () => {
 
   it("a no among his words takes no question away from the work that he approves", async () => {
     const panel = await openPanel({}, { titles: ["Publish the app on Google Play", "x"] });
-    await panel.press("Technical details");
+    await panel.press("More options");
     await panel.press("Approve with a note");
     panel.type(panel.words(), "No, not now");
     await panel.press("Approve it");
@@ -372,7 +372,7 @@ describe("The details of a task", () => {
 
   it("says every one of the 5 matters that his yes settles, not only the first", async () => {
     const panel = await openPanel({}, { titles: ["Publish the app on Google Play", "x"] });
-    await panel.press("Technical details");
+    await panel.press("More options");
     await panel.press("Approve with a note");
     panel.type(panel.words(), "Buy the yearly subscription for 20 dollars as well");
     await panel.press("Approve it");
@@ -396,7 +396,7 @@ describe("The details of a task", () => {
     expect(await inPlaceOf("Send to the team")).toBe("Back");
     await panel.press("Back");
     await panel.press("Back");
-    await panel.press("Technical details");
+    await panel.press("More options");
     await panel.press("Approve with a note");
     expect(await inPlaceOf("Approve it")).toBe("Back");
 

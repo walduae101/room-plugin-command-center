@@ -468,6 +468,21 @@ describe("Project Memory, Brownfield Git Safety Checkpoints & Interactive Chat L
     view.lifecycle.unmount();
   });
 
+  it.each(["ar", "en"] as const)("says what a rule of the team comes from in his words, and leaves the order for the agents out (%s)", (locale) => {
+    const rule = {
+      id: "lsn_r", projectId: "proj_atlas", scopePaths: [], triggerKind: "critic_revise" as const, rule: "untried" as const,
+      antiPattern: "سُلّم العمل قبل تجربته كما سيُستعمل.", fixPattern: "Before handing in, run the final build on a clean target.",
+      hitCount: 25, pinned: false, lastUsedAt: 1, createdAt: 1,
+    };
+    const view = renderSlot({ component: ProjectMemoryPanel }, { projectId: "proj_atlas", memory: null, lessons: [rule], locale }, { pluginId: "executive-center" });
+    fireEvent.click(view.getByRole("button", { name: locale === "ar" ? /^دروس الفريق/ : /^Lessons|^What the team/ }));
+    const text = view.container.textContent!;
+    expect(text).toContain(locale === "ar" ? "لم يُجرَّب كما سيُستعمل (25 مرة)" : "It was not tried the way it is used");
+    expect(text).toContain(rule.antiPattern);
+    expect(text).not.toContain("clean target");
+    view.lifecycle.unmount();
+  });
+
   it("ProjectMemoryPanel keeps rules that are being typed when the project's memory appears", () => {
     const view = renderSlot(
       { component: ProjectMemoryPanel },

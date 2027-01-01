@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import type { rpcContract } from "../../server";
 import { heldKey } from "../shared/held-action";
@@ -31,12 +31,13 @@ import { lastWish } from "./his-wish";
 import type { OwnerText } from "./owner-errors";
 import { OwnerMatters } from "./OwnerMatters";
 import { ProjectAvatar } from "./ProjectAvatar";
-import { restsForHim, whyNotYet, workState } from "./project-work";
+import { aboutWork, managerIsBack, restsForHim, restsWithoutHim, waitsForWhat, whyNotYet, workState } from "./project-work";
 import { ReviewFoot, startMatter, useReply, wantedChange } from "./ReviewFoot";
 import { startTask, STARTS_LATER } from "./StartWait";
 import { useBoardUi } from "./store";
+import { TaskOptions } from "./TaskOptions";
 import { TaskTechnical } from "./TaskTechnical";
-import { agoText, countOf, shortened, OwnDir } from "./ui";
+import { agoText, countOf, shortened, OwnDir, ThreeLines } from "./ui";
 import { plainGoal, plainSentences, whatChanged } from "./what-changed";
 import { stepName, stepNow, whyNotIn } from "./work-steps";
 import { arabic } from "../shared/arabic";
@@ -70,36 +71,6 @@ function withFullTexts(task: TaskItem, full: TaskItem | null | undefined): TaskI
   if (task.stage === "done" && full.stage === "done") return full;
   const { description, handoffPackets } = full;
   return { ...task, description, handoffPackets };
-}
-
-/** Three lines and no more, whatever the size of his letters. The rest is one press away. */
-function ThreeLines({ text, locale }: { text: string; locale: BoardLocale }) {
-  const ar = locale === "ar";
-  const [open, setOpen] = useState(false);
-  const [cut, setCut] = useState(false);
-  const words = useRef<HTMLParagraphElement>(null);
-  useLayoutEffect(() => {
-    const el = words.current;
-    if (!el || open) return;
-    const look = () => setCut(el.scrollHeight > el.clientHeight + 1);
-    look();
-    if (typeof ResizeObserver === "undefined") return;
-    const watch = new ResizeObserver(look);
-    watch.observe(el);
-    return () => watch.disconnect();
-  }, [text, open]);
-  return (
-    <div className="cc-more-text">
-      <p ref={words} className={open ? "cc-work-text" : "cc-work-text cc-three-lines"} dir={resolveTextDir(text, locale)}>
-        {text}
-      </p>
-      {cut || open ? (
-        <button type="button" className="cc-quiet-btn" aria-expanded={open} onClick={() => setOpen((was) => !was)}>
-          {open ? (ar ? arabic`أقل` : "Less") : ar ? arabic`اقرأ الباقي` : "Read the rest"}
-        </button>
-      ) : null}
-    </div>
-  );
 }
 
 /** "Done." alone says nothing: so many sentences belong together that they say something. */
@@ -161,9 +132,9 @@ type TaskDetailsProps = {
 };
 
 /**
- * One piece of work: what it is and where it stands, how the result looks, what changed, how to try it and
- * what is still open. What he can do keeps its place under it, and everything for specialists stands in one
- * fold at its end.
+ * One piece of work: what it is for, where it stands and whether he has to do something, how the result looks,
+ * what changed, how to try it and what is still open. What he does most keeps its place under it, the rest of it
+ * opens on request, and what the team wrote for itself stands in the last fold.
  */
 export function TaskDetails({
   task: boardTask,
@@ -251,7 +222,15 @@ export function TaskDetails({
     !isAgents || said || asksAbout("decision", "escalation", "blocked", "takeover", "put_off")
       ? null
       : task.stage === "backlog" && !waitsForOther
-        ? { label: ar ? arabic`ابدأ الآن` : "Start now", force: false }
+        ? {
+            label: ar ? arabic`ابدأ الآن` : "Start now",
+            force: false,
+            ...(task.startWait?.code !== "held"
+              ? {}
+              : waitsForWhat(task, ar)
+                ? { note: ar ? arabic`يبدأ دون أن ينتظر ما ذُكر أعلاه` : "It does not wait for what stands above" }
+                : { note: ar ? arabic`يبدأ دون أن ينتظر المدير` : "It does not wait for the manager" }),
+          }
         : handling === "owner_manual"
           ? { label: ar ? arabic`جرّب مرة أخرى` : "Try again", force: true }
           : null;
@@ -300,6 +279,7 @@ export function TaskDetails({
     }
     if (waitsForOther) return whyNotYet(task, snapshot, ar);
     return (
+      waitsForWhat(task, ar) ??
       plainSentences(task.blockedReason, ar)[0] ??
       (handling === "gm_waiting_hold"
         ? ar ? arabic`ينتظر هذا العمل شيئاً آخر، والمدير يتابعه. لا يلزمك شيء الآن.` : "This work waits for something else, and the manager keeps an eye on it. You need not do anything now."
@@ -307,6 +287,20 @@ export function TaskDetails({
     );
   };
   const sentence = says();
+  /** The answer to "do I have to do something?", for work that rests and goes on without him. */
+  const calm = ((): string | null => {
+    // A project that rests goes on only when somebody starts it again.
+    if (!sentence || said || !isAgents || cards.length > 0 || !project || project.pausedByOwner || project.status === "paused") return null;
+    if (!restsWithoutHim(task, snapshot, asks)) return null;
+    const nothing = ar ? arabic`لا يلزمك شيء الآن.` : "You need not do anything now.";
+    const what = waitsForWhat(task, ar);
+    if (task.stage === "blocked") return what ? (ar ? arabic`المدير يتابعه. ${nothing}` : `The manager keeps an eye on it. ${nothing}`) : null;
+    if (task.stage !== "backlog") return null;
+    // Where he is asked before every task, the next one does not start by itself.
+    if (task.startWait?.code !== "held") return waitsForOther && project.autonomyMode !== "supervised" ? (ar ? arabic`يبدأ وحده بعد ذلك. ${nothing}` : `It starts by itself after that. ${nothing}`) : null;
+    const back = what && managerIsBack(task, ar, now);
+    return back ? (ar ? arabic`ينظر فيه المدير من جديد ${back}. ${nothing}` : `The manager looks at it again ${back.replace(/^(?=\d)/, "at ")}. ${nothing}`) : nothing;
+  })();
   const startedAt = snapshot.activity.find((entry) => entry.taskId === taskId && entry.kind === "step_dispatched")?.createdAt;
   const since =
     startedAt !== undefined
@@ -316,7 +310,11 @@ export function TaskDetails({
         : null;
 
   const goal = task.targetOutcome.trim();
-  const goalLine = goal === task.title.trim() ? "" : plainGoal(goal, ar);
+  const about = aboutWork(task, ar) || (goal === task.title.trim() ? "" : plainGoal(goal, ar));
+  const namedByCard = asksAbout(...NAMES_THE_WORK);
+  /** Work without a result is explained at once under its name. */
+  const aboutAbove = isResult || namedByCard ? "" : aboutWork(task, ar);
+  const goalLine = aboutAbove ? "" : about;
   const changed = isResult ? whatChanged(task, evidence, ar) : [];
 
   /** `withMedia`: a picture or video already shows what it is. Without one his eyes need something else to hold on to. */
@@ -396,11 +394,16 @@ export function TaskDetails({
         ) : null}
       </header>
       <div ref={page} className="cc-inspector-scroll">
-        {asksAbout(...NAMES_THE_WORK) ? null : (
+        {namedByCard ? null : (
           <div className="cc-ev-block">
             <h2 className="cc-owner-card-title" dir={resolveTextDir(name, locale)}>
               {name}
             </h2>
+            {aboutAbove ? (
+              <p className="cc-work-text" dir={resolveTextDir(aboutAbove, locale)}>
+                {aboutAbove}
+              </p>
+            ) : null}
             {task.stage === "done" && !said ? (
               <p className="cc-work-when">
                 {ar ? arabic`أُنجز ` : "Finished "}
@@ -421,6 +424,7 @@ export function TaskDetails({
             <p className="cc-work-lead" dir={resolveTextDir(sentence, locale)}>
               {sentence}
             </p>
+            {calm ? <p className="cc-work-when">{calm}</p> : null}
             {task.stage === "doing" && (seat || since) ? (
               <p className="cc-work-when cc-work-who">
                 {seat ? (
@@ -463,6 +467,21 @@ export function TaskDetails({
                 {review ? questions : null}
               </>
             )}
+            options={
+              <TaskOptions
+                task={task}
+                seat={seat}
+                evidence={evidence}
+                board={snapshot}
+                waitsFor={matters.map(({ kind }) => kind)}
+                answered={said !== undefined}
+                startsAbove={start !== null}
+                locale={locale}
+                onStart={(force) => (startMatter(task) === "none" ? void startTask(rpc, taskId, ar, { force }) : setWanted({ force }))}
+                onSay={(open) => setReply((was) => ({ ...was, open }))}
+                onOpenChat={onOpenChat}
+              />
+            }
             locale={locale}
           >
             <TaskTechnical
@@ -473,13 +492,7 @@ export function TaskDetails({
               evidence={evidence}
               pipeline={pipeline}
               board={snapshot}
-              waitsFor={matters.map(({ kind }) => kind)}
-              answered={said !== undefined}
-              startsAbove={start !== null}
               locale={locale}
-              onStart={(force) => (startMatter(task) === "none" ? void startTask(rpc, taskId, ar, { force }) : setWanted({ force }))}
-              onSay={(open) => setReply((was) => ({ ...was, open }))}
-              onOpenChat={onOpenChat}
             />
           </ApprovalEvidenceView>
         </div>

@@ -71,7 +71,7 @@ export function Alerts({ locale, at }: { locale: BoardLocale; at?: SettingsPlace
             <Setting at="morning report">
               <SwitchRow
                 title={placeName("morning report", ar)}
-                note={ar ? arabic`رسالة واحدة بما أنجزه فريقك في الليل.` : "One message with what your team did in the night."}
+                note={ar ? arabic`رسالة واحدة كل صباح: ما أُنجز، وما تأخر، وما يحتاجك.` : "One message each morning: what was finished, what is late and what needs you."}
                 on={now.onMorningHandover ?? true}
                 save={(onMorningHandover) => change("morning report", { onMorningHandover })}
               />

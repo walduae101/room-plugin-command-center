@@ -69,8 +69,8 @@ Each project has a manager of its own, and one Executive GM looks after all of t
 
 1. **Plan.** An architect reads the project, looks for risks and splits the work into steps that can be checked.
 2. **Build.** A builder makes the change in a copy of its own, so that agents do not get in each other's way.
-3. **Check.** A verifier runs the tests, tries the result and hands in what it found, with pictures for work you can see.
-4. **Review.** You approve it, or the manager does, depending on what you chose. An AI reviewer that did not do the work compares the result with the goal first.
+3. **Check.** A verifier runs the tests, tries the result and hands in what it found, with pictures for work you can see. Where the task has tests of its own, the board runs them once more itself.
+4. **Review.** You approve it, or the manager does, depending on what you chose. An AI reviewer that did not do the work first compares the result with what the task has to fulfil. That is written down in two to four points before the work begins.
 
 Small changes skip the plan. There are also a researcher and a code reviewer, and a manager can hire more agents for a while.
 
@@ -78,7 +78,7 @@ The same rules hold for all of them:
 
 - They use only the models on your list, in your order. When one reaches its limit, the next one goes on.
 - They say what they checked and what they could not check. A step that ends without a result or evidence is tried again.
-- What went wrong once is kept as a lesson for the project, and later tasks get it with their instructions.
+- What went wrong is kept as a short rule for the project. Rules that came up more than once go to later tasks with their instructions.
 - They ask you only about [matters that are yours](#when-the-team-asks-you).
 
 ### Skills
@@ -103,7 +103,7 @@ Keep the computer plugged in and awake. If it sleeps, the work stops, and the re
 
 The settings are one page with four sections. Each change is saved when you press it and can be taken back.
 
-- **Models**: which model works first (**Strongest first**, **Balanced**, **Free first** or **My own order**), the list of models you allow, Cloudroom credits, quotas and accounts.
+- **Models**: which model works first (**Strongest first**, **Balanced**, **Free first** or **My own order**), the list of models you allow, less effort for easy work, Cloudroom credits, quotas and accounts.
 - **Agents and projects**: when your team asks you, designs first or not, how much of your computer the agents may use, and the settings of each project.
 - **Abilities and services**: what the team may use, and connected services.
 - **Preferences and alerts**: alerts on your phone, the morning report, quiet hours, sounds and language.
@@ -117,6 +117,7 @@ A project has its own settings too: models, rules, pictures and files the team g
 **What is stored where**
 
 - The board keeps its data in a database on your computer, in Cloudroom's data folder: `<dataDir>/plugins/executive-center/data.db`. Pictures and copies that it makes itself lie beside it, outside your project folders.
+- The database is copied once a day into the folder `board-copies` beside it, and before an update that changes its tables. The newest seven daily copies stay. `README.txt` there says how to go back to one. On Windows `restore-board.cmd` does it for you.
 - The plugin sends no usage statistics and uses no outside server of its own.
 - The board becomes a web page only if you publish it. You choose whether it is private or open to anyone with the link. Hosting uses your Cloud Credits.
 
@@ -136,6 +137,7 @@ A project has its own settings too: models, rules, pictures and files the team g
 - In a project with Git, safety points are kept in the project's own repository, outside your branches. For a folder without Git, a private copy is kept in the plugin's data folder.
 - With Git, each agent normally works in a copy of its own, and accepted work is then added to the project.
 - Secret files, locked files, files over 100 MB and whatever goes beyond 500 MB in all are left out of a safety point. It is no replacement for a backup of your own.
+- A folder without Git and with more than 50,000 files is copied once a day instead: code, texts and settings first, then pictures and sounds while there is room. One copy takes at most a twentieth of the free disk space and never more than 40 GB. Secret files, results of checks and finished builds stay out, and the settings of the project name what is missing.
 
 **Your computer**
 
@@ -155,7 +157,7 @@ A project has its own settings too: models, rules, pictures and files the team g
 room-cli plugin install https://github.com/walduae101/room-plugin-executive-center --yes
 ```
 
-To follow the 1.x versions:
+To follow the 2.x versions:
 
 ```sh
 room-cli plugin install git:https://github.com/walduae101/room-plugin-executive-center.git@semver:^2.0.0 --yes
@@ -194,7 +196,7 @@ Your old data stays where it was. When the new board looks right, you can remove
 - The team does not ask you about rights to pictures, music, texts, fonts or names. It assumes that the material of a project is yours, notes where it comes from, and replaces what turns out to belong to somebody else. Check the rights yourself before you publish.
 - The limit for processor and memory works on Windows only, on computers with up to 64 logical processors.
 - The board has not been tested on iPhone or in Safari.
-- A project folder with more than 50,000 files gets no safety point. In a project with Git only files that are new or changed since the last commit count. The work goes on without one, and the project says so.
+- A project with Git gets no safety point while more than 50,000 files are new or changed since the last commit. The work goes on without one, and the project says so. A folder that large without Git has one copy a day and none before single steps.
 - This is a community plugin. Cloudroom has not reviewed it.
 
 ## For developers
@@ -325,8 +327,8 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 
 1. **التخطيط.** يقرأ مهندس المشروع، ويبحث عن المخاطر، ويقسّم العمل إلى خطوات يمكن فحصها.
 2. **البناء.** ينفّذ وكيل آخر التغيير في نسخة تخصه، فلا يعطّل الوكلاء بعضهم.
-3. **الفحص.** يشغّل فاحص الاختبارات ويجرّب النتيجة ويسلّم ما وجده، ومعه صور لكل عمل يُرى.
-4. **المراجعة.** تعتمد أنت العمل أو يعتمده المدير، بحسب اختيارك. وقبل ذلك يقارن مراجع آلي لم يشارك في العمل النتيجةَ بالهدف.
+3. **الفحص.** يشغّل فاحص الاختبارات ويجرّب النتيجة ويسلّم ما وجده، ومعه صور لكل عمل يُرى. وإن كانت للمهمة اختبارات تخصها شغّلتها اللوحة بنفسها مرة أخرى.
+4. **المراجعة.** تعتمد أنت العمل أو يعتمده المدير، بحسب اختيارك. وقبل ذلك يقارن مراجع آلي لم يشارك في العمل النتيجةَ بالمطلوب من المهمة، وهو مكتوب في نقطتين إلى أربع نقاط قبل بدء العمل.
 
 التغييرات الصغيرة تتجاوز التخطيط. وهناك أيضاً باحث ومراجع للشيفرة، ويستطيع المدير أن يستعين بوكلاء آخرين لفترة.
 
@@ -334,7 +336,7 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 
 - يستعملون النماذج التي في قائمتك فقط وبترتيبك. وإذا بلغ أحدها حدّه أكمل الذي بعده.
 - يقولون ما الذي فحصوه وما الذي لم يستطيعوا فحصه. والخطوة التي تنتهي بلا نتيجة ولا دليل تُعاد.
-- ما أخطؤوا فيه مرة يُحفظ درساً للمشروع، ويصل إلى المهام اللاحقة مع تعليماتها.
+- ما أخطؤوا فيه يُحفظ قاعدة قصيرة للمشروع. وما تكرر منها يصل إلى المهام اللاحقة مع تعليماتها.
 - لا يسألونك إلا عما هو [قرارك أنت](#متى-يسألك-الفريق).
 
 #### المهارات
@@ -359,7 +361,7 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 
 الإعدادات صفحة واحدة فيها أربعة أقسام. يُحفظ كل تغيير بمجرد الضغط، وتستطيع التراجع عنه.
 
-- **النماذج**: أي نموذج يعمل أولاً (**الأقوى أولاً** أو **المتوازن** أو **المجاني أولاً** أو **ترتيبي**)، وقائمة النماذج التي تسمح بها، ورصيد Cloudroom، والحصص والحسابات.
+- **النماذج**: أي نموذج يعمل أولاً (**الأقوى أولاً** أو **المتوازن** أو **المجاني أولاً** أو **ترتيبي**)، وقائمة النماذج التي تسمح بها، وجهد أخف للعمل السهل، ورصيد Cloudroom، والحصص والحسابات.
 - **الوكلاء والمشاريع**: متى يسألك الفريق، وهل تُعرض عليك التصاميم أولاً، وكم يستعمل الوكلاء من جهازك، وإعدادات كل مشروع.
 - **القدرات والخدمات**: ما يُسمح للفريق باستعماله، والخدمات المتصلة.
 - **التفضيلات والتنبيهات**: تنبيهات الهاتف، وتقرير الصباح، وساعات الهدوء، والأصوات، واللغة.
@@ -373,6 +375,7 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 **ما الذي يُحفظ وأين**
 
 - تحفظ اللوحة بياناتها في قاعدة بيانات على جهازك داخل مجلد بيانات Cloudroom: `<dataDir>/plugins/executive-center/data.db`. والصور والنسخ التي تصنعها بنفسها تبقى بجانبها خارج مجلدات مشاريعك.
+- تُنسخ قاعدة البيانات مرة كل يوم إلى المجلد `board-copies` بجانبها، وقبل كل تحديث يغيّر بنيتها. وتبقى أحدث 7 نسخ يومية. يشرح `README.txt` هناك طريقة الرجوع إلى نسخة، وعلى Windows ينفذها عنك `restore-board.cmd`.
 - لا ترسل الإضافة إحصاءات استعمال، ولا تستعمل خادماً خارجياً خاصاً بها.
 - لا تصبح اللوحة صفحة ويب إلا إذا نشرتها أنت. وتختار هل تكون خاصة أم مفتوحة لكل من لديه الرابط. تستهلك الاستضافة من رصيد Cloud Credits لديك.
 
@@ -392,6 +395,7 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 - في المشروع الذي يستعمل Git تُحفظ النقاط في مستودع المشروع نفسه خارج فروعك. وللمجلد الذي لا يستعمل Git تُحفظ نسخة خاصة في مجلد بيانات الإضافة.
 - مع Git يعمل كل وكيل عادة في نسخة خاصة به، ثم يُضاف العمل المقبول إلى المشروع.
 - لا تشمل نقطة الأمان ملفات الأسرار، ولا الملفات المقفلة، ولا الملفات التي تزيد على 100 MB، ولا ما يتجاوز 500 MB في المجموع. وهي لا تغنيك عن نسخة احتياطية من عندك.
+- المجلد الذي لا يستعمل Git ويزيد على 50,000 ملف يُنسخ مرة كل يوم بدلاً من ذلك: الشيفرة والنصوص والإعدادات أولاً، ثم الصور والأصوات ما دام المكان يتسع. لا تتجاوز النسخة جزءاً من 20 من المساحة الفارغة، ولا تزيد أبداً على 40 GB. تبقى خارجها ملفات الأسرار ونتائج الفحص والنسخ الجاهزة، وتذكر إعدادات المشروع ما ينقصها.
 
 **جهازك**
 
@@ -411,7 +415,7 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). Problems and questions: [Git
 room-cli plugin install https://github.com/walduae101/room-plugin-executive-center --yes
 ```
 
-لمتابعة إصدارات 1.x:
+لمتابعة إصدارات 2.x:
 
 ```sh
 room-cli plugin install git:https://github.com/walduae101/room-plugin-executive-center.git@semver:^2.0.0 --yes
@@ -450,7 +454,7 @@ room-cli plugin remove executive-center
 - لا يسألك الفريق عن حقوق الصور والموسيقى والنصوص والخطوط والأسماء. يفترض أن مواد المشروع لك، ويدوّن مصدرها، ويستبدل ما يتبيّن أنه لغيرك. فتأكد من الحقوق بنفسك قبل أن تنشر.
 - حد المعالج والذاكرة يعمل على Windows فقط، وعلى أجهزة فيها حتى 64 معالجاً منطقياً.
 - لم تُجرَّب اللوحة على iPhone ولا في Safari.
-- المشروع الذي يزيد مجلده على 50,000 ملف لا تُحفظ له نقطة أمان. وفي المشروع الذي يستعمل Git تُحسب فقط الملفات الجديدة أو المتغيرة منذ آخر commit. يستمر العمل دون نقطة، ويظهر ذلك في صفحة المشروع.
+- المشروع الذي يستعمل Git لا تُحفظ له نقطة أمان ما دامت الملفات الجديدة أو المتغيرة منذ آخر commit أكثر من 50,000. يستمر العمل دون نقطة، ويظهر ذلك في صفحة المشروع. والمجلد الكبير بهذا القدر دون Git له نسخة واحدة كل يوم، ولا تُحفظ له نسخة قبل كل خطوة.
 - هذه إضافة من المجتمع، ولم يراجعها Cloudroom.
 
 ### للمطورين

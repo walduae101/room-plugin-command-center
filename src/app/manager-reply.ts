@@ -1,4 +1,5 @@
 import type { useSdk } from "@cloudroom-dev/plugin-sdk/app";
+import { partForHim } from "../shared/plain-answer";
 import { markdownToPlainText } from "../shared/ui-model";
 
 type ChatEvents = Pick<ReturnType<typeof useSdk>["threads"]["events"], "list">;
@@ -91,7 +92,7 @@ export async function findReply(
     if (e.type !== "item/completed" || e.data.item.type !== "agentMessage" || turnOf(e) !== turn) continue;
     const { id, text, parentToolCallId } = e.data.item;
     // With a parent they are words of a helper to the manager.
-    const reply = begunBefore.has(id) || parentToolCallId ? "" : markdownToPlainText(text).trim();
+    const reply = begunBefore.has(id) || parentToolCallId ? "" : markdownToPlainText(partForHim(text)).trim();
     if (reply) return { arrived: true, reply, complete: joined || ended !== undefined };
   }
   return nothingYet;

@@ -8,6 +8,7 @@ import { projectNow, waitingIn, waitingText } from "./project-now";
 import { ProjectAvatar } from "./ProjectAvatar";
 import { countOf, isolated, Onward, ThinBar } from "./ui";
 import { arabic } from "../shared/arabic";
+import { projectStages, stagesInShort, stagesPct } from "../shared/finish";
 
 /** More of them than this is not read at a glance; the line below the list leads to all. */
 const FIRST_ROWS = 8;
@@ -115,7 +116,8 @@ export function ProjectList({
         const id = project.projectId;
         const { verifiedPct, doneTasks, totalTasks } = computeProjectProgress(id, snapshot.tasks, snapshot.subtasks);
         // 199 of 200 is not all of it.
-        const pct = doneTasks < totalTasks ? Math.min(99, verifiedPct) : verifiedPct;
+        const stages = projectStages(snapshot, id);
+        const pct = stages ? stagesPct(stages) : doneTasks < totalTasks ? Math.min(99, verifiedPct) : verifiedPct;
         const asks = waitingIn(queue, snapshot, id);
         const busy = busyProjectIds.has(id);
         // Beside what waits for him the line says only that somebody works there, or that all of it is stopped.
@@ -150,8 +152,8 @@ export function ProjectList({
                   <bdi className="cc-project-row-name">{project.name}</bdi>
                   {totalTasks > 0 ? (
                     <span className="cc-project-row-far">
-                      <span className="cc-project-row-pct">{pct}%</span>
-                      <span>{doneOf(doneTasks, totalTasks, ar)}</span>
+                      <span className="cc-project-row-pct">{stages ? stagesInShort(stages, ar) : `${pct}%`}</span>
+                      {stages ? null : <span>{doneOf(doneTasks, totalTasks, ar)}</span>}
                     </span>
                   ) : null}
                 </span>

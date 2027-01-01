@@ -266,7 +266,12 @@ export function formatOwnerDirectivesForPrompt(
     const what = `${question ? `${question.slice(0, 80)} -> ` : ""}${d.summary.slice(0, 80)}`;
     return `- [${d.id}] ${d.actionKind} (${scope}, ${age}): ${what}`;
   });
-  const text = `Recent Owner Directives (authoritative, newest first):\n${lines.join("\n")}`;
+  let text = "Recent Owner Directives (authoritative, newest first):";
+  for (const [i, line] of lines.entries()) {
+    // Half a line tells nothing, and the room is short. The newest one always has its place.
+    if (i > 0 && text.length + 1 + line.length > maxChars) break;
+    text += `\n${line}`;
+  }
   return text.length > maxChars ? `${text.slice(0, maxChars - 3)}...` : text;
 }
 

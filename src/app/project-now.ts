@@ -13,7 +13,7 @@ import {
   type ProjectProfile,
   type TaskItem,
 } from "../shared/ui-model";
-import { offerText, restsForHim } from "./project-work";
+import { managerIsBack, offerText, restsForHim, waitsForWhat } from "./project-work";
 import { countOf, isolated } from "./ui";
 import { arabic } from "../shared/arabic";
 
@@ -27,16 +27,7 @@ export const projectsText = (n: number, ar: boolean): string =>
     en: ["project", "projects"],
   });
 
-/** As the subject of its sentence. */
-export const worksText = (n: number, ar: boolean): string =>
-  countOf(n, ar, {
-    one: arabic`عمل واحد`,
-    two: arabic`عملان`,
-    few: arabic`أعمال`,
-    many: arabic`عملاً`,
-    hundred: arabic`عمل`,
-    en: ["task", "tasks"],
-  });
+export { worksText } from "../shared/count-of";
 
 /** The tasks an agent works on now, the latest news first. One that asked him for something it needs stands still until he acts. */
 export function tasksAtWork(board: BoardSnapshot, queue: Pick<OwnerQueue, "waiting" | "later">): TaskItem[] {
@@ -333,5 +324,11 @@ export function projectNow(
       : "Some work here could not be repaired. Worth a look when you have time";
   }
   if (waitingIn(queue, board, project.projectId).length > 0) return NOBODY_WORKS[ar ? "ar" : "en"];
+  // The one that goes on first tells what the whole project waits for.
+  const [held] = tasks.filter((t) => t.stage === "backlog" && t.startWait?.code === "held").sort((a, b) => (a.startWait!.retryAt ?? Infinity) - (b.startWait!.retryAt ?? Infinity));
+  const what = held && waitsForWhat(held, ar);
+  if (what) return what;
+  const back = held && managerIsBack(held, ar);
+  if (back) return ar ? arabic`بقية الأعمال مؤجّلة، ويعود إليها المدير ${back}` : `The rest of the work is on hold until ${back}`;
   return ar ? arabic`أجّل المدير بقية الأعمال` : "The manager put the rest of the work on hold";
 }

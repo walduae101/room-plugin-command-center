@@ -1,10 +1,10 @@
-import type { OwnerQueue, OwnerQueueItem } from "../shared/owner-queue";
+import type { OwnerQueue } from "../shared/owner-queue";
 import {
   classifyBlockedTaskHandling,
-  decisionWaitsForOwner,
   getUnmetDependencies,
   isMergeStuck,
-  ownerTime,
+  managersReason,
+  nearTime,
   plainTitle,
   taskName,
   type BoardSnapshot,
@@ -16,24 +16,7 @@ import { arabic } from "../shared/arabic";
 
 type Board = Pick<BoardSnapshot, "tasks" | "subtasks" | "escalations">;
 
-/** An agent works on beside a question that holds nothing up, and beside a step the owner does himself. */
-const stopsAgent = (item: OwnerQueueItem) => item.kind !== "own_step" && (item.kind !== "decision" || decisionWaitsForOwner(item.card));
-
-/**
- * All work that rests because of him: it waits for him, or he has put it off. The one answer to that question, so
- * that every page, row and chat says the same about who works.
- */
-export function restsForHim(board: Pick<BoardSnapshot, "tasks">, { waiting, later }: Pick<OwnerQueue, "waiting" | "later">): ReadonlySet<string> {
-  const doing = new Set(board.tasks.flatMap((t) => (t.stage === "doing" ? [t.id] : [])));
-  // What he said about blocked work, or work that has not begun, stands in its own words.
-  const putOff = later.filter(({ kind, why }) => why !== "rewriting" && kind !== "blocked" && kind !== "put_off");
-  return new Set(
-    [...waiting, ...putOff].flatMap((item) => {
-      const tasks = item.kind === "sign_in" ? item.signIn.taskIds : item.taskId ? [item.taskId] : [];
-      return stopsAgent(item) ? tasks : tasks.filter((id) => !doing.has(id));
-    }),
-  );
-}
+export { restsForHim } from "../shared/rests-for-him";
 
 /** Where a piece of work stands, in one or two everyday words. The tone colors the dot beside them. */
 export function workState(
@@ -76,6 +59,8 @@ export function workState(
     if (handling === "gm_waiting_hold") return { text: ar ? arabic`ينتظر عملاً آخر` : "Waits for other work", tone: "resting" };
     return { text: ar ? arabic`متوقف` : "Stopped", tone: "stuck" };
   }
+  // Much of it may be done already: only what is left waits.
+  if (task.startWait?.code === "held") return { text: ar ? arabic`مؤجّل` : "On hold", tone: "resting" };
   return { text: ar ? arabic`لم يبدأ` : "Not started", tone: "resting" };
 }
 
@@ -110,11 +95,47 @@ export function offerText({ projectId }: TaskItem, board: Pick<Board, "tasks">, 
   return ar ? arabic`الخطة جاهزة، ويبدأ أول عمل بإذنك` : "The plan is ready, and its first task starts when you say so";
 }
 
+const isIn = (text: string, ar: boolean) => /\p{Script=Arabic}/u.test(text) === ar;
+
+/** What the work is for, in his words and in the language of the page. Empty until somebody has written it. */
+export const aboutWork = ({ ownerAbout = "" }: Pick<TaskItem, "ownerAbout">, ar: boolean): string => (isIn(ownerAbout, ar) ? ownerAbout : "");
+
+/** What has to happen before work goes on that a manager has put off. Null when nobody has said it in plain words. */
+export function waitsForWhat({ ownerWait }: Pick<TaskItem, "ownerWait">, ar: boolean): string | null {
+  if (!ownerWait || !isIn(ownerWait, ar)) return null;
+  return ar ? arabic`ينتظر ${ownerWait}` : `Waits for ${ownerWait}`;
+}
+
+/** When the manager looks again at work that he has put off. Null when he named no time or it is over. */
+export const managerIsBack = ({ startWait: wait }: Pick<TaskItem, "startWait">, ar: boolean, now = Date.now()): string | null =>
+  wait?.code === "held" && wait.retryAt && wait.retryAt > now ? nearTime(wait.retryAt, now, ar ? "ar" : "en") : null;
+
+/**
+ * Work that rests and starts by itself, with nothing for him to do: neither here nor in what has to come first, and
+ * its manager does not name him either.
+ */
+export function restsWithoutHim(task: TaskItem, board: Pick<Board, "tasks">, asks: ReadonlySet<string>): boolean {
+  const known = new Map(board.tasks.map((t) => [t.id, t]));
+  const seen = new Set<string>();
+  const isFree = (t: TaskItem | undefined): boolean => {
+    if (!t || t.stage === "done" || seen.has(t.id)) return true;
+    seen.add(t.id);
+    if (asks.has(t.id) || t.ownerKind === "human" || t.blockedKind === "owner_hold" || t.startWait?.code === "owner_start") return false;
+    const reason = managersReason(t);
+    // Put off without a reason of its manager: an answer or a choice of his own may be missing.
+    if ((t.startWait?.code === "held" && !reason) || /مالك|owner/i.test(reason)) return false;
+    return [...getUnmetDependencies(t, known), ...(t.startWait?.taskIds ?? [])].every((id) => isFree(known.get(id)));
+  };
+  return isFree(task);
+}
+
 /** Why queued work has not started. Null when it is simply next. What a manager wrote about it stands in the details. */
 export function whyNotYet(task: TaskItem, board: Board, ar: boolean, now = Date.now()): string | null {
   const wait = task.startWait;
   if (wait?.code === "held") {
-    const until = wait.retryAt && wait.retryAt > now ? ownerTime(wait.retryAt, now, ar ? "ar" : "en") : null;
+    const what = waitsForWhat(task, ar);
+    if (what) return what;
+    const until = managerIsBack(task, ar, now);
     if (until) return ar ? arabic`أجّله المدير، ويعود إليه ${until}` : `Put off by the manager until ${until}`;
     return ar ? arabic`أجّله المدير` : "Put off by the manager";
   }

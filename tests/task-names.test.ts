@@ -7,15 +7,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import plugin from "../server";
 import { ExecutiveCenterDb } from "../src/server/db";
-import { clearTaskNamesState, nameTasksForOwner, usableName } from "../src/server/task-names";
-import { taskName, type BoardSnapshot } from "../src/shared/ui-model";
+import { clearTaskNamesState, nameTasksForOwner, usableAbout, usableName, usableWait } from "../src/server/task-names";
+import { managersReason, PUT_OFF_BY_MANAGER, taskName, type BoardSnapshot, type TaskStartWait } from "../src/shared/ui-model";
 import { byHand, createFakePluginHost } from "./by-hand";
 
 const MINUTE = 60_000;
 const NOW = new Date(2026, 11, 29, 12).getTime();
 
 type Answer = (titles: string[], prompt: string) => unknown;
-const named = (titles: string[], name: (title: string, i: number) => string) => ({ names: titles.map((title, i) => ({ number: i + 1, name: name(title, i) })) });
+const ABOUT = { ar: "يصل الناس إلى ما يريدون أسرع", en: "People find what they want sooner" };
+const named = (titles: string[], name: (title: string, i: number) => string, more: { about?: string; wait?: string } = {}) => ({
+  names: titles.map((title, i) => ({ number: i + 1, name: name(title, i), about: /\p{Script=Arabic}/u.test(name(title, i)) ? ABOUT.ar : ABOUT.en, wait: "", ...more })),
+});
 
 /** A board with one project. `answer` is the AI: it gets the lines of the tasks and gives the names. */
 function setup(answer?: Answer, locale: "ar" | "en" = "en") {
@@ -131,6 +134,76 @@ describe("tasks get a name that the owner understands", () => {
   });
 });
 
+describe("open work also gets a sentence that says what it is for and what it waits for", () => {
+  const putOff = (reason: string): TaskStartWait => ({
+    code: "held", ar: `${PUT_OFF_BY_MANAGER.ar}${reason}`, en: `${PUT_OFF_BY_MANAGER.en}${reason}`, taskIds: [], retryAt: NOW + 60 * MINUTE, asked: false,
+  });
+
+  it("asks for the reason of the manager with it, and again only when there is another one", async () => {
+    let wait = "Waits for the first real report.";
+    const { db, add, run, prompts, nameOf } = setup((titles) => named(titles, (title) => `Page: ${title}`, { wait }));
+    const { id } = add("Hide the helper");
+    db.setTaskStartWait(id, putOff("No approved report yet."));
+    expect(managersReason(db.getTask(id)!)).toBe("No approved report yet.");
+    expect(await run()).toBe(1);
+    expect(prompts[0]).toContain("Put off because: No approved report yet.");
+    expect(db.getTask(id)).toMatchObject({ ownerAbout: `${ABOUT.en}.`, ownerWait: "the first real report" });
+    expect(await run(NOW + 11 * MINUTE)).toBe(0);
+    expect(prompts).toHaveLength(1);
+    db.setTaskStartWait(id, putOff("The new version comes first."));
+    expect(db.getTask(id)!.ownerWait).toBeUndefined();
+    wait = "the new version";
+    expect(await run(NOW + 22 * MINUTE)).toBe(1);
+    expect(db.getTask(id)!.ownerWait).toBe("the new version");
+    // What was good stays as he knows it.
+    expect(nameOf(id)).toBe("Page: Hide the helper");
+    db.setTaskStartWait(id, null);
+    expect(db.getTask(id)!.ownerWait).toBeUndefined();
+  });
+
+  it("finished work needs only a name, and a sentence that never comes is given up after two tries", async () => {
+    const { db, add, finish, run, prompts } = setup((titles) => named(titles, (title) => `Page: ${title}`, { about: "Uses the API" }));
+    const done = add("Draw the map");
+    finish(done.id);
+    const open = add("Show the way");
+    for (let i = 0; i < 6; i += 1) await run(NOW + i * 61 * MINUTE);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).not.toContain("Draw the map");
+    expect([done.id, open.id].map((id) => db.getTask(id)!.ownerAbout)).toEqual([undefined, undefined]);
+  });
+
+  it("a new title takes the sentence away as well", async () => {
+    const { db, add, run } = setup((titles) => named(titles, (title) => `Page: ${title}`));
+    const { id } = add("Show the map");
+    await run();
+    db.updateTask(id, { priority: 1 }, "gm");
+    expect(db.getTask(id)!.ownerAbout).toBe(`${ABOUT.en}.`);
+    db.updateTask(id, { title: "Show the way" }, "gm");
+    expect(db.getTask(id)!.ownerAbout).toBeUndefined();
+  });
+
+  const TASK = { title: "Hide the helper", targetOutcome: "Nobody reads who checked a report" };
+  it.each([
+    ["People who read a report do not see who checked it.", "People who read a report do not see who checked it."],
+    ["The work is ready and tested.", null],
+    ["Three things change in 14 days.", null],
+    ["Sets the RLS policy of report.ts", null],
+    ["لا يرى الناس من راجع البلاغ.", null],
+  ])("about: %s", (raw, about) => {
+    expect(usableAbout(raw, TASK, false)).toBe(about);
+  });
+
+  it.each([
+    [false, "It waits for a report that is approved", "a report that is approved"],
+    [true, "ينتظر ظهور أول بلاغ مقبول.", "ظهور أول بلاغ مقبول"],
+    [true, "بانتظار أول بلاغ", "أول بلاغ"],
+    [false, "3 more reports", null],
+    [false, "", null],
+  ])("wait (Arabic: %s): %s", (ar, raw, wait) => {
+    expect(usableWait(raw, "No approved report yet.", ar)).toBe(wait);
+  });
+});
+
 describe("a name that he could not use is not kept", () => {
   const TASK = { title: "T4.2 · Check the 10 games on Android", targetOutcome: "Each game runs on his phone" };
 
@@ -201,7 +274,7 @@ describe("the names never get in the way of the work", () => {
   it.each([
     ["an error", () => Promise.reject(new Error("timed out"))],
     ["something else", () => ({ decision: "none" })],
-    ["no usable name", (titles: string[]) => named(titles, () => "Refactor the API")],
+    ["nothing usable", (titles: string[]) => named(titles, () => "Refactor the API", { about: "Refactor the API" })],
   ] as Array<[string, Answer]>)("after %s it rests for an hour", async (_name, answer) => {
     const { add, run, prompts, nameOf } = setup(answer);
     const { id } = add("Show the map");

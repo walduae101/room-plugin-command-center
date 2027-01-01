@@ -344,6 +344,8 @@ describe("Autonomous Active Team, Peer Messaging & Creative Agent Tabs", () => {
     expect(supervision).toBeTruthy();
     // A manager wakes an agent for a reason: every message opens a whole session.
     expect(supervision).toContain("A seat without a task may rest.");
+    // A chat keeps the instructions it began with, so the rule for his answers comes along here.
+    expect(supervision).toContain("Every answer here begins with 1 to 3 short sentences in everyday");
     expect(supervision).not.toMatch(/productively occupied/);
     expect(supervision).toContain("NOBODY ASKED THE OWNER: 2 task(s)");
     expect(supervision).toContain(`- ${parked.id} Keep a deleted path deleted`);

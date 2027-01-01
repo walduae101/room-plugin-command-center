@@ -3,7 +3,7 @@ import { useRoomNavigate, useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import type { rpcContract } from "../../server";
 import type { Press } from "../shared/press-order";
 import { FIELD_LIMITS } from "../shared/field-limits";
-import { resolveTextDir, type BoardLocale, type LessonTriggerKind, type ProjectLesson, type ProjectMemory } from "../shared/ui-model";
+import { resolveTextDir, type BoardLocale, type LessonRuleKind, type LessonTriggerKind, type ProjectLesson, type ProjectMemory } from "../shared/ui-model";
 import { boardAction } from "./board-action";
 import { LimitNote } from "./LimitNote";
 import { isPlain, memoryForHim, type MemoryLine } from "./memory-words";
@@ -193,9 +193,22 @@ const HAPPENED: Record<LessonTriggerKind, readonly [ar: string, en: string]> = {
   manual: [arabic`أخبرت الفريق به`, "You told the team"],
 };
 
+/** What went wrong in the work that a rule comes from. */
+const WENT_WRONG: Record<LessonRuleKind, readonly [ar: string, en: string]> = {
+  proof: [arabic`لم يظهر أن العمل تم`, "The work was not shown to be done"],
+  unfinished: [arabic`بقي جزء من المطلوب`, "A part was missing"],
+  untried: [arabic`لم يُجرَّب كما سيُستعمل`, "It was not tried the way it is used"],
+  failure_path: [arabic`نُسيت حالة خطأ`, "A case that can fail was forgotten"],
+  broke_other: [arabic`تعطّل شيء كان يعمل`, "Something that had worked broke"],
+  scope: [arabic`خرج العمل عن المطلوب`, "The work was not what was asked"],
+  mixed_up: [arabic`تداخل عمل مع آخر`, "Work got mixed up"],
+  look: [arabic`الشكل لم يكن مناسباً`, "The look was not right"],
+  stuck: [arabic`تعثّر عمل ولم يتقدّم`, "Work was stuck"],
+};
+
 /** His own words, or a lesson he can read. The guard against loops writes down commands for the agents. */
-const isForHim = ({ triggerKind, antiPattern, fixPattern }: ProjectLesson): boolean =>
-  triggerKind === "manual" || (triggerKind !== "loop_guard" && isPlain(antiPattern) && isPlain(fixPattern));
+const isForHim = ({ triggerKind, rule, antiPattern, fixPattern }: ProjectLesson): boolean =>
+  triggerKind === "manual" || (rule !== undefined && isPlain(antiPattern)) || (triggerKind !== "loop_guard" && isPlain(antiPattern) && isPlain(fixPattern));
 
 /** What the team does differently since something went wrong. He can strike one out, and tell it more himself. */
 function Lessons({ projectId, lessons, locale }: { projectId: string; lessons: readonly ProjectLesson[]; locale: BoardLocale }) {
@@ -243,7 +256,7 @@ function Lessons({ projectId, lessons, locale }: { projectId: string; lessons: r
   const list = (some: readonly ProjectLesson[]) => (
     <ul className="cc-home-list">
       {some.map((lesson) => {
-        const { id, triggerKind, antiPattern, fixPattern, hitCount, pinned } = lesson;
+        const { id, triggerKind, rule, antiPattern, fixPattern, hitCount, pinned } = lesson;
         const pinAct = pinned ? (ar ? arabic`عند الحاجة فقط` : "Only when needed") : ar ? arabic`ذكّر الفريق به دائماً` : "Always remind the team";
         const removeAct = ar ? arabic`احذفه` : "Remove";
         const times = hitCount > 1 ? countOf(hitCount, ar, { one: arabic`مرة`, two: arabic`مرتين`, few: arabic`مرات`, many: arabic`مرة`, en: ["time", "times"] }) : null;
@@ -251,16 +264,18 @@ function Lessons({ projectId, lessons, locale }: { projectId: string; lessons: r
           <li key={id} className="cc-lesson">
             <span className="cc-answer-text">
               <span className="cc-answer-title">
-                {HAPPENED[triggerKind][ar ? 0 : 1]}
+                {(rule ? WENT_WRONG[rule] : HAPPENED[triggerKind])[ar ? 0 : 1]}
                 {times ? ` (${times})` : null}
               </span>
               <span className="cc-answer-note">
                 <OwnDir>{antiPattern}</OwnDir>
               </span>
-              <span className="cc-answer-note">
-                {ar ? arabic`الحل: ` : "What helps: "}
-                <OwnDir>{fixPattern}</OwnDir>
-              </span>
+              {rule && isForHim(lesson) ? null : (
+                <span className="cc-answer-note">
+                  {ar ? arabic`الحل: ` : "What helps: "}
+                  <OwnDir>{fixPattern}</OwnDir>
+                </span>
+              )}
               {pinned ? <span className="cc-answer-note">{ar ? arabic`يُذكَّر به الفريق مع كل عمل.` : "The team is reminded of it with every task."}</span> : null}
             </span>
             <div className="cc-other-row">
